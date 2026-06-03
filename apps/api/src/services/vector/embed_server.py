@@ -30,6 +30,7 @@ import time
 import warnings
 from pathlib import Path
 from http.server import HTTPServer, BaseHTTPRequestHandler
+from embed_memory import peak_rss_mb, phys_footprint_mb, over_memory_limit
 
 # Load .env from project root before checking VECTOR_ENABLED
 try:
@@ -68,7 +69,10 @@ def _release_memory():
         return
     try:
         if hasattr(torch, 'mps') and torch.backends.mps.is_available():
-            torch.mps.empty_cache()
+            try:
+                torch.mps.synchronize()
+            finally:
+                torch.mps.empty_cache()
     except Exception:
         pass
     try:
@@ -107,22 +111,42 @@ model = None
 model_name = None
 dimensions = None
 
-# Self-restart guards — exit cleanly so the supervisor respawns a fresh process.
-# Prevents the long-term memory creep observed in sentence-transformers + MPS.
+# Self-restart guards for long-term memory creep in sentence-transformers + MPS.
 START_TIME = time.monotonic()
 REQUEST_COUNT = 0
 MAX_REQUESTS = int(os.environ.get('EMBED_MAX_REQUESTS', '2000'))
 MAX_UPTIME_SECONDS = int(os.environ.get('EMBED_MAX_HOURS', '12')) * 3600
+MAX_MEMORY_MB = int(os.environ.get('EMBED_MAX_MEMORY_MB', '4096'))
+
+
+def _mps_driver_memory_mb():
+    if not _HAS_TORCH:
+        return None
+    try:
+        if hasattr(torch, 'mps') and torch.backends.mps.is_available():
+            return torch.mps.driver_allocated_memory() / (1024 * 1024)
+    except Exception:
+        pass
+    return None
+
+
+def _restart(reason):
+    """Replace this process so standalone and supervised launches both recover."""
+    print(f'[embed-server] {reason}; restarting', flush=True)
+    os.execv(sys.executable, [sys.executable, *sys.argv])
 
 
 def _maybe_self_restart():
-    """Exit cleanly when request or uptime thresholds are exceeded. Supervisor respawns."""
+    """Restart after an in-flight response when any resource cap is reached."""
+    peak_mb = peak_rss_mb()
+    footprint_mb = phys_footprint_mb()
+    mps_mb = _mps_driver_memory_mb()
+    if over_memory_limit(MAX_MEMORY_MB, peak_mb, mps_mb, footprint_mb):
+        _restart(f'memory cap {MAX_MEMORY_MB} MiB reached (physical footprint {footprint_mb or 0:.0f} MiB, peak RSS {peak_mb:.0f} MiB, MPS driver {mps_mb or 0:.0f} MiB)')
     if MAX_REQUESTS > 0 and REQUEST_COUNT >= MAX_REQUESTS:
-        print(f'[embed-server] Reached {REQUEST_COUNT} requests; exiting for respawn', flush=True)
-        os._exit(0)
+        _restart(f'reached {REQUEST_COUNT} requests')
     if MAX_UPTIME_SECONDS > 0 and (time.monotonic() - START_TIME) >= MAX_UPTIME_SECONDS:
-        print(f'[embed-server] Reached uptime cap ({MAX_UPTIME_SECONDS}s); exiting for respawn', flush=True)
-        os._exit(0)
+        _restart(f'reached uptime cap ({MAX_UPTIME_SECONDS}s)')
 
 # ---------------------------------------------------------------------------
 # AST-aware code chunking via LlamaIndex CodeSplitter + tree-sitter
@@ -293,7 +317,13 @@ class EmbedHandler(BaseHTTPRequestHandler):
             self._json_response(200, {
                 'status': 'ok',
                 'model': model_name,
-                'dimensions': dimensions
+                'dimensions': dimensions,
+                'requests': REQUEST_COUNT,
+                'uptime_seconds': int(time.monotonic() - START_TIME),
+                'peak_rss_mb': round(peak_rss_mb()),
+                'phys_footprint_mb': round(phys_footprint_mb() or 0),
+                'mps_driver_mb': round(_mps_driver_memory_mb() or 0),
+                'memory_limit_mb': MAX_MEMORY_MB,
             })
         else:
             try:
@@ -330,6 +360,7 @@ class EmbedHandler(BaseHTTPRequestHandler):
 
     def _handle_embed(self):
         global REQUEST_COUNT
+        data = texts = payload = embeddings = None
         try:
             data = json.loads(self._read_body())
             texts = data.get('texts', [])
@@ -369,11 +400,11 @@ class EmbedHandler(BaseHTTPRequestHandler):
                 'model': model_name,
                 'dimensions': embeddings.shape[1] if len(embeddings.shape) > 1 else len(embeddings)
             }
-            del embeddings
             self._json_response(200, payload)
         except Exception as e:
             self._json_response(500, {'error': str(e)})
         finally:
+            data = texts = payload = embeddings = None
             REQUEST_COUNT += 1
             _release_memory()
             _maybe_self_restart()
@@ -396,6 +427,8 @@ class EmbedHandler(BaseHTTPRequestHandler):
             })
         except Exception as e:
             self._json_response(500, {'error': str(e)})
+        finally:
+            _maybe_self_restart()
 
     def log_message(self, format, *args):
         # Suppress default logging
@@ -427,7 +460,8 @@ def main():
         # Get dimensions from a test embedding
         test_emb = model.encode(['test'], convert_to_numpy=True)
         dimensions = test_emb.shape[1]
-    print(f'[embed-server] Model loaded ({dimensions} dimensions)')
+    print(f'[embed-server] Model loaded ({dimensions} dimensions, device {getattr(model, "device", "unknown")}, '
+          f'peak RSS {peak_rss_mb():.0f} MiB, memory cap {MAX_MEMORY_MB} MiB)')
 
     server = HTTPServer((args.host, args.port), EmbedHandler)
     print(f'[embed-server] Listening on http://{args.host}:{args.port}')
