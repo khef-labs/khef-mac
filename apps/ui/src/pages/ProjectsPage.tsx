@@ -369,23 +369,24 @@ export function ProjectsPage() {
                   <div class={styles.projectName}>{displayName}</div>
                   <div class={styles.projectHandle}>{project.handle}</div>
                 </div>
-                {project.is_favorite && (
-                  <button
-                    type="button"
-                    class={clsx(styles.favoriteButton, styles.favoriteButtonActive)}
-                    aria-label="Unfavorite project"
-                    aria-pressed={true}
-                    data-project-id={project.id}
-                    data-favorite="true"
-                    onClick={(event) => {
-                      event.preventDefault()
-                      event.stopPropagation()
-                      toggleFavorite(project)
-                    }}
-                  >
-                    <Star size={14} fill="currentColor" />
-                  </button>
-                )}
+                <button
+                  type="button"
+                  class={clsx(
+                    styles.favoriteButton,
+                    project.is_favorite && styles.favoriteButtonActive
+                  )}
+                  aria-label={project.is_favorite ? 'Unfavorite project' : 'Favorite project'}
+                  aria-pressed={project.is_favorite}
+                  data-project-id={project.id}
+                  data-favorite={project.is_favorite ? 'true' : 'false'}
+                  onClick={(event) => {
+                    event.preventDefault()
+                    event.stopPropagation()
+                    toggleFavorite(project)
+                  }}
+                >
+                  <Star size={14} fill={project.is_favorite ? 'currentColor' : 'none'} />
+                </button>
               </div>
             )
           })

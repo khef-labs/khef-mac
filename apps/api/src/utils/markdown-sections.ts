@@ -63,26 +63,55 @@ export interface WithinMemorySearchResult {
  */
 export function parseMarkdownSections(content: string): MarkdownSection[] {
   const sections: MarkdownSection[] = [];
-  // Match markdown headings at the start of a line
-  // This regex matches: beginning of line, 1-6 # chars, whitespace, heading text
-  const headingRegex = /^(#{1,6})\s+(.+)$/gm;
-  let match;
+  const headingRegex = /^( {0,3})(#{1,6})[ \t]+(.+?)\s*$/;
+  const fenceRegex = /^ {0,3}(`{3,}|~{3,})/;
+  let offset = 0;
+  let activeFence: { marker: '`' | '~'; length: number } | null = null;
 
-  while ((match = headingRegex.exec(content)) !== null) {
-    const level = match[1].length;
-    const heading = match[2].trim();
-    const start = match.index;
-    // contentStart is after the heading line (including the newline if present)
-    const headingLineEnd = start + match[0].length;
-    const contentStart = content[headingLineEnd] === '\n' ? headingLineEnd + 1 : headingLineEnd;
+  for (const rawLine of content.match(/[^\n]*(?:\n|$)/g) ?? []) {
+    if (!rawLine) continue;
+    const lineStart = offset;
+    offset += rawLine.length;
+    const line = rawLine.replace(/\r?\n$/, '');
+    const fenceMatch = line.match(fenceRegex);
 
-    sections.push({
-      heading,
-      level,
-      start,
-      end: content.length, // will be updated below
-      contentStart
-    });
+    if (activeFence) {
+      if (
+        fenceMatch &&
+        fenceMatch[1][0] === activeFence.marker &&
+        fenceMatch[1].length >= activeFence.length
+      ) {
+        activeFence = null;
+      }
+      continue;
+    }
+
+    if (fenceMatch) {
+      activeFence = {
+        marker: fenceMatch[1][0] as '`' | '~',
+        length: fenceMatch[1].length
+      };
+      continue;
+    }
+
+    const match = line.match(headingRegex);
+    if (!match) continue;
+
+    const level = match[2].length;
+    const heading = match[3].replace(/[ \t]+#+[ \t]*$/, '').trim();
+    const start = lineStart + match[1].length;
+    const headingLineEnd = lineStart + line.length;
+    const contentStart = rawLine.endsWith('\n') ? lineStart + rawLine.length : headingLineEnd;
+
+    if (heading) {
+      sections.push({
+        heading,
+        level,
+        start,
+        end: content.length, // will be updated below
+        contentStart
+      });
+    }
   }
 
   // Calculate end positions (next heading of same/higher level or EOF)

@@ -19,6 +19,9 @@ const DEFAULT_TIERS: Tier[] = [
   { threshold: 0.90, severity: 'error', label: '90%' },
 ];
 
+// Tier configs are for warning/escalation tiers — 'success' would be wrong here
+// and is intentionally excluded from VALID_SEVERITIES even though the
+// NotificationSeverity union accepts it.
 const VALID_SEVERITIES: NotificationSeverity[] = ['info', 'warning', 'error'];
 
 function parseTiers(raw: string | null): Tier[] {

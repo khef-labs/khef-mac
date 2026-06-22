@@ -6,11 +6,13 @@ export function LayoutSection() {
   const { settings, loading, saving, error, success, save, getDescription, clearMessages } = useSettings()
   const [pageWidth, setPageWidth] = useState('')
   const [boardMaxWidth, setBoardMaxWidth] = useState('')
+  const [showPageMetaFooter, setShowPageMetaFooter] = useState(true)
 
   useEffect(() => {
     if (settings) {
       setPageWidth(String(settings.layout.pageWidth))
       setBoardMaxWidth(String(settings.layout.boardMaxWidth))
+      setShowPageMetaFooter(settings.layout.showPageMetaFooter)
     }
   }, [settings])
 
@@ -19,8 +21,8 @@ export function LayoutSection() {
     const bw = parseInt(boardMaxWidth, 10)
     if (isNaN(pw) || pw < 400 || pw > 2000) return
     if (isNaN(bw) || bw < 600 || bw > 3000) return
-    await save({ layout: { pageWidth: pw, boardMaxWidth: bw } })
-  }, [pageWidth, boardMaxWidth, save])
+    await save({ layout: { pageWidth: pw, boardMaxWidth: bw, showPageMetaFooter } })
+  }, [pageWidth, boardMaxWidth, showPageMetaFooter, save])
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -32,6 +34,7 @@ export function LayoutSection() {
         if (settings) {
           setPageWidth(String(settings.layout.pageWidth))
           setBoardMaxWidth(String(settings.layout.boardMaxWidth))
+          setShowPageMetaFooter(settings.layout.showPageMetaFooter)
         }
         clearMessages()
       }
@@ -41,7 +44,9 @@ export function LayoutSection() {
   }, [handleSave, settings, clearMessages])
 
   const hasChanges = settings
-    ? pageWidth !== String(settings.layout.pageWidth) || boardMaxWidth !== String(settings.layout.boardMaxWidth)
+    ? pageWidth !== String(settings.layout.pageWidth) ||
+      boardMaxWidth !== String(settings.layout.boardMaxWidth) ||
+      showPageMetaFooter !== settings.layout.showPageMetaFooter
     : false
 
   if (loading) return <div class={styles.description}>Loading...</div>
@@ -83,6 +88,27 @@ export function LayoutSection() {
           />
           {getDescription('layout.boardMaxWidth') && (
             <p class={styles.description}>{getDescription('layout.boardMaxWidth')}</p>
+          )}
+        </div>
+        <div class={styles.field}>
+          <label class={styles.label} htmlFor="showPageMetaFooter">
+            Dev Tools Toolbar
+          </label>
+          <div class={styles.toggleRow}>
+            <button
+              id="showPageMetaFooter"
+              type="button"
+              class={`${styles.toggle} ${showPageMetaFooter ? styles.toggleOn : ''}`}
+              onClick={() => setShowPageMetaFooter((value) => !value)}
+              role="switch"
+              aria-checked={showPageMetaFooter}
+            >
+              <span class={styles.toggleSlider} />
+            </button>
+            <span class={styles.toggleLabel}>{showPageMetaFooter ? 'Shown' : 'Hidden'}</span>
+          </div>
+          {getDescription('layout.showPageMetaFooter') && (
+            <p class={styles.description}>{getDescription('layout.showPageMetaFooter')}</p>
           )}
         </div>
       </div>

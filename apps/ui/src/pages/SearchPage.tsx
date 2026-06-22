@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useMemo } from 'preact/hooks'
 import { useSearch, useLocation } from 'wouter-preact'
 import { SearchBar, FiltersPanel, ResultsList, SessionResultsList, KeywordSessionResultsList, CommitResultsList, SlackResultsList, SourceCodeResultsList, DocResultsList, type FilterValues } from '../components/search'
-import { MemoryContextMenu, AddToCollectionModal } from '../components/shared'
+import { MemoryContextMenu, AddToCollectionModal, ProjectResultCard, CollectionResultCard, SessionResultCard } from '../components/shared'
 import { ConfirmModal, useToast } from '../components/ui'
 import { useDocumentTitle } from '../hooks'
 import { RotateCcw } from 'lucide-preact'
@@ -18,6 +18,7 @@ import {
   searchDocs,
   getDocsFacets,
   getProjects,
+  getSessions,
   getProjectMemoryTypes,
   getMemoryTypes,
   getMemory,
@@ -26,8 +27,9 @@ import {
   setMemoryMetadataField,
   deleteMemoryMetadataField,
 } from '../lib/api'
+import { whatIsIt, type EntityHit } from '../lib/whatIsIt'
 import { getSettings, loadSettings } from '../lib/settings'
-import type { Memory, Pagination, Project, MemoryType, SessionSearchResult, SessionKeywordSearchResult, CommitSearchResult, SlackSearchResult, SourceCodeSearchResult, DocSearchResult } from '../types'
+import type { Memory, Pagination, Project, MemoryType, SessionSearchResult, SessionKeywordSearchResult, SessionDetail, CommitSearchResult, SlackSearchResult, SourceCodeSearchResult, DocSearchResult } from '../types'
 import { setEditorDeepLink } from '../lib/editorDeepLink'
 import { buildTypeHierarchy, uniqueTypeList } from '../lib/memoryTypes'
 import styles from './SearchPage.module.css'
@@ -134,6 +136,8 @@ export function SearchPage() {
     date_to: params.get('date_to') || '',
     date_range_mode: hasRangeParams,
     pinned: params.get('pinned') || '',
+    syncedClaude: params.get('synced_claude') || '',
+    syncedCodex: params.get('synced_codex') || '',
   }
   if (!urlFilters.type && urlFilters.status) {
     urlFilters.status = ''
@@ -188,6 +192,11 @@ export function SearchPage() {
   const [projectTypeHierarchy, setProjectTypeHierarchy] = useState<Record<string, string[]>>({})
   const [memoryIdFilter, setMemoryIdFilter] = useState<string[]>([])
   const [missingMemoryCount, setMissingMemoryCount] = useState(0)
+  // A single full UUID resolves — via whatIsIt() — to whatever entity it is
+  // (memory/project/collection/session), independent of the active tab.
+  const [idEntity, setIdEntity] = useState<EntityHit | null>(null)
+  // A session nickname (non-UUID) can match multiple sessions sharing the name.
+  const [idSessions, setIdSessions] = useState<SessionDetail[]>([])
   const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
 
   // Context menu state
@@ -256,6 +265,8 @@ export function SearchPage() {
         params.set('sort', newFilters.sort)
       }
       if (newFilters.pinned) params.set('pinned', newFilters.pinned)
+      if (newFilters.syncedClaude) params.set('synced_claude', newFilters.syncedClaude)
+      if (newFilters.syncedCodex) params.set('synced_codex', newFilters.syncedCodex)
       if (newFilters.date_range_mode) {
         if (newFilters.date_from) params.set('date_from', newFilters.date_from)
         if (newFilters.date_to) params.set('date_to', newFilters.date_to)
@@ -630,7 +641,7 @@ export function SearchPage() {
       project_ids: '', type: '', subtype: '', tag: '', handle: '',
       // handleClearAll also wipes the query, so the non-search default applies.
       status: '', sort: 'created_at', date: '', date_from: '', date_to: '',
-      date_range_mode: false, pinned: '',
+      date_range_mode: false, pinned: '', syncedClaude: '', syncedCodex: '',
     }
     setQuery('')
     setFilters(emptyFilters)
@@ -820,11 +831,37 @@ export function SearchPage() {
       setSlackResults([])
       setSourceCodeResults([])
       setDocResults([])
+      setIdEntity(null)
+      setIdSessions([])
       setPagination(null)
     }
 
-    const loadByIds = async () => {
-      const ids = Array.from(new Set(memoryIdFilter))
+    // Single full UUID — identify the entity (memory/project/collection/session)
+    // via whatIsIt(), independent of the active tab, and render its card.
+    const loadSingleId = async (id: string) => {
+      try {
+        const hit = await whatIsIt(id)
+        if (cancelled) return
+        clearAllResults()
+        if (hit.kind === 'memory') {
+          setMemories([hit.memory])
+          setPagination({ total_count: 1, limit: 1, offset: 0, has_more: false })
+          setMissingMemoryCount(0)
+        } else if (hit.kind === 'none') {
+          setMissingMemoryCount(1)
+        } else {
+          setIdEntity(hit)
+          setMissingMemoryCount(0)
+        }
+      } catch (err: any) {
+        if (cancelled) return
+        setError(err.message || 'Failed to resolve id')
+        clearAllResults()
+      }
+    }
+
+    // Multiple comma-separated UUIDs → memory-only multi-lookup (no fallback).
+    const loadByMemoryIds = async (ids: string[]) => {
       try {
         const responses = await Promise.all(
           ids.map(async (id) => {
@@ -851,6 +888,26 @@ export function SearchPage() {
     const loadBySearch = async () => {
       // Session search
       if (urlCollection === 'sessions' && urlQuery) {
+        // A single non-UUID word may be a session nickname (which can match
+        // several sessions sharing the name). Resolve it to session cards
+        // before a transcript search. (Full UUIDs are handled earlier by
+        // whatIsIt on any tab.)
+        const token = urlQuery.trim()
+        if (token && !/\s/.test(token) && !UUID_PATTERN.test(token)) {
+          try {
+            const res = await getSessions({ nickname: token, limit: 20 })
+            if (cancelled) return
+            if (res.sessions.length > 0) {
+              clearAllResults()
+              setIdSessions(res.sessions)
+              return
+            }
+          } catch {
+            // lookup failed — fall through to normal transcript search
+          }
+          if (cancelled) return
+        }
+
         if (urlMode === 'keyword') {
           // Keyword search via PostgreSQL
           try {
@@ -1034,6 +1091,8 @@ export function SearchPage() {
           created_before: dateFilters.created_before,
           tz: timeZone,
           pinned: urlFilters.pinned === 'true' ? true : undefined,
+          syncedClaude: urlFilters.syncedClaude === 'true' ? true : undefined,
+          syncedCodex: urlFilters.syncedCodex === 'true' ? true : undefined,
         })
         if (cancelled) return
         clearAllResults()
@@ -1048,7 +1107,7 @@ export function SearchPage() {
 
     const hasFilters =
       urlQuery || urlFilters.project_ids || urlFilters.type || urlFilters.subtype || urlFilters.tag || urlFilters.handle ||
-      urlFilters.status || urlFilters.pinned || urlFilters.date || urlFilters.date_from || urlFilters.date_to
+      urlFilters.status || urlFilters.pinned || urlFilters.syncedClaude || urlFilters.syncedCodex || urlFilters.date || urlFilters.date_from || urlFilters.date_to
 
     if (!hasFilters && memoryIdFilter.length === 0) {
       clearAllResults()
@@ -1057,10 +1116,19 @@ export function SearchPage() {
 
     setIsLoading(true)
     setError(null)
+    // Clear any entity/session card from a prior lookup.
+    setIdEntity(null)
+    setIdSessions([])
 
     const load = async () => {
-      if (memoryIdFilter.length > 0) {
-        await loadByIds()
+      const uniqueIds = Array.from(new Set(memoryIdFilter))
+      if (uniqueIds.length === 1) {
+        // A single UUID resolves to its entity on ANY tab (memory, project,
+        // collection, or session) via whatIsIt.
+        await loadSingleId(uniqueIds[0])
+      } else if (uniqueIds.length > 1) {
+        // Multiple UUIDs stay memory-only (no cross-entity fallback).
+        await loadByMemoryIds(uniqueIds)
       } else {
         await loadBySearch()
       }
@@ -1072,13 +1140,16 @@ export function SearchPage() {
     return () => {
       cancelled = true
     }
-  }, [searchString, memoryIdFilter, refreshKey])
+  }, [searchString, memoryIdFilter, refreshKey, setLocation])
 
   const hasQuery = !!(
     urlQuery || urlFilters.project_ids || urlFilters.type || urlFilters.subtype || urlFilters.tag || urlFilters.handle ||
-    urlFilters.status || urlFilters.pinned || urlFilters.date || urlFilters.date_from || urlFilters.date_to
+    urlFilters.status || urlFilters.pinned || urlFilters.syncedClaude || urlFilters.syncedCodex || urlFilters.date || urlFilters.date_from || urlFilters.date_to
   )
-  const isMemoryIdQuery = memoryIdFilter.length > 0
+  // A UUID query resolves to an entity card (or memory results) regardless of
+  // the active tab. whatIsIt() classifies a single UUID; multiple UUIDs are
+  // memory-only.
+  const isIdQuery = memoryIdFilter.length > 0
 
   return (
     <div class={styles.page}>
@@ -1379,9 +1450,11 @@ export function SearchPage() {
 
       {error && <div class={styles.error}>{error}</div>}
 
-      {isMemoryIdQuery && (
+      {isIdQuery && (
         <div class={styles.searchHint}>
-          Filtering by {memoryIdFilter.length} memory ID{memoryIdFilter.length !== 1 ? 's' : ''}.
+          {idEntity && idEntity.kind !== 'none' && idEntity.kind !== 'memory'
+            ? `This ID is a ${idEntity.kind}.`
+            : `Looking up ${memoryIdFilter.length} ID${memoryIdFilter.length !== 1 ? 's' : ''}.`}
           {missingMemoryCount > 0 && (
             <span class={styles.searchHintWarning}>
               {' '}({missingMemoryCount} not found)
@@ -1390,44 +1463,81 @@ export function SearchPage() {
         </div>
       )}
 
-      {searchMode === 'semantic' && !isMemoryIdQuery && searchCollection === 'memories' && (
+      {searchMode === 'semantic' && !isIdQuery && searchCollection === 'memories' && (
         <div class={styles.searchHint}>
           Using semantic search. Only query, project, and type filters are supported. Press Enter to search.
         </div>
       )}
 
-      {!isMemoryIdQuery && searchCollection === 'sessions' && (
+      {!isIdQuery && searchCollection === 'sessions' && (
         <div class={styles.searchHint}>
           Searching session transcripts ({searchMode} mode). Press Enter to search.
         </div>
       )}
 
-      {!isMemoryIdQuery && searchCollection === 'commits' && (
+      {!isIdQuery && searchCollection === 'commits' && (
         <div class={styles.searchHint}>
           Searching indexed commit messages (semantic). Press Enter to search.
         </div>
       )}
 
-      {!isMemoryIdQuery && searchCollection === 'slack' && (
+      {!isIdQuery && searchCollection === 'slack' && (
         <div class={styles.searchHint}>
           Searching ingested Slack messages (semantic). Press Enter to search.
         </div>
       )}
 
-      {!isMemoryIdQuery && searchCollection === 'source' && (
+      {!isIdQuery && searchCollection === 'source' && (
         <div class={styles.searchHint}>
           Searching indexed source code (semantic). Press Enter to search.
         </div>
       )}
 
-      {!isMemoryIdQuery && searchCollection === 'docs' && (
+      {!isIdQuery && searchCollection === 'docs' && (
         <div class={styles.searchHint}>
           Searching indexed documents (semantic). Press Enter to search.
         </div>
       )}
 
-      {searchCollection === 'sessions' ? (
-        searchMode === 'keyword' ? (
+      {isIdQuery ? (
+        idEntity?.kind === 'project' ? (
+          <ProjectResultCard
+            project={idEntity.project}
+            onClick={() => setLocation(`/projects/${idEntity.project.id}`)}
+          />
+        ) : idEntity?.kind === 'collection' ? (
+          <CollectionResultCard
+            collection={idEntity.collection}
+            onClick={() => setLocation(`/projects/${idEntity.collection.project_id}/collections/${idEntity.collection.id}`)}
+          />
+        ) : idEntity?.kind === 'session' ? (
+          <div class={styles.sessionCardList}>
+            <SessionResultCard
+              session={idEntity.session}
+              onClick={() => setLocation(`/sessions/${idEntity.session.id}`)}
+            />
+          </div>
+        ) : (
+          <ResultsList
+            memories={memories}
+            pagination={pagination}
+            isLoading={isLoading}
+            hasQuery={hasQuery}
+            onContextMenu={handleContextMenu}
+          />
+        )
+      ) : searchCollection === 'sessions' ? (
+        idSessions.length > 0 ? (
+          <div class={styles.sessionCardList}>
+            {idSessions.map((session) => (
+              <SessionResultCard
+                key={session.id}
+                session={session}
+                onClick={() => setLocation(`/sessions/${session.id}`)}
+              />
+            ))}
+          </div>
+        ) : searchMode === 'keyword' ? (
           <KeywordSessionResultsList
             results={keywordSessionResults}
             isLoading={isLoading}

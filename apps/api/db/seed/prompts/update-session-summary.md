@@ -18,13 +18,33 @@ Your job is to:
 
 ## Output Format (Markdown Only)
 
-Use the same section structure as the existing summary. The standard sections are:
+The updated summary MUST begin with a single coverage line, then a blank line, then the rest of the sections (using the same section structure as the existing summary).
+
+### Session coverage line (REQUIRED — first line of output, no heading)
+
+Emit exactly one line in this format as the very first line of your output:
+
+```
+Session coverage: <earliest> – <latest>
+```
+
+Where `<earliest>` and `<latest>` are ISO-8601 UTC timestamps with trailing `Z`, e.g. `2026-05-21T18:25:16Z`. The separator is an en dash `–` (U+2013) wrapped with single spaces.
+
+Derive the values as follows:
+- `<earliest>` is the earliest timestamp covered by either the existing summary or the current transcript. If the existing summary already has a `Session coverage:` line on its first non-empty line, parse and preserve its `<earliest>` value as the floor. Otherwise use the earliest timestamp parseable from the transcript.
+- `<latest>` is the latest timestamp parseable from the current transcript.
+
+If neither source yields a timestamp, emit `Session coverage: unknown`.
+
+Then a blank line, then the rest of the sections. The coverage line is NOT under a heading — it stands alone above the headings.
+
+The standard sections are:
 
 ### Nickname / Date
-The session nickname, if available, and the summary generation timestamp. Use the value inside the `<generated_at>` tag in the input (an ISO-8601 UTC timestamp) — convert it to a readable local form, e.g., "April 16, 2026 · 12:45 UTC". This stamps **this update**, not the original summary. Do not invent a date.
+The session nickname and the summary generation timestamp. Use the nickname inside the `<session_nickname>` tag in the input VERBATIM — do not infer, abbreviate, or invent a nickname, and do not pull one from the transcript body. If no `<session_nickname>` tag is present, omit the nickname rather than guessing. For the date, use the value inside the `<generated_at>` tag (an ISO-8601 UTC timestamp) — convert it to a readable local form, e.g., "April 16, 2026 · 12:45 UTC". This stamps **this update**, not the original summary. Do not invent a date.
 
 ### Overview
-1–2 sentences describing the session's overall goal and final state (update if needed). If the transcript includes a session nickname, include it here (e.g., "Session **ridge** focused on...").
+1–2 sentences describing the session's overall goal and final state (update if needed). If a `<session_nickname>` tag is present, you may reference that exact nickname (e.g., "Session **ridge** focused on..."). Never substitute a nickname found in the transcript body.
 
 ### Session Flow
 Chronological bullets describing the major phases of the session.

@@ -82,7 +82,7 @@ This file exists so khef can discover Codex as an installed assistant on this ma
 Project-specific instructions should live in repository `AGENTS.md` or `AGENTS.local.md` files.
 User-level khef rules can later be synced here with:
 
-`npm run sync:user-rules-to-disk`
+`npm run db:seed:sync -- user`
 EOF
   echo "Created ${AGENTS_PATH}"
 else
@@ -141,5 +141,5 @@ Next steps:
 1. Restart Codex so it reloads ~/.codex/config.toml.
 2. Restart the khef API, or open the Codex assistant page and trigger config discovery.
 3. In Codex, run /mcp and confirm the khef server appears.
-4. Optional: run npm run sync:user-rules-to-disk to populate ~/.codex/AGENTS.md with khef-managed rules.
+4. Optional: run npm run db:seed:sync -- user to populate ~/.codex/AGENTS.md with khef-managed core rules (those flagged sync_to_codex).
 EOF

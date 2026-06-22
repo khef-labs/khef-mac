@@ -1,5 +1,5 @@
 import { query, querySingle, getClient } from '../../db/client';
-import { KapiError } from './definitions';
+import { KapiError } from './folders';
 import { decryptSecret, encryptSecret, isSecretKeyConfigured } from './secrets';
 import type { KapiEnvVar, KapiEnvironment } from './types';
 

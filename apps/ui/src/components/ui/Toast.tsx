@@ -45,7 +45,7 @@ export function ToastProvider({ children }: ToastProviderProps) {
     if (toast) {
       setVisible(true)
       if (toast.persistent) return
-      const duration = toast.action ? 4000 : 1500
+      const duration = toast.action ? 4000 : 3500
       const timer = setTimeout(() => {
         setVisible(false)
         setTimeout(() => setToast(null), 200)

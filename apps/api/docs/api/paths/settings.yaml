@@ -6,6 +6,10 @@ Settings:
     summary: Get all settings
     description: |
       Returns all settings as key-value pairs with metadata (description, value_type).
+      Notable layout settings:
+      - layout.pageWidth
+      - layout.boardMaxWidth
+      - layout.showPageMetaFooter
       Notable export settings:
       - export.imageTheme
       - export.diagramScale (legacy Kroki PNG scale, 1–4)

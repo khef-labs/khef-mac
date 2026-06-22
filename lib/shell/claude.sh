@@ -1,11 +1,24 @@
 #!/bin/bash
+#
+# claude.sh — Claude Code session helpers.
+#
+# Sourced automatically by `khef.sh`. Can also be sourced directly:
+#   source ~/projects/khef-labs/khef/lib/shell/claude.sh
+#
+# Provides:
+#   - `clauderesume` / `cr`  — list or resume Claude Code sessions for the
+#                              current project, using khef's session DB for
+#                              nicknames.
+#
+# Assistant-agnostic helpers (`kfr`, `kf`, `kv`, `clearname`, `kcr`) live in
+# `khef.sh`. Codex equivalents live in `codex.sh`.
 
-# Khef shell helpers — source from ~/.bash_profile:
-#   source ~/projects/khef/lib/shell/claude.sh
+# Fall back when khef.sh hasn't initialized these yet (allows sourcing this
+# file directly for back-compat).
+: "${KHEF_DIR:=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
+: "${KHEF_API:=${KHEF_API_URL:-http://localhost:3201}}"
 
-KHEF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-
-# Resume a recent Claude Code session for the current project
+# Resume a recent Claude Code session for the current project.
 # Usage: clauderesume [nickname-or-prefix]
 #   clauderesume        # list top 5 sessions, pick interactively
 #   clauderesume leann  # resume latest session with nickname "leann"
@@ -16,7 +29,7 @@ clauderesume() {
     local encoded=$(pwd | sed 's|/|-|g')
     local sessions_dir="$HOME/.claude/projects/$encoded"
     local project=$(basename "$(pwd)")
-    local api="http://localhost:3201/api"
+    local api="$KHEF_API/api"
 
     if [ ! -d "$sessions_dir" ]; then
         echo "No sessions found for $(pwd)"
@@ -25,15 +38,15 @@ clauderesume() {
 
     # If a prefix was given, try nickname first, then session ID prefix
     if [ -n "$prefix" ]; then
-        # Try nickname lookup via dedicated endpoint (returns full lineage, ASC by started_at).
+        # Try nickname lookup via the indexed /api/sessions list (DESC by recency).
         # Prefer the most recent session in this project; fall back to most recent across projects.
         local nick_match=""
-        nick_match=$(curl -sf "$api/sessions/by-nickname/$prefix" 2>/dev/null \
+        nick_match=$(curl -sf "$api/sessions?nickname=$prefix&limit=50" 2>/dev/null \
             | jq -r --arg project "$project" '
                 (.sessions // []) as $all
-                | ($all | map(select(.project_handle == $project))) as $scoped
+                | ($all | map(select(.project.handle == $project))) as $scoped
                 | (if ($scoped | length) > 0 then $scoped else $all end)
-                | (last // {})
+                | (first // {})
                 | .session_id // empty')
 
         if [ -n "$nick_match" ]; then
@@ -60,9 +73,15 @@ clauderesume() {
         return
     fi
 
-    # List mode: fetch sessions with nicknames from API, fall back to local files
+    # List mode: fetch sessions with nicknames from API, fall back to local files.
+    # Restrict to claude-code sessions (cr resumes via `claude --resume`, so codex
+    # sessions don't belong and also show no Claude nickname). Over-fetch, then drop
+    # subagent (Task-tool) transcripts — their session_id starts with "agent-" and
+    # they never get a nickname — and keep the 5 most recent real sessions so the
+    # list isn't crowded out by codex/subagent noise.
     local api_sessions=""
-    api_sessions=$(curl -sf "$api/sessions?project=$project&limit=5&sort=started_at&order=desc" 2>/dev/null)
+    api_sessions=$(curl -sf "$api/sessions?project=$project&assistant=claude-code&limit=50&sort=started_at&order=desc" 2>/dev/null)
+    api_sessions=$(echo "$api_sessions" | jq '{sessions: ([.sessions[] | select(.session_id | startswith("agent-") | not)][0:5])}' 2>/dev/null)
 
     if [ -n "$api_sessions" ] && echo "$api_sessions" | jq -e '.sessions | length > 0' > /dev/null 2>&1; then
         local count=$(echo "$api_sessions" | jq '.sessions | length')
@@ -98,8 +117,9 @@ clauderesume() {
             return 1
         fi
     else
-        # Fallback: local file listing (API unavailable)
-        local files=($(ls -t "$sessions_dir"/*.jsonl 2>/dev/null | head -5))
+        # Fallback: local file listing (API unavailable). Skip subagent
+        # transcripts (agent-*.jsonl) so the list matches the API path.
+        local files=($(ls -t "$sessions_dir"/*.jsonl 2>/dev/null | grep -v '/agent-' | head -5))
         if [ ${#files[@]} -eq 0 ]; then
             echo "No sessions found for $(pwd)"
             return 1
@@ -132,36 +152,4 @@ clauderesume() {
     fi
 }
 
-# Clear the iTerm2 session badge variables (claude_nickname, claude_session, claude_session_short, claude_badge)
-# Usage: clearname
-clearname() {
-    local sid="${ITERM_SESSION_ID#*:}"
-    if [ -z "$sid" ]; then
-        echo "Not running in iTerm2 (ITERM_SESSION_ID not set)"
-        return 1
-    fi
-    for v in claude_nickname claude_session claude_session_short claude_badge; do
-        printf '\033]1337;SetUserVar=%s=\007' "$v" > /dev/tty 2>/dev/null || true
-        osascript \
-            -e 'tell application "iTerm2"' \
-            -e 'repeat with w in windows' \
-            -e 'repeat with t in tabs of w' \
-            -e 'repeat with s in sessions of t' \
-            -e "if id of s is \"$sid\" then" \
-            -e "tell s to set variable named \"user.$v\" to \"\"" \
-            -e 'end if' \
-            -e 'end repeat' \
-            -e 'end repeat' \
-            -e 'end repeat' \
-            -e 'end tell' >/dev/null 2>&1 || true
-    done
-}
-
 alias cr="clauderesume"
-# Companion to `cr` for codex sessions. `cdr briny` resumes the most recent
-# codex session with that khef nickname via the codeks wrapper (which handles
-# the nickname → session UUID lookup before invoking `codex resume`).
-alias cdr="codeks resume"
-alias kfr="source $KHEF_DIR/lib/shell/claude.sh"
-alias kf="$KHEF_DIR/scripts/kf-edit.sh"
-alias kv="$KHEF_DIR/scripts/voice/kf-voice.sh"

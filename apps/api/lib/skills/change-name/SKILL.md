@@ -24,7 +24,15 @@ Your session ID is in the `UserPromptSubmit` hook output (e.g., `Session ID: <uu
 Run this bash command to update the terminal badge so it reflects the new name:
 
 ```bash
-osascript -e "tell application \"iTerm2\" to tell current session of current tab of current window to set variable named \"user.claude_nickname\" to \"NEW_NAME\"" > /dev/null 2>&1
+NICK="NEW_NAME"
+SHORT=$(osascript -e 'tell application "iTerm2" to tell current session of current tab of current window to get variable named "user.khef_session_short"' 2>/dev/null || true)
+BADGE="$NICK${SHORT:+ ($SHORT)}"
+osascript \
+  -e 'tell application "iTerm2" to tell current session of current tab of current window to set variable named "user.khef_nickname" to "'"$NICK"'"' \
+  -e 'tell application "iTerm2" to tell current session of current tab of current window to set variable named "user.khef_badge" to "'"$BADGE"'"' \
+  -e 'tell application "iTerm2" to tell current session of current tab of current window to set variable named "user.claude_nickname" to "'"$NICK"'"' \
+  -e 'tell application "iTerm2" to tell current session of current tab of current window to set variable named "user.claude_badge" to "'"$BADGE"'"' \
+  > /dev/null 2>&1
 ```
 
 Replace `NEW_NAME` with the claimed nickname.

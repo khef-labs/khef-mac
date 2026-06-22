@@ -108,6 +108,8 @@ export interface ProjectFilterValues {
   date_to: string
   date_range_mode: boolean
   pinned: string // '' | 'true'
+  syncedClaude: string // '' | 'true'
+  syncedCodex: string // '' | 'true'
   search_mode: string // '' | 'semantic'
 }
 
@@ -211,6 +213,8 @@ export function ProjectFiltersPanel({
       date_to: '',
       date_range_mode: false,
       pinned: '',
+      syncedClaude: '',
+      syncedCodex: '',
       search_mode: '',
     })
   }
@@ -222,6 +226,8 @@ export function ProjectFiltersPanel({
   if (filters.handle) activeFilters.push(['handle', filters.handle])
   if (filters.status) activeFilters.push(['status', filters.status])
   if (filters.pinned) activeFilters.push(['pinned', filters.pinned])
+  if (filters.syncedClaude) activeFilters.push(['syncedClaude', filters.syncedClaude])
+  if (filters.syncedCodex) activeFilters.push(['syncedCodex', filters.syncedCodex])
   if (filters.date_range_mode) {
     if (filters.date_from) activeFilters.push(['date_from', filters.date_from])
     if (filters.date_to) activeFilters.push(['date_to', filters.date_to])
@@ -421,6 +427,10 @@ export function ProjectFiltersPanel({
               displayValue = getTypeLabel(value)
             } else if (key === 'pinned') {
               displayValue = 'Pinned'
+            } else if (key === 'syncedClaude') {
+              displayValue = 'Claude'
+            } else if (key === 'syncedCodex') {
+              displayValue = 'Codex'
             } else if (key === 'handle') {
               displayValue = `Handle: ${value}`
             } else if (key === 'date') {

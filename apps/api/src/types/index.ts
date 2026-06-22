@@ -21,6 +21,7 @@ export interface Project {
   is_favorite: boolean;
   created_at: Date;
   updated_at: Date;
+  metadata?: Record<string, string>;
 }
 
 export interface MemoryTypeRecord {

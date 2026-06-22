@@ -1,7 +1,10 @@
-import { Copy, Check, Download, ChevronLeft, ChevronRight, ImageDown, FileText, MessageSquareText, FileDown, Network, HardDriveDownload, Pin, Layers } from 'lucide-preact'
+import { Copy, Check, Download, ChevronLeft, ChevronRight, ImageDown, FileText, MessageSquareText, FileDown, Network, HardDriveDownload, Pin, Layers, RefreshCw } from 'lucide-preact'
 import clsx from 'clsx'
+import { useState } from 'preact/hooks'
 import { CANVAS_TYPES } from './lib'
 import { getSettings } from '../../lib/settings'
+import { syncMemoryRule, syncMemoryKnowledge } from '../../lib/api'
+import { useToast } from '../../components/ui'
 import type { useMemoryContentEditor } from './useMemoryContentEditor'
 import type { Memory, Project, GraphData } from '../../types'
 import styles from '../MemoryPage.module.css'
@@ -39,6 +42,65 @@ export function MemoryTopNav({
   setLocation,
   setShowAddToCollection,
 }: Props) {
+  const [syncing, setSyncing] = useState(false)
+  const { showToast } = useToast()
+
+  // assistant-rule syncs via the rules endpoint; knowledge types via the knowledge endpoint.
+  const isRuleType = memory.type === 'assistant-rule'
+  const isKnowledgeType = memory.type === 'commands' || memory.type === 'context' || memory.type === 'pattern'
+  const isSyncable = isRuleType || isKnowledgeType
+
+  const handleSync = async () => {
+    if (syncing) return
+    setSyncing(true)
+    try {
+      if (isRuleType) {
+        const res = await syncMemoryRule(memory.id)
+        const claudeChanged = res.claude_action !== 'unchanged'
+        const codexChanged = res.codex_action !== 'unchanged'
+        let message: string
+        if (!res.sync_to_claude && !res.sync_to_codex) {
+          // Rule isn't eligible for either surface (deprecated, or both opt-outs).
+          message = 'Rule not synced — opted out of both Claude and Codex'
+        } else if (claudeChanged && codexChanged) {
+          message = `Rule synced — Claude ${res.claude_action}, Codex ${res.codex_action}`
+        } else if (claudeChanged) {
+          message =
+            res.claude_action === 'created' ? `Rule synced to Claude — ${res.handle}.md created` :
+            res.claude_action === 'updated' ? `Rule synced to Claude — ${res.handle}.md updated` :
+            `Rule removed from Claude — ${res.handle}.md`
+        } else if (codexChanged) {
+          message = `Rule synced to Codex — ${res.codex_action}`
+        } else {
+          message = 'Rule already up to date'
+        }
+        showToast(message)
+      } else {
+        const res = await syncMemoryKnowledge(memory.project_id, memory.id)
+        const action = res.memory_action
+        let message: string
+        if (!res.sync_to_claude) {
+          message = action === 'removed'
+            ? `Knowledge removed from disk — ${res.handle}.md`
+            : 'Knowledge memory not synced — opted out of Claude'
+        } else if (action === 'created') {
+          message = `Knowledge synced — ${res.handle}.md created`
+        } else if (action === 'updated') {
+          message = `Knowledge synced — ${res.handle}.md updated`
+        } else if (action === 'removed') {
+          message = `Knowledge removed from disk — ${res.handle}.md`
+        } else {
+          message = 'Knowledge already up to date'
+        }
+        showToast(message)
+      }
+    } catch (err: any) {
+      showToast(err?.message || 'Sync failed', undefined, { variant: 'error' })
+    } finally {
+      setSyncing(false)
+    }
+  }
+
   return (
     <>
       {collectionParams && collectionName && memory && (
@@ -94,6 +156,20 @@ export function MemoryTopNav({
             <Pin size={16} />
             {memory.is_pinned ? 'Pinned' : 'Pin'}
           </button>
+          {isSyncable && (
+            <button
+              class={styles.exportButton}
+              onClick={handleSync}
+              disabled={syncing}
+              title={isRuleType
+                ? "Sync this project's rules to disk (CLAUDE.md / AGENTS.md)"
+                : "Sync this project's knowledge to disk (KF-PROJECT-KNOWLEDGE.md)"}
+              data-testid="memory-page--sync"
+            >
+              <RefreshCw size={16} />
+              {syncing ? 'Syncing…' : 'Sync'}
+            </button>
+          )}
           {hasCollections && (
             <button
               class={styles.exportButton}

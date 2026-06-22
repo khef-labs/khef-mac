@@ -108,6 +108,46 @@ describe('Collections', () => {
     });
   });
 
+  describe('Global collection by id', () => {
+    it('should return a single collection with project metadata and memory count', async () => {
+      await client.query(
+        'INSERT INTO collection_memories (collection_id, memory_id, position) VALUES ($1, $2, 0)',
+        [collectionA, memoryA]
+      );
+
+      const res = await app.inject({ method: 'GET', url: `/api/collections/${collectionA}` });
+      expect(res.statusCode).toBe(200);
+      const body = JSON.parse(res.payload);
+      expect(body.collection.id).toBe(collectionA);
+      expect(body.collection.handle).toBe('col-a');
+      expect(body.collection.project_id).toBe(projectA);
+      expect(body.collection.project_handle).toBe('proj-a');
+      expect(body.collection.project_name).toBe('Project A');
+      expect(body.collection.memory_count).toBe(1);
+    });
+
+    it('should return 0 memory count for an empty collection', async () => {
+      const res = await app.inject({ method: 'GET', url: `/api/collections/${collectionB}` });
+      expect(res.statusCode).toBe(200);
+      expect(JSON.parse(res.payload).collection.memory_count).toBe(0);
+    });
+
+    it('should return 400 for a non-UUID id', async () => {
+      const res = await app.inject({ method: 'GET', url: '/api/collections/not-a-uuid' });
+      expect(res.statusCode).toBe(400);
+      expect(JSON.parse(res.payload).error).toBe('id must be a UUID');
+    });
+
+    it('should return 404 for an unknown collection id', async () => {
+      const res = await app.inject({
+        method: 'GET',
+        url: '/api/collections/00000000-0000-0000-0000-000000000000',
+      });
+      expect(res.statusCode).toBe(404);
+      expect(JSON.parse(res.payload).error).toBe('Collection not found');
+    });
+  });
+
   describe('Cross-project add to collection', () => {
     it('should allow adding a memory from another project', async () => {
       const res = await app.inject({

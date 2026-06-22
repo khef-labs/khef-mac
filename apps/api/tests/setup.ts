@@ -40,6 +40,7 @@ export async function setupTestDb() {
     DROP TABLE IF EXISTS active_sessions CASCADE;
     DROP TABLE IF EXISTS session_team_members CASCADE;
     DROP TABLE IF EXISTS session_teams CASCADE;
+    DROP TABLE IF EXISTS session_compactions CASCADE;
     DROP TABLE IF EXISTS session_chunks CASCADE;
     DROP TABLE IF EXISTS sessions CASCADE;
     DROP TABLE IF EXISTS gemini_messages CASCADE;
@@ -65,6 +66,7 @@ export async function setupTestDb() {
     DROP TABLE IF EXISTS files CASCADE;
     DROP TABLE IF EXISTS memory_metadata CASCADE;
     DROP TABLE IF EXISTS project_metadata CASCADE;
+    DROP TABLE IF EXISTS metadata CASCADE;
     DROP TABLE IF EXISTS settings CASCADE;
     DROP TABLE IF EXISTS memory_relations CASCADE;
     DROP TABLE IF EXISTS relation_types CASCADE;

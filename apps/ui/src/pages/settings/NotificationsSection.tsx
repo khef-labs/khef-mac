@@ -1,7 +1,12 @@
 import { useState, useEffect, useCallback, useMemo } from 'preact/hooks'
-import { Plus, Trash2, HardDrive, Clock } from 'lucide-preact'
+import { Plus, Trash2, HardDrive, Clock, Zap, Bell } from 'lucide-preact'
 import clsx from 'clsx'
 import { useSettings } from './useSettings'
+import {
+  desktopPermission,
+  requestDesktopPermission,
+  desktopNotificationsSupported,
+} from '../../lib/desktopNotifications'
 import sharedStyles from './SettingsShared.module.css'
 import styles from './NotificationsSection.module.css'
 
@@ -79,6 +84,15 @@ export function NotificationsSection() {
   const [itermWarnGb, setItermWarnGb] = useState('20')
   const [sessionContextEnabled, setSessionContextEnabled] = useState(true)
   const [tierDrafts, setTierDrafts] = useState<TierDraft[]>([])
+  const [bellEnabled, setBellEnabled] = useState(true)
+  const [liveMessageEnabled, setLiveMessageEnabled] = useState(true)
+  // Server-side native OS banner on the advisory (saved setting, independent of
+  // the browser-permission mirror below).
+  const [osBannerEnabled, setOsBannerEnabled] = useState(true)
+  // Desktop notifications are gated SOLELY on the browser's Notification
+  // permission — no khef-side toggle persists. This is live browser state, not
+  // a saved setting ('granted' | 'denied' | 'default' | 'unsupported').
+  const [permission, setPermission] = useState<NotificationPermission | 'unsupported'>(desktopPermission())
 
   useEffect(() => {
     if (settings) {
@@ -86,8 +100,25 @@ export function NotificationsSection() {
       setItermWarnGb(bytesToGB(settings.memory.itermWarnBytes))
       setSessionContextEnabled(settings.sessionContext.watchEnabled)
       setTierDrafts(tiersToDraft(settings.sessionContext.tiers))
+      setBellEnabled(settings.notifications.triggered.bell)
+      setLiveMessageEnabled(settings.notifications.kdag.liveMessage)
+      setOsBannerEnabled(settings.notifications.desktop.osBanner)
     }
   }, [settings])
+
+  const desktopSupported = desktopNotificationsSupported()
+
+  // The "Enable" button is the permission gesture. Requesting permission must
+  // happen from a user click. denied/unsupported can't be recovered here (the
+  // browser won't re-prompt) — the user changes it in browser site settings.
+  const handleEnableDesktop = useCallback(async () => {
+    if (!desktopNotificationsSupported()) {
+      setPermission('unsupported')
+      return
+    }
+    const result = await requestDesktopPermission()
+    setPermission(result)
+  }, [])
 
   const handleSave = useCallback(async () => {
     const gb = parseFloat(itermWarnGb)
@@ -102,8 +133,13 @@ export function NotificationsSection() {
         watchEnabled: sessionContextEnabled,
         tiers: nextTiers,
       },
+      notifications: {
+        triggered: { bell: bellEnabled },
+        kdag: { liveMessage: liveMessageEnabled },
+        desktop: { osBanner: osBannerEnabled },
+      },
     })
-  }, [watchEnabled, itermWarnGb, sessionContextEnabled, tierDrafts, save])
+  }, [watchEnabled, itermWarnGb, sessionContextEnabled, tierDrafts, bellEnabled, liveMessageEnabled, osBannerEnabled, save])
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -117,6 +153,9 @@ export function NotificationsSection() {
           setItermWarnGb(bytesToGB(settings.memory.itermWarnBytes))
           setSessionContextEnabled(settings.sessionContext.watchEnabled)
           setTierDrafts(tiersToDraft(settings.sessionContext.tiers))
+          setBellEnabled(settings.notifications.triggered.bell)
+          setLiveMessageEnabled(settings.notifications.kdag.liveMessage)
+          setOsBannerEnabled(settings.notifications.desktop.osBanner)
         }
         clearMessages()
       }
@@ -133,7 +172,10 @@ export function NotificationsSection() {
     ? watchEnabled !== settings.memory.watchEnabled ||
       gbToBytes(parseFloat(itermWarnGb) || 0) !== settings.memory.itermWarnBytes ||
       sessionContextEnabled !== settings.sessionContext.watchEnabled ||
-      tiersDirty
+      tiersDirty ||
+      bellEnabled !== settings.notifications.triggered.bell ||
+      liveMessageEnabled !== settings.notifications.kdag.liveMessage ||
+      osBannerEnabled !== settings.notifications.desktop.osBanner
     : false
 
   const updateTier = (idx: number, patch: Partial<TierDraft>) => {
@@ -306,6 +348,88 @@ export function NotificationsSection() {
               hidden until the session reaches a higher tier.
             </p>
           </div>
+        </div>
+      </section>
+
+      {/* Triggered jobs */}
+      <section class={styles.card}>
+        <header class={styles.cardHeader}>
+          <div class={styles.cardHeaderLeft}>
+            <span class={styles.cardIcon}><Zap size={16} /></span>
+            <div>
+              <h2 class={styles.cardTitle}>Triggered jobs</h2>
+              <div class={styles.cardSubtitle}>
+                Notifications when a kdag job finishes. Bell and live-message channels.
+              </div>
+            </div>
+          </div>
+        </header>
+        <div class={styles.cardBody}>
+          <div class={styles.fieldRow}>
+            <div class={styles.fieldRowLeft}>
+              <div class={styles.fieldLabel}>Bell + toast</div>
+              <p class={styles.fieldHelp}>
+                In-app bell badge and toast for trigger-launched job completions only. Manual / mcp / schedule
+                jobs are silent for this channel regardless. Per-trigger silencing lives on each trigger's
+                detail panel.
+              </p>
+            </div>
+            <Toggle
+              checked={bellEnabled}
+              onChange={setBellEnabled}
+              label="Enable bell + toast for triggered jobs"
+            />
+          </div>
+          <div class={styles.fieldRow}>
+            <div class={styles.fieldRowLeft}>
+              <div class={styles.fieldLabel}>Live message</div>
+              <p class={styles.fieldHelp}>
+                When set, a live message is delivered to a job's target session on completion. Applies to ANY
+                job with a notify_session_id set (trigger / schedule / manual / mcp). Per-trigger silencing
+                still applies for trigger-launched jobs.
+              </p>
+            </div>
+            <Toggle
+              checked={liveMessageEnabled}
+              onChange={setLiveMessageEnabled}
+              label="Enable live-message delivery on job completion"
+            />
+          </div>
+        </div>
+      </section>
+
+      {/* Desktop notifications — gated solely on browser permission */}
+      <section class={styles.card}>
+        <header class={styles.cardHeader}>
+          <div class={styles.cardHeaderLeft}>
+            <span class={styles.cardIcon}><Bell size={16} /></span>
+            <div>
+              <h2 class={styles.cardTitle}>Desktop notifications</h2>
+            </div>
+          </div>
+        </header>
+        <div class={styles.cardBody}>
+          <div class={styles.fieldRow}>
+            <div class={styles.fieldRowLeft}>
+              <div class={styles.fieldLabel}>Native banner</div>
+              <p class={styles.fieldHelp}>
+                Posts server-side macOS banners for the “summarize before /compact” advisory and for kdag jobs
+                that opt in with notify_os_banner. Works even when no khef tab is open.
+              </p>
+            </div>
+            <Toggle
+              checked={osBannerEnabled}
+              onChange={setOsBannerEnabled}
+              label="Enable server-side native banners"
+            />
+          </div>
+          {/* Browser permission is a separate, gesture-gated capability — surface
+              the Enable button only while it can still be granted. */}
+          {desktopSupported && permission === 'default' && (
+            <button type="button" class={styles.saveButton} onClick={() => void handleEnableDesktop()}>
+              Also allow browser notifications
+            </button>
+          )}
         </div>
       </section>
 

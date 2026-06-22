@@ -3,7 +3,7 @@
 .layout {
   position: fixed;
   top: 0;
-  bottom: 36px; /* room for PageMetaFooter bar */
+  bottom: var(--page-meta-footer-height, 36px); /* room for PageMetaFooter bar */
   /* AppShell sidebar is 240px */
   left: 240px;
   right: 0;
@@ -27,8 +27,8 @@
   border-right: 1px solid var(--border);
   overflow: hidden;
   min-width: 0;
-  margin-bottom: -36px;
-  padding-bottom: 36px;
+  margin-bottom: var(--page-meta-footer-height-negative, -36px);
+  padding-bottom: var(--page-meta-footer-height, 36px);
 }
 
 .footerSpacer {
@@ -36,7 +36,7 @@
   bottom: 0;
   left: 240px;
   right: 0;
-  height: 36px;
+  height: var(--page-meta-footer-height, 36px);
   background:
     linear-gradient(to right, var(--surface) 259px, var(--border) 259px, var(--border) 260px, var(--bg) 260px);
   border-top: 1px solid var(--border);

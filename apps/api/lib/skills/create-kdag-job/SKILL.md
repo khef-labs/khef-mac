@@ -219,6 +219,63 @@ export_kdag_job(job_id: "<id>", path: "/tmp/my-job-export")
 
 Writes individual files per step with auto-detected extensions (.json, .csv, .md).
 
+## Scheduling and Triggering Jobs
+
+Beyond running a job once, the **task runner** (a background worker, default 30s tick) fires kdag jobs automatically. Two kinds, both surfaced in the Kdag UI (`/kdag/schedules`, `/kdag/triggers`) and managed via MCP tools. Agents are the primary authors; the UI is for humans to tune and oversee.
+
+Both kinds point at a kdag job via a `kdag_job_request` — the same body shape `create_kdag_job` / `POST /api/kdag/job` accepts (e.g. `{ job_type: "session_summary", mode: "incremental" }` or `{ definition_key: "custom", prompt_text: "..." }`). The `job_definition_id` is **derived** from that request automatically — never supply it. Each firing produces a normal kdag job that shows up in the Jobs list and is traced through a fire ledger.
+
+### Schedules (cron-driven)
+
+A schedule fires its job on a cron expression.
+
+```
+create_schedule(
+  name: "Nightly summary sweep",
+  cron_expression: "0 3 * * *",        # standard 5-field cron
+  timezone: "UTC",                      # optional, default UTC
+  kdag_job_request: { definition_key: "custom", prompt_text: "..." },
+  misfire_policy: "fire_once",          # skip | fire_once | catch_up (default fire_once)
+)
+```
+
+- **misfire_policy** controls what happens when the runner was down across one or more occurrences: `skip` (drop stale), `fire_once` (collapse misses into one), `catch_up` (replay each, capped by `catch_up_max`, default 50).
+- `run_schedule_now(schedule_id)` fires immediately without advancing the cron clock.
+- `next_run_at` is recomputed automatically when the cron or timezone changes.
+
+Tools: `list_schedules`, `get_schedule`, `create_schedule`, `update_schedule`, `delete_schedule`, `run_schedule_now`.
+
+### Triggers (condition-driven)
+
+A trigger fires when a built-in **condition evaluator** reports a match, debounced per match. The evaluator returns a per-match override that is **top-level merged** into the trigger's `kdag_job_request` template (e.g. `archived_snapshot_count_per_session` injects the matched `session_id`).
+
+```
+list_condition_types()                  # see available evaluators first
+
+create_trigger(
+  name: "Auto-consolidate sessions with many summaries",
+  condition_type: "archived_snapshot_count_per_session",
+  condition_config: { scope: "all", threshold_count: 15 },
+  debounce_seconds: 1800,               # min seconds between fires per match (default 600)
+  kdag_job_request: { job_type: "session_summary", mode: "consolidate" },
+  enabled: false,                       # default true
+)
+```
+
+- **Dry-run before enabling:** `evaluate_trigger(trigger_id)` returns the matches it WOULD fire without firing anything. Always preview a new trigger this way.
+- **Debounce** uses a deterministic window (floor of now to the `debounce_seconds` boundary). Two evaluations in the same window fire at most once per match (`dedupe_key`).
+- Current evaluators (call `list_condition_types` for the authoritative set):
+  - `archived_snapshot_count_per_session` — sessions whose live summary snapshot count exceeds `threshold_count` and have no pending/running summary job. Per-match override carries `(session_id)` for consolidation.
+  - (An auto-summarize `session_token_count` evaluator existed previously but was removed — its window/watermark re-arm model never worked reliably. Session summaries are manual-only now.)
+- One trigger ships **disabled**, opt-in:
+  - **"Auto-consolidate sessions with many summaries"** — `archived_snapshot_count_per_session` → `consolidate-session-summaries`.
+
+Tools: `list_triggers`, `get_trigger`, `create_trigger`, `update_trigger`, `delete_trigger`, `evaluate_trigger`, `list_condition_types`.
+
+### Fire ledgers and crash safety
+
+Every fire attempt is a claim-first ledger row (`kdag.schedule_fires` / `kdag.trigger_fires`) inserted **before** the job is created, so a crash mid-fire never double-fires. Statuses: `claimed` → `queued` (success) | `failed_to_create` | `failed_to_run` | `abandoned` (swept after 3× the tick interval) | `skipped`. A failed fire never blocks the next occurrence — no automatic retry. Inspect runner health with `get_task_runner_status` and crashed claims with `list_stuck_claims`.
+
 ## Key Rules and Pitfalls
 
 1. **Job inputs are immutable.** Rerun/retry uses the same stored inputs. Create a new job when inputs must change.
@@ -257,3 +314,11 @@ Writes individual files per step with auto-detected extensions (.json, .csv, .md
 | Get step detail | `get_kdag_step(job_id, step)` |
 | Export to disk | `export_kdag_job(job_id, path)` |
 | List jobs | `list_kdag_jobs` |
+| List/get schedule | `list_schedules`, `get_schedule(schedule_id)` |
+| Create/update/delete schedule | `create_schedule(...)`, `update_schedule(schedule_id, ...)`, `delete_schedule(schedule_id)` |
+| Fire a schedule now | `run_schedule_now(schedule_id)` |
+| List/get trigger | `list_triggers`, `get_trigger(trigger_id)` |
+| Create/update/delete trigger | `create_trigger(...)`, `update_trigger(trigger_id, ...)`, `delete_trigger(trigger_id)` |
+| Dry-run a trigger | `evaluate_trigger(trigger_id)` |
+| List condition evaluators | `list_condition_types` |
+| Runner health / stuck fires | `get_task_runner_status`, `list_stuck_claims` |

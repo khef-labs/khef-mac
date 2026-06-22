@@ -4,7 +4,8 @@ import { Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { KhefClient } from "../clients/khef-client.js";
 import type { DbClient } from "../clients/db-client.js";
 import type { ToolResult } from "../types.js";
-import { formatSessionSearchResults, formatSessionProjects, formatSessionList, formatSyncedSessionList, formatSyncedSession, formatSessionLineage, formatSessionLineageExport, formatSessionLineageTokenCount, formatReadSession } from "../formatters/sessions.js";
+import { formatSessionSearchResults, formatSessionProjects, formatSessionList, formatSyncedSessionList, formatSyncedSession, formatReadSession } from "../formatters/sessions.js";
+import { resolveCurrentSession } from "../lib/current-session.js";
 
 export const tools: Tool[] = [
   {
@@ -281,7 +282,7 @@ export const tools: Tool[] = [
       },
       nickname: {
         type: "string",
-        description: "Scope to all sessions in a lineage (e.g., 'ridge')",
+        description: "Scope to all sessions sharing this nickname (e.g., 'ridge')",
       },
       project_dir: {
         type: "string",
@@ -371,58 +372,6 @@ export const tools: Tool[] = [
         description: "Force re-sync all sessions, even if file size unchanged (default: false)",
       },
     },
-  },
-},
-
-  {
-  name: "get_session_lineage",
-  description:
-    "Get all sessions sharing a nickname (session lineage). Returns chronological list with summary snapshot IDs and compaction summary chunk IDs. Use this to understand the history of a session thread before continuing work. Call export_session_lineage to write full content to disk for reading.",
-  inputSchema: {
-    type: "object",
-    properties: {
-      nickname: {
-        type: "string",
-        description: "Session nickname to look up (e.g., 'dulci', 'ridge')",
-      },
-    },
-    required: ["nickname"],
-  },
-},
-
-  {
-  name: "export_session_lineage",
-  description:
-    "Export all summaries and compaction summaries for a session lineage to disk. Writes markdown files organized by session, chronologically. Use this when you need to read full summary content — avoids multiple round-trip MCP calls for large content.",
-  inputSchema: {
-    type: "object",
-    properties: {
-      nickname: {
-        type: "string",
-        description: "Session nickname to export (e.g., 'dulci', 'ridge')",
-      },
-      path: {
-        type: "string",
-        description: "Output directory (default: tmp/lineage/<nickname>)",
-      },
-    },
-    required: ["nickname"],
-  },
-},
-
-  {
-  name: "get_session_lineage_token_count",
-  description:
-    "Estimate the token cost of rehydrating a session lineage. Returns byte totals and a bytes/4 token estimate across all summary snapshots and compaction chunks for the nickname — no file writes. Use this to decide whether a /rehydrate is worth the context spend before invoking export_session_lineage.",
-  inputSchema: {
-    type: "object",
-    properties: {
-      nickname: {
-        type: "string",
-        description: "Session nickname to estimate (e.g., 'dulci', 'ridge')",
-      },
-    },
-    required: ["nickname"],
   },
 },
 
@@ -521,6 +470,7 @@ export const tools: Tool[] = [
     required: ["session_id"],
   },
 },
+
 ];
 
 export async function handleTool(
@@ -744,30 +694,6 @@ export async function handleTool(
       const result = await client.triggerSessionSync(args.force as boolean | undefined);
       return {
         content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
-      };
-    }
-
-    case "get_session_lineage": {
-      const result = await client.getSessionLineage(args.nickname as string);
-      return {
-        content: [{ type: "text", text: formatSessionLineage(result) }],
-      };
-    }
-
-    case "export_session_lineage": {
-      const result = await client.exportSessionLineage(
-        args.nickname as string,
-        args.path as string | undefined
-      );
-      return {
-        content: [{ type: "text", text: formatSessionLineageExport(result) }],
-      };
-    }
-
-    case "get_session_lineage_token_count": {
-      const result = await client.getSessionLineageTokenCount(args.nickname as string);
-      return {
-        content: [{ type: "text", text: formatSessionLineageTokenCount(result) }],
       };
     }
 

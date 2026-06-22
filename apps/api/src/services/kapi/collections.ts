@@ -1,5 +1,5 @@
 import { query, querySingle } from '../../db/client';
-import { KapiError } from './definitions';
+import { KapiError } from './folders';
 import type { KapiCollection } from './types';
 
 const HANDLE_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;

@@ -23,10 +23,14 @@ logs/
 # Claude Code (user-private)
 CLAUDE.local.md
 AGENTS.local.md
+# Generated Codex override (hand-authored AGENTS.md + inlined sync_to_codex rules)
+AGENTS.override.md
 KF-RULES.md
 KF-RULES-*.md
+.khef-rules/
 KF-PROJECT-KNOWLEDGE.md
 KF-PROJECT-KNOWLEDGE-*.md
+.khef-knowledge/
 .claude/*
 !.claude/skills/
 

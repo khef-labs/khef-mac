@@ -75,7 +75,9 @@ import imageBrowserRoutes from './routes/image-browser';
 import systemHealthRoutes from './routes/system-health';
 import { startBackgroundScanner, stopBackgroundScanner } from './services/active-sessions';
 import { connectRedis, closeRedis } from './services/redis';
-import { initJobQueue } from './services/kdag-executor';
+import { initJobQueue, warmBackendAvailability } from './services/kdag-executor';
+import { startTaskRunner } from './services/task-runner';
+import taskRunnerRoutes from './routes/task-runner';
 import { ensureDefaultCollections } from './services/kvec-service';
 import kvecAutoEmbedRoutes from './routes/kvec-auto-embed';
 import unifiedSearchRoutes from './routes/unified-search';
@@ -180,6 +182,7 @@ fastify.register(dbxRoutes, { prefix: '/api/dbx' });
 fastify.register(sessionTeamRoutes, { prefix: '/api/session-teams' });
 fastify.register(sessionEventRoutes, { prefix: '/api/sse' });
 fastify.register(ptyRoutes, { prefix: '/api/pty' });
+fastify.register(taskRunnerRoutes, { prefix: '/api/task-runner' });
 
 fastify.get('/health', async () => {
   return { status: 'ok', timestamp: new Date().toISOString() };
@@ -244,6 +247,24 @@ const start = async () => {
     initJobQueue().catch((err) => {
       logger.warn({ err }, 'Job queue initialization error');
     });
+
+    // Warm the kdag backend-availability cache (slow Codex model probe) so the
+    // first summarize/run modal opens with backends already populated. Held for
+    // the life of the process; non-blocking.
+    warmBackendAvailability().catch((err) => {
+      logger.warn({ err }, 'Backend availability warm-up error');
+    });
+
+    // Start the task runner (schedules tick — triggers come in Phase B).
+    // Disabled when running tests so unit/integration suites do not race
+    // against a live ticker hitting the same tables.
+    if (process.env.NODE_ENV !== 'test' && process.env.TASK_RUNNER_DISABLED !== 'true') {
+      try {
+        startTaskRunner();
+      } catch (err) {
+        logger.warn({ err }, 'Task runner failed to start');
+      }
+    }
 
     // Start kvec auto-embed scheduler (30-min interval)
     startAutoEmbedScheduler();

@@ -23,6 +23,37 @@ const WHITELISTED_TOOL_RESULTS = new Set<string>([
   'check_live_messages',
 ]);
 
+/**
+ * Synthetic live-message nudges that `deliverLiveMessage` types directly into
+ * a session's terminal as user input (e.g. the kdag completion notifier).
+ * Claude/Codex record these as ordinary user messages, so without filtering
+ * they enter session_chunks and become summarizable transcript content — and
+ * the next incremental session summary can end up summarizing its OWN
+ * completion notification (the "Compaction complete. Standing by..." junk
+ * summary that wedged session "delta"). Plan 019ecd70 follow-up.
+ *
+ * Matched against the START of a user message's text. Kept narrow — only the
+ * machine-generated `Live message from <synthetic-sender>:` prefixes the
+ * delivery path emits — so real user text that happens to quote a live
+ * message is not dropped. Mirror new synthetic senders here if added.
+ */
+const SYNTHETIC_NUDGE_PREFIXES = [
+  'Live message from kdag:notifier:',
+  'Live message from agent-questions:',
+  'Live message from system:',
+];
+
+/**
+ * True when a user-message string is a synthetic delivery-path nudge that
+ * should be excluded from session_chunks. Only inspects user messages; tool
+ * results and assistant turns are never treated as nudges.
+ */
+function isSyntheticNudge(role: 'user' | 'assistant', content: string): boolean {
+  if (role !== 'user') return false;
+  const trimmed = content.trimStart();
+  return SYNTHETIC_NUDGE_PREFIXES.some(prefix => trimmed.startsWith(prefix));
+}
+
 function extractToolResultText(content: unknown): string {
   if (typeof content === 'string') return content;
   if (Array.isArray(content)) {
@@ -86,6 +117,14 @@ interface SessionChunk {
   chunkIndex: number;
   content: string;
   messageCount: number;
+  /**
+   * Timestamp of the first message in this chunk whose formatted content
+   * matches a compaction marker (a Claude /compact continuation prompt or a
+   * Codex context-compaction marker). Undefined when the chunk contains no
+   * marker, or when the matching message carried no timestamp. Used to stamp
+   * session_compactions.event_at with the real time the /compact ran.
+   */
+  markerTimestamp?: Date;
 }
 
 // ── Parsing ─────────────────────────────────────────────────────────
@@ -121,7 +160,7 @@ function extractSessionId(filename: string, structure: 'project' | 'date'): { se
 /**
  * Parse a Claude Code session file.
  */
-async function parseClaudeSession(filePath: string): Promise<ParsedSession> {
+export async function parseClaudeSession(filePath: string): Promise<ParsedSession> {
   const stat = fs.statSync(filePath);
   const stream = fs.createReadStream(filePath, { encoding: 'utf-8' });
   const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
@@ -172,8 +211,19 @@ async function parseClaudeSession(filePath: string): Promise<ParsedSession> {
         totalOutputTokens += (u.output_tokens || 0);
         totalCacheCreationTokens += (u.cache_creation_input_tokens || 0);
         totalCacheReadTokens += (u.cache_read_input_tokens || 0);
-        // Track last turn's context fill (sum of all input token types)
-        lastContextWindowTokens = (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0);
+        // Track last turn's context fill (sum of all input token types). Skip
+        // all-zero samples — tool-use-only turns and streaming-incomplete
+        // turns can land here with no usage payload, and overwriting the
+        // running value would clobber a real previous reading with 0, which
+        // then poisons `sessions.context_window_tokens` (the value the session
+        // UI's context-usage display reads). Post-/compact behavior is still
+        // correct: the continuation prompt forces a model invocation whose
+        // assistant message carries a real usage payload, overwriting the
+        // stale pre-compact high.
+        const computed = (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0);
+        if (computed > 0) {
+          lastContextWindowTokens = computed;
+        }
       }
       if (entry.type === 'assistant' && message.model) {
         modelCounts.set(message.model, (modelCounts.get(message.model) || 0) + 1);
@@ -233,7 +283,7 @@ async function parseClaudeSession(filePath: string): Promise<ParsedSession> {
         content = textParts.join('\n');
       }
 
-      if (content) {
+      if (content && !isSyntheticNudge(entry.type as 'user' | 'assistant', content)) {
         messages.push({
           role: entry.type as 'user' | 'assistant',
           content,
@@ -355,6 +405,8 @@ export async function parseCodexSession(filePath: string): Promise<ParsedSession
   const addMessage = (role: 'user' | 'assistant', content: string, timestamp?: string) => {
     const trimmed = content.trim();
     if (!trimmed) return;
+    // Drop synthetic delivery-path nudges so they never enter session_chunks.
+    if (isSyntheticNudge(role, trimmed)) return;
     messages.push({
       role,
       content: trimmed,
@@ -375,6 +427,20 @@ export async function parseCodexSession(filePath: string): Promise<ParsedSession
         ) {
           return block.text;
         }
+        if (block.type === 'compaction') {
+          const summary = typeof block.text === 'string'
+            ? block.text
+            : typeof block.summary === 'string'
+              ? block.summary
+              : typeof block.content === 'string'
+                ? block.content
+                : '';
+          const detail = summary.trim()
+            || (typeof block.encrypted_content === 'string' && block.encrypted_content
+              ? 'Codex stored this compaction summary as encrypted_content; Khef cannot decrypt it.'
+              : 'Codex compacted prior context.');
+          return `[Tool: context_compaction] ${detail}`;
+        }
         return '';
       })
       .filter(Boolean)
@@ -390,7 +456,12 @@ export async function parseCodexSession(filePath: string): Promise<ParsedSession
     totalOutputTokens = total.output_tokens || 0;
     totalCacheCreationTokens = total.cache_creation_input_tokens || 0;
     totalCacheReadTokens = total.cached_input_tokens || total.cache_read_input_tokens || 0;
-    lastContextWindowTokens = last.input_tokens || 0;
+    // Skip all-zero last-usage samples — see the Claude parser above for the
+    // full rationale. Same defect class affects Codex sessions.
+    const computed = last.input_tokens || 0;
+    if (computed > 0) {
+      lastContextWindowTokens = computed;
+    }
   };
 
   for await (const line of rl) {
@@ -472,6 +543,11 @@ export async function parseCodexSession(filePath: string): Promise<ParsedSession
 
       if (entry.type === 'event_msg' && entry.payload?.type === 'token_count') {
         trackTokenUsage(entry.payload.info);
+        continue;
+      }
+
+      if (entry.type === 'event_msg' && entry.payload?.type === 'context_compacted') {
+        addMessage('assistant', '[Tool: context_compaction] Codex reported that context compaction completed.', entry.timestamp);
         continue;
       }
 
@@ -579,16 +655,34 @@ export async function parseCodexSession(filePath: string): Promise<ParsedSession
 // ── Chunking ────────────────────────────────────────────────────────
 
 /**
+ * Compaction markers, matched only at a *message-line boundary*. Messages are
+ * formatted "User: <content>" / "Assistant: <content>" and joined by "\n\n"
+ * (see chunkMessages), so a genuine marker always begins a chunk or follows a
+ * "\n\n" separator. Anchoring this way avoids false positives from chunks that
+ * merely *quote* these markers in conversation — e.g. a chat discussing the
+ * detection SQL would otherwise be mis-tagged context_compaction.
+ *
+ * Defined at module scope so both chunkMessages (to capture the matching
+ * message's timestamp for session_compactions.event_at) and detectCompactions
+ * (to tag the chunk) share one source of truth.
+ */
+const CONTINUATION_RE = /(^|\n\n)User: This session is being continued/;
+const CONTEXT_COMPACTION_RE = /(^|\n\n)Assistant: \[Tool: context_compaction\]/;
+
+/**
  * Chunk messages into groups targeting CHUNK_TARGET_SIZE.
  * Breaks at message boundaries for context coherence.
+ *
+ * Exported for unit testing of the compaction marker-timestamp capture.
  */
-function chunkMessages(messages: ParsedMessage[]): SessionChunk[] {
+export function chunkMessages(messages: ParsedMessage[]): SessionChunk[] {
   if (messages.length === 0) return [];
 
   const chunks: SessionChunk[] = [];
   let currentContent: string[] = [];
   let currentSize = 0;
   let currentMessageCount = 0;
+  let currentMarkerTs: Date | undefined;
   let chunkIndex = 0;
 
   for (const msg of messages) {
@@ -601,11 +695,25 @@ function chunkMessages(messages: ParsedMessage[]): SessionChunk[] {
         chunkIndex,
         content: currentContent.join('\n\n'),
         messageCount: currentMessageCount,
+        markerTimestamp: currentMarkerTs,
       });
       chunkIndex++;
       currentContent = [];
       currentSize = 0;
       currentMessageCount = 0;
+      currentMarkerTs = undefined;
+    }
+
+    // Record the timestamp of the first marker message in this chunk so the
+    // compaction row can carry the real time the /compact ran. The formatted
+    // string begins with "User: " / "Assistant: ", so the marker (if present)
+    // sits at the start of the string and the `^` branch of the regex matches.
+    if (
+      currentMarkerTs === undefined &&
+      msg.timestamp &&
+      (CONTINUATION_RE.test(formatted) || CONTEXT_COMPACTION_RE.test(formatted))
+    ) {
+      currentMarkerTs = msg.timestamp;
     }
 
     currentContent.push(formatted);
@@ -619,16 +727,54 @@ function chunkMessages(messages: ParsedMessage[]): SessionChunk[] {
       const lastChunk = chunks[chunks.length - 1];
       lastChunk.content += '\n\n' + currentContent.join('\n\n');
       lastChunk.messageCount += currentMessageCount;
+      // Preserve the earlier chunk's marker timestamp if it already had one;
+      // otherwise adopt the trailing fragment's marker (if any).
+      if (lastChunk.markerTimestamp === undefined && currentMarkerTs !== undefined) {
+        lastChunk.markerTimestamp = currentMarkerTs;
+      }
     } else {
       chunks.push({
         chunkIndex,
         content: currentContent.join('\n\n'),
         messageCount: currentMessageCount,
+        markerTimestamp: currentMarkerTs,
       });
     }
   }
 
   return chunks;
+}
+
+interface DetectedCompaction {
+  chunkIndex: number;
+  kind: 'continuation' | 'context_compaction';
+  content: string;
+  /**
+   * Real time the /compact ran, sourced from the matching message's JSONL
+   * timestamp (carried via SessionChunk.markerTimestamp). Undefined when the
+   * matching message had no timestamp — the row then keeps event_at NULL.
+   */
+  eventAt?: Date;
+}
+
+/**
+ * Detect compaction events among a session's chunks: a Claude /compact
+ * continuation prompt ("This session is being continued") or a Codex context
+ * compaction marker ("[Tool: context_compaction]"). One entry per matching chunk.
+ *
+ * Matching uses the module-scope CONTINUATION_RE / CONTEXT_COMPACTION_RE, which
+ * anchor at a message-line boundary (see their definition above chunkMessages).
+ */
+export function detectCompactions(chunks: SessionChunk[]): DetectedCompaction[] {
+  const out: DetectedCompaction[] = [];
+  for (const chunk of chunks) {
+    if (CONTINUATION_RE.test(chunk.content)) {
+      out.push({ chunkIndex: chunk.chunkIndex, kind: 'continuation', content: chunk.content, eventAt: chunk.markerTimestamp });
+    } else if (CONTEXT_COMPACTION_RE.test(chunk.content)) {
+      out.push({ chunkIndex: chunk.chunkIndex, kind: 'context_compaction', content: chunk.content, eventAt: chunk.markerTimestamp });
+    }
+  }
+  return out;
 }
 
 // ── Database Operations ─────────────────────────────────────────────
@@ -718,6 +864,7 @@ async function upsertSession(
 ): Promise<{ isNew: boolean; chunksCreated: number }> {
   const existing = await getExistingSession(assistantId, parsed.sessionId);
   const chunks = chunkMessages(parsed.messages);
+  const compactions = detectCompactions(chunks);
 
   const client = await pool.connect();
   try {
@@ -775,8 +922,9 @@ async function upsertSession(
       );
       sessionDbId = existing.id;
 
-      // Delete old chunks
+      // Delete old chunks (and compactions, regenerated below from the re-parse)
       await client.query('DELETE FROM session_chunks WHERE session_id = $1', [sessionDbId]);
+      await client.query('DELETE FROM session_compactions WHERE session_id = $1', [sessionDbId]);
     } else {
       // Insert new session
       const result = await client.query<{ id: string }>(
@@ -817,6 +965,20 @@ async function upsertSession(
         `INSERT INTO session_chunks (session_id, chunk_index, content, message_count)
         VALUES ($1, $2, $3, $4)`,
         [sessionDbId, chunk.chunkIndex, chunk.content, chunk.messageCount]
+      );
+    }
+
+    // Insert compaction events detected among the chunks. These rows back the
+    // Compactions tab on the session Summaries page (each row is a /compact
+    // continuation or Codex context-compaction marker, with its real event_at).
+    // Re-derived from the chunks on every full re-parse, so the DELETE above
+    // plus this re-INSERT keep them current.
+    for (const compaction of compactions) {
+      await client.query(
+        `INSERT INTO session_compactions (session_id, chunk_index, kind, content, event_at)
+        VALUES ($1, $2, $3, $4, $5)
+        ON CONFLICT (session_id, chunk_index) DO NOTHING`,
+        [sessionDbId, compaction.chunkIndex, compaction.kind, compaction.content, compaction.eventAt ?? null]
       );
     }
 

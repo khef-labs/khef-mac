@@ -127,6 +127,38 @@
   padding-left: 20px;
 }
 
+.renameWrap {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.renameField {
+  flex: 1;
+  padding: 1px var(--space-1);
+  border: 1px solid var(--accent);
+  border-radius: 3px;
+  background: var(--surface);
+  color: var(--fg);
+  font-size: var(--text-sm);
+  font-family: inherit;
+  outline: none;
+  min-width: 0;
+}
+
+.renameFieldError {
+  border-color: var(--error);
+}
+
+.renameErrorMsg {
+  color: var(--error);
+  font-size: 11px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 /* Right-click context menu */
 .contextMenu {
   position: fixed;

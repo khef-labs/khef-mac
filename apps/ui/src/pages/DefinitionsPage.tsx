@@ -36,6 +36,7 @@ function RunModal({ definition, onClose, onCreated }: RunModalProps) {
   }, [backends])
   const [assistant, setAssistant] = useState('claude-code')
   const [model, setModel] = useState('')
+  const [notifyOsBanner, setNotifyOsBanner] = useState(false)
   const selectedBackend = useMemo(() => backends.find(b => b.key === assistant), [backends, assistant])
 
   useEffect(() => {
@@ -77,6 +78,7 @@ function RunModal({ definition, onClose, onCreated }: RunModalProps) {
         assistant_handle: assistant,
         model: modelOpt,
         inputs: values,
+        ...(notifyOsBanner ? { notify_os_banner: true } : {}),
       })
       // Auto-run the job
       await runKdagJob(result.job.id, { model: modelOpt })
@@ -86,7 +88,7 @@ function RunModal({ definition, onClose, onCreated }: RunModalProps) {
       setError(typeof msg === 'string' ? msg : 'Failed to create job')
       setSubmitting(false)
     }
-  }, [defInputs, values, definition.key, assistant, model, onCreated])
+  }, [defInputs, values, definition.key, assistant, model, notifyOsBanner, onCreated])
 
   const inputLabel = (key: string) => key.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase())
 
@@ -152,6 +154,18 @@ function RunModal({ definition, onClose, onCreated }: RunModalProps) {
             ))}
           </div>
         )}
+
+        <label class={styles.modalOption}>
+          <input
+            type="checkbox"
+            checked={notifyOsBanner}
+            onChange={(e) => setNotifyOsBanner((e.target as HTMLInputElement).checked)}
+          />
+          <span>
+            Native banner on completion
+            <small>Posts a server-side macOS notification when this job completes or fails.</small>
+          </span>
+        </label>
 
         {error && <div class={styles.modalError}>{error}</div>}
 

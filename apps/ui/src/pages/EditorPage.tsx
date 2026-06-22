@@ -1152,6 +1152,29 @@ export function EditorPage() {
     }))
   }, [])
 
+  // When a file is renamed, update its tab's path and display name
+  const handleFileRenamed = useCallback((fromPath: string, toPath: string) => {
+    const toName = toPath.split('/').pop() || toPath
+    setGroups(prev => prev.map(g => ({
+      ...g,
+      tabs: g.tabs.map(t => t.path === fromPath ? { ...t, path: toPath, name: toName } : t),
+    })))
+  }, [])
+
+  // When a directory is renamed, update every tab whose path lives under it
+  const handleDirectoryRenamed = useCallback((fromPath: string, toPath: string) => {
+    const fromPrefix = fromPath.endsWith('/') ? fromPath : `${fromPath}/`
+    setGroups(prev => prev.map(g => ({
+      ...g,
+      tabs: g.tabs.map(t => {
+        if (!t.path.startsWith(fromPrefix)) return t
+        const suffix = t.path.slice(fromPrefix.length)
+        const newPath = `${toPath}/${suffix}`
+        return { ...t, path: newPath }
+      }),
+    })))
+  }, [])
+
 
   // Split pane resize by dragging divider
   const handleSplitDividerDrag = useCallback((e: MouseEvent, dividerIndex: number) => {
@@ -2034,6 +2057,8 @@ export function EditorPage() {
                   onDirectorySelect={setSelectedDirectoryPath}
                   onFileCreated={handleFileCreated}
                   onFileDeleted={handleFileDeleted}
+                  onFileRenamed={handleFileRenamed}
+                  onDirectoryRenamed={handleDirectoryRenamed}
                   selectedPath={activeTab?.path}
                   selectedDirectoryPath={selectedDirectoryPath || undefined}
                   modifiedPaths={modifiedPaths}
@@ -2054,6 +2079,8 @@ export function EditorPage() {
                 onDirectorySelect={setSelectedDirectoryPath}
                 onFileCreated={handleFileCreated}
                 onFileDeleted={handleFileDeleted}
+                onFileRenamed={handleFileRenamed}
+                onDirectoryRenamed={handleDirectoryRenamed}
                 selectedPath={activeTab?.path}
                 selectedDirectoryPath={selectedDirectoryPath || undefined}
                 modifiedPaths={modifiedPaths}

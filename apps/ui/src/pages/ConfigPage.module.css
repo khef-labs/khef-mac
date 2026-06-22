@@ -96,6 +96,18 @@
   border-radius: var(--radius-sm);
 }
 
+/* Yellow caution banner for state-type configs (e.g. ~/.claude.json) — the
+   file is editable but Claude Code may overwrite it between sessions. */
+.stateWarning {
+  color: var(--warning-fg, var(--fg));
+  font-size: var(--text-sm);
+  padding: var(--space-2) var(--space-3);
+  background-color: color-mix(in srgb, var(--warning) 15%, transparent);
+  border-left: 3px solid var(--warning);
+  border-radius: var(--radius-sm);
+  margin-bottom: var(--space-2);
+}
+
 .toolbar {
   display: flex;
   justify-content: space-between;

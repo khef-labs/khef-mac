@@ -32,7 +32,7 @@ Everything in Khef — from memory types to pipeline orchestration.
 - Prompt template management
 - Hooks — search-first gates, lifecycle
 - Live messages between sessions
-- Session nicknames and lineage
+- Session nicknames (auto-assigned, shareable across sessions)
 
 ## Knowledge Graph
 
@@ -164,7 +164,7 @@ Everything in Khef — from memory types to pipeline orchestration.
 - Filter by user / assistant / tool
 - Formatted and raw JSON views
 - Active session tracking and heartbeat
-- Session nicknames and lineage
+- Session nicknames (auto-assigned, shareable across sessions)
 - Export as markdown or JSON
 - Bulk cleanup tools
 

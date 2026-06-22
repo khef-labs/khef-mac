@@ -154,13 +154,6 @@ describeIfRedis('Agent questions integration', () => {
     });
     const id = JSON.parse(created.payload).question.id;
 
-    const bad = await app.inject({
-      method: 'POST',
-      url: `/api/agent-questions/${id}/answer`,
-      payload: { values: { tls: true } },
-    });
-    expect(bad.statusCode).toBe(400);
-
     const ok = await app.inject({
       method: 'POST',
       url: `/api/agent-questions/${id}/answer`,
@@ -177,6 +170,31 @@ describeIfRedis('Agent questions integration', () => {
     const body = JSON.parse(after.payload);
     expect(body.question.status).toBe('answered');
     expect(body.answer.values.host).toBe('khef.com');
+  });
+
+  it('treats all fields as optional (required flag ignored)', async () => {
+    const created = await app.inject({
+      method: 'POST',
+      url: '/api/agent-questions',
+      payload: {
+        title: 'Pick a host',
+        fields: [
+          { key: 'host', type: 'text', label: 'Host', required: true },
+          { key: 'tls', type: 'toggle', label: 'TLS' },
+        ],
+      },
+    });
+    const id = JSON.parse(created.payload).question.id;
+
+    // The "required" host field is omitted; QF fields are optional by design,
+    // so the answer is still accepted.
+    const partial = await app.inject({
+      method: 'POST',
+      url: `/api/agent-questions/${id}/answer`,
+      payload: { values: { tls: true } },
+    });
+    expect(partial.statusCode).toBe(201);
+    expect(JSON.parse(partial.payload).answer.values).toEqual({ tls: true });
   });
 
   it('cancels a pending question', async () => {
@@ -268,26 +286,23 @@ describeIfRedis('Agent questions integration', () => {
     15_000,
   );
 
-  it('defaults to a 24h TTL when ttl_seconds is omitted', async () => {
+  it('persists with no expiry when ttl_seconds is omitted', async () => {
     const created = await app.inject({
       method: 'POST',
       url: '/api/agent-questions',
       payload: {
-        title: 'Default expiry',
+        title: 'No expiry',
         fields: [{ key: 'x', type: 'text', label: 'X' }],
       },
     });
     expect(created.statusCode).toBe(201);
     const { question } = JSON.parse(created.payload);
-    expect(question.expires_at).toBeTruthy();
-    const remainingSec = (new Date(question.expires_at).getTime() - Date.now()) / 1000;
-    // Should be very close to 24h.
-    expect(remainingSec).toBeGreaterThan(86000);
-    expect(remainingSec).toBeLessThanOrEqual(86400);
+    // Real questions persist indefinitely — they must never vanish before the
+    // user answers. expires_at is null and the Redis key has no TTL (-1).
+    expect(question.expires_at).toBeNull();
 
     const ttl = await getRedis().ttl(`aq:question:${question.id}`);
-    expect(ttl).toBeGreaterThan(86000);
-    expect(ttl).toBeLessThanOrEqual(86400);
+    expect(ttl).toBe(-1);
   });
 
   it('honors an explicit ttl_seconds with a real expiry', async () => {

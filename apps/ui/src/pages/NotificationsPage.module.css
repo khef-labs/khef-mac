@@ -145,6 +145,10 @@
   border-left-color: var(--info, var(--brand-blue));
 }
 
+.severitySuccess {
+  border-left-color: var(--success);
+}
+
 .severityWarning {
   border-left-color: var(--warning);
 }
@@ -160,6 +164,10 @@
 
 .severityInfo .notifIcon {
   color: var(--info, var(--brand-blue));
+}
+
+.severitySuccess .notifIcon {
+  color: var(--success);
 }
 
 .severityWarning .notifIcon {

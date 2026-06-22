@@ -508,6 +508,13 @@ export function ConfigPage({ assistantHandle, configId }: Props) {
 
       {error && <div class={styles.error}>{error}</div>}
 
+      {config.type === 'state' && !config.readonly && (
+        <div class={styles.stateWarning} data-testid="config-page--state-warning">
+          <strong>Heads up:</strong> Claude Code may overwrite this file between sessions.
+          Save while no Claude Code session is running, or your edits may be merged unpredictably.
+        </div>
+      )}
+
       <div class={styles.toolbar} data-testid="config-page--toolbar">
         <div class={styles.toolbarLeft}>
           {snapshots.length > 1 && (

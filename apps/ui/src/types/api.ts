@@ -113,6 +113,7 @@ export interface Project {
   is_favorite: boolean
   created_at: string
   updated_at: string
+  metadata?: Record<string, string>
 }
 
 export interface Memory {
@@ -226,6 +227,8 @@ export interface SearchParams {
   created_before?: string
   tz?: string // IANA timezone for date filtering
   pinned?: boolean
+  syncedClaude?: boolean
+  syncedCodex?: boolean
 }
 
 export interface SearchResponse {
@@ -469,7 +472,7 @@ export interface SessionFile {
 }
 
 export interface SessionContentBlock {
-  type: 'text' | 'tool_use' | 'tool_result' | 'thinking'
+  type: 'text' | 'tool_use' | 'tool_result' | 'thinking' | 'compaction'
   text?: string
   thinking?: string
   name?: string
@@ -1417,6 +1420,14 @@ export interface KdagJob {
   project_name: string | null
   definition_key: string | null
   definition_name: string | null
+  notify_live_session_id?: string | null
+  notify_os_banner?: boolean
+  /** For session-scoped jobs (e.g. session_summary): the covered session's DB
+   *  row id (for linking to /sessions/:id), file UUID, and nickname. Null on
+   *  jobs with no session transcript input. */
+  session_db_id?: string | null
+  session_file_uuid?: string | null
+  session_nickname?: string | null
   latest_run: KdagJobRun | null
   created_at: string
 }
@@ -1551,13 +1562,249 @@ export interface SessionSummary {
   updated_at: string
 }
 
+// ============ Task Runner: Schedules ============
+
+export type MisfirePolicy = 'skip' | 'fire_once' | 'catch_up'
+
+export type FireStatus =
+  | 'claimed'
+  | 'queued'
+  | 'notified'
+  | 'failed_to_create'
+  | 'failed_to_run'
+  | 'abandoned'
+  | 'skipped'
+
+/** Opaque kdag job request — same shape POST /api/kdag/job accepts. */
+export type KdagJobRequest = Record<string, unknown>
+
+export interface ScheduleFire {
+  id: string
+  schedule_id: string
+  occurrence_at: string
+  status: FireStatus
+  job_id: string | null
+  run_id: string | null
+  error: string | null
+  claimed_at: string
+  resolved_at: string | null
+}
+
+export interface Schedule {
+  id: string
+  name: string
+  description: string | null
+  enabled: boolean
+  cron_expression: string
+  timezone: string
+  job_definition_id: string
+  kdag_job_request: KdagJobRequest
+  next_run_at: string
+  misfire_policy: MisfirePolicy
+  catch_up_max: number
+  created_by_session_id: string | null
+  created_at: string
+  updated_at: string
+  /** Newest fire summary for the at-a-glance list badge (null when never fired). */
+  last_fire: { status: FireStatus; occurrence_at: string; job_id: string | null } | null
+  /** Present only on the single-schedule GET (last 20 fires, newest first). */
+  recent_fires?: ScheduleFire[]
+}
+
+export interface ScheduleListResponse {
+  schedules: Schedule[]
+  pagination: Pagination
+}
+
+export interface CreateScheduleBody {
+  name: string
+  description?: string
+  enabled?: boolean
+  cron_expression: string
+  timezone?: string
+  kdag_job_request: KdagJobRequest
+  misfire_policy?: MisfirePolicy
+  catch_up_max?: number
+  created_by_session_id?: string
+}
+
+export type UpdateScheduleBody = Partial<Omit<CreateScheduleBody, 'created_by_session_id'>>
+
+export interface RunNowResponse {
+  fire_id: string
+  job_id: string
+  run_id: string
+}
+
+export interface StuckClaim extends ScheduleFire {
+  source_table: string
+}
+
+export interface ProcessSchedulesResult {
+  schedulesExamined: number
+  occurrencesAttempted: number
+  occurrencesClaimed: number
+  occurrencesSkipped: number
+  firesQueued: number
+  firesFailedToCreate: number
+  firesFailedToRun: number
+}
+
+export interface ProcessTriggersResult {
+  triggersExamined: number
+  matchesFound: number
+  firesClaimed: number
+  firesSkipped: number
+  firesQueued: number
+  firesFailedToCreate: number
+  firesFailedToRun: number
+}
+
+export interface TaskRunnerStatus {
+  enabled: boolean
+  intervalMs: number
+  lastTickStartedAt: string | null
+  lastTickFinishedAt: string | null
+  lastTickError: string | null
+  lastTickResult: ProcessSchedulesResult | null
+  lastTickTriggerResult: ProcessTriggersResult | null
+  nextTickEta: string | null
+  stuckClaimCount: number
+}
+
+// ============ Task Runner: Triggers ============
+
+export interface TriggerFire {
+  id: string
+  trigger_id: string
+  dedupe_key: string
+  debounce_window_start: string
+  status: FireStatus
+  job_id: string | null
+  run_id: string | null
+  error: string | null
+  claimed_at: string
+  resolved_at: string | null
+}
+
+export interface Trigger {
+  id: string
+  name: string
+  description: string | null
+  enabled: boolean
+  condition_type: string
+  condition_config: Record<string, unknown>
+  debounce_seconds: number
+  /** 'kdag_job' (default) fires a job; 'notification' raises an in-app advisory
+   *  with no job. Notification triggers have null job_definition_id / kdag_job_request. */
+  action_type: 'kdag_job' | 'notification'
+  job_definition_id: string | null
+  kdag_job_request: KdagJobRequest | null
+  /** Per-trigger silencer for the in-app completion notification. Defaults true. */
+  notify_on_completion: boolean
+  created_by_session_id: string | null
+  created_at: string
+  updated_at: string
+  last_fire: { status: FireStatus; debounce_window_start: string; job_id: string | null } | null
+  recent_fires?: TriggerFire[]
+  /** Worker-owned health state (plan 019ea8cb). `enabled` is user intent;
+   *  `is_healthy` tracks the last evaluator run's outcome. When `enabled &&
+   *  !is_healthy`, the trigger UI surfaces an "Enabled · unhealthy" badge
+   *  with `last_eval_error` in the tooltip — the user can see at a glance
+   *  that their enabled trigger is currently broken without losing intent. */
+  is_healthy: boolean
+  last_eval_error: string | null
+  last_eval_error_at: string | null
+  consecutive_eval_errors: number
+}
+
+export interface TriggerListResponse {
+  triggers: Trigger[]
+  pagination: Pagination
+}
+
+export interface CreateTriggerBody {
+  name: string
+  description?: string
+  enabled?: boolean
+  condition_type: string
+  condition_config?: Record<string, unknown>
+  debounce_seconds?: number
+  action_type?: 'kdag_job' | 'notification'
+  /** Required for action_type=kdag_job; omitted for notification triggers. */
+  kdag_job_request?: KdagJobRequest
+  notify_on_completion?: boolean
+  created_by_session_id?: string
+}
+
+export type UpdateTriggerBody = Partial<Omit<CreateTriggerBody, 'created_by_session_id'>>
+
+export interface ConditionType {
+  type: string
+  description: string
+}
+
+export interface TriggerMatch {
+  dedupe_key: string
+  /**
+   * Human-readable label for the matched entity — the session nickname (or a
+   * short session id) for session-scoped conditions. null when the dedupe key
+   * is not session-scoped. Lets the dry-run name which sessions matched.
+   */
+  label: string | null
+  override: Record<string, unknown> | null
+}
+
+export interface EvaluateTriggerResponse {
+  condition_type: string
+  match_count: number
+  matches: TriggerMatch[]
+}
+
 export interface SessionSummarySnapshot {
   id: string
   assistant_handle: string
   created_at: string
+  /**
+   * True when this snapshot's job ran the `consolidate-session-summaries`
+   * kdag definition. Persisted fact via the job's definition_key, not a
+   * JOIN against soft-deleted source rows — so it survives Empty Trash and
+   * permanent-delete on the originals.
+   */
+  consolidated: boolean
+  /**
+   * ISO-8601 UTC timestamps parsed from the `Session coverage: <ISO> – <ISO>`
+   * line that summarize and consolidate prompts emit at the top of every
+   * summary they generate. Null when the line is absent or carries the
+   * `unknown` sentinel — the badge renders bare `Consolidated` in that case.
+   */
+  coverage_earliest: string | null
+  coverage_latest: string | null
+}
+
+export interface SessionSummaryTrashItem {
+  id: string
+  content: string
+  assistant_handle: string | null
+  created_at: string
+  trashed_at: string
+  trashed_reason: 'consolidated' | 'user-deleted'
+  consolidated_into_snapshot_id: string | null
+}
+
+export interface SessionSummaryTrashResponse {
+  trash: SessionSummaryTrashItem[]
 }
 
 export interface SessionSummaryResponse {
+  session: {
+    id: string
+    session_id: string
+    nickname: string | null
+    project_handle: string | null
+    project_name: string | null
+    assistant_handle: string
+  }
   summary: SessionSummary | null
   snapshots: SessionSummarySnapshot[]
   job: {
@@ -1569,6 +1816,14 @@ export interface SessionSummaryResponse {
     created_at: string
     step_progress: KdagJobStepProgress | null
   } | null
+  // Batch projection for the summarize controls — estimated LLM calls each
+  // mode would run (map_reduce batches; 1 = single-pass). total = a full
+  // summarize; new = a Catch up over content past the current summary
+  // (equals total when no summary). Estimate only (run-time split varies ±1).
+  batches?: {
+    total: number
+    new: number
+  }
 }
 
 // ============ kvec (Vector Collections) ============
@@ -2122,4 +2377,24 @@ export interface WithinMemorySearchResult {
   query: string
   match_count: number
   sections: WithinMemorySearchSection[]
+}
+
+// ============ Session Compactions ============
+
+export interface SessionCompaction {
+  id: string
+  chunk_index: number
+  kind: 'continuation' | 'context_compaction'
+  content: string
+  created_at: string
+  /**
+   * Real time the /compact ran (the matched message's JSONL timestamp).
+   * null when the matching message had no timestamp or the row predates the
+   * event_at column and hasn't been re-synced — the UI renders an em dash then.
+   */
+  event_at: string | null
+}
+
+export interface SessionCompactionsResponse {
+  compactions: SessionCompaction[]
 }

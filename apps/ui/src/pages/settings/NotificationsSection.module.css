@@ -135,6 +135,29 @@
   margin: 0;
 }
 
+/* A horizontal row inside cardBody with a label/help block on the left and
+   a toggle on the right. Used by the Triggered jobs card to stack the bell
+   and live-message channels as siblings. */
+.fieldRow {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) 0;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.fieldRow:last-child {
+  border-bottom: none;
+}
+
+.fieldRowLeft {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  flex: 1;
+  min-width: 0;
+}
+
 .inlineField {
   display: flex;
   align-items: center;

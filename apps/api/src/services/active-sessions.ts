@@ -840,7 +840,7 @@ export async function heartbeatSession(
  * Called by the SessionStart hook to give each session a human-friendly name.
  *
  * If `requestedNickname` is provided, the session claims that name (allows
- * sharing — multiple sessions can hold the same nickname for lineage/handoff).
+ * sharing — multiple sessions can hold the same nickname, e.g. for broadcast).
  * If not provided and the session already has a nickname, returns it.
  * Otherwise auto-generates a unique one.
  */
@@ -853,7 +853,7 @@ export async function assignNickname(sessionId: string, requestedNickname?: stri
   if (!existing) return null; // session not registered yet
 
   // Explicit claim — always update, even if session already has a different nickname
-  // Multiple sessions can share a nickname (for lineage/handoff) — no displacement
+  // Multiple sessions can share a nickname (for cross-session broadcast) — no displacement
   if (requestedNickname) {
     const normalized = requestedNickname.toLowerCase().trim();
 
@@ -970,7 +970,7 @@ export async function registerCodexSessionFile(
 
 /**
  * Resolve a session identifier (UUID or nickname) to all matching active session_ids.
- * Returns multiple results when a nickname is shared across sessions (lineage/handoff).
+ * Returns multiple results when a nickname is shared across sessions (cross-session broadcast).
  * Results are ordered by last_seen_at DESC (most recent first).
  */
 export async function resolveSessionIds(identifier: string): Promise<string[]> {

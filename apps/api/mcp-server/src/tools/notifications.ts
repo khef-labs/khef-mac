@@ -21,8 +21,8 @@ export const tools: Tool[] = [
         },
         severity: {
           type: "string",
-          enum: ["info", "warning", "error"],
-          description: "Severity level. Optional — defaults to 'info'.",
+          enum: ["info", "success", "warning", "error"],
+          description: "Severity level. Optional — defaults to 'info'. 'success' toasts with a short lifetime; 'warning' and 'error' toast with progressively longer lifetimes; 'info' updates the bell silently.",
         },
         title: {
           type: "string",
@@ -64,7 +64,7 @@ export async function handleTool(
       const result = await client.debugRaiseNotification({
         id: args.id as string | undefined,
         kind: args.kind as string | undefined,
-        severity: args.severity as 'info' | 'warning' | 'error' | undefined,
+        severity: args.severity as 'info' | 'success' | 'warning' | 'error' | undefined,
         title: args.title as string | undefined,
         body: args.body as string | undefined,
       });

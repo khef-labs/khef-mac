@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo, useRef, useCallback } from 'preact/hooks'
 import { Link, useLocation } from 'wouter-preact'
-import { Clock, FileText, User, Bot, X, ChevronLeft, ChevronRight, Sparkles, ChevronDown, ChevronUp, Loader, RefreshCw, AlertTriangle, Pencil, Check, Copy, MessageSquareText, Code, Square, Play, Trash2 } from 'lucide-preact'
-import { getSession, getActiveSessions, terminateActiveSession, getSessionSummary, getSessionSummarySnapshot, createKdagJob, runKdagJob, retryKdagJob, getKdagJob, updateSessionSummary, exportSessionSummary, deleteSessionSummarySnapshot, deleteSessionSummary, patchSession, bulkDeleteSessions, sendLiveMessage, triggerSessionSync, getSessionRaw, getSessionLineageTokenCount, getSessionLiveMemory, type SessionLineageTokenCount, type SessionLiveMemory } from '../lib/api'
+import { Clock, FileText, User, Bot, X, ChevronLeft, ChevronRight, Sparkles, ChevronDown, ChevronUp, Loader, AlertTriangle, Pencil, Check, Copy, MessageSquareText, Code, Square, Play, Trash2, Archive } from 'lucide-preact'
+import { getSession, getActiveSessions, terminateActiveSession, getSessionSummary, getSessionSummarySnapshot, createKdagJob, runKdagJob, retryKdagJob, getKdagJob, updateSessionSummary, exportSessionSummary, deleteSessionSummarySnapshot, deleteSessionSummary, patchSession, bulkDeleteSessions, sendLiveMessage, triggerSessionSync, getSessionRaw, getSessionLiveMemory, type SessionLiveMemory } from '../lib/api'
 import { CodeEditor } from '../components/editor/CodeEditor'
 import { renderMarkdown } from '../lib/markdown'
 import { normalizeRawEntries } from '../lib/sessionRawNormalize'
@@ -13,7 +13,7 @@ import {
   getSessionPositionInfo,
 } from '../lib/sessionNavContext'
 import { loadSession, saveSession } from '../lib/store'
-import { AssistantBadge, CopyButton, ConfirmModal, ModelCombobox, useToast, LoadingMessage, VirtualList } from '../components/ui'
+import { AssistantBadge, CopyButton, ConfirmModal, useToast, LoadingMessage, VirtualList } from '../components/ui'
 import { useDocumentTitle } from '../hooks'
 import { ArchiveBadge, ChatInput, SessionTerminal, SessionToolbar } from '../components/session'
 import type { ViewMode, SortOrder } from '../components/session'
@@ -88,8 +88,15 @@ function parseChunkContent(content: string, chunkId: string): ParsedSegment[] {
         currentToolName = inlineToolResult[1]
         currentContent = [inlineToolResult[2]]
       } else {
-        currentRole = 'user'
-        currentContent = [text]
+        const inlineTool = text.match(TOOL_MARKER_RE)
+        if (inlineTool) {
+          currentRole = 'tool_use'
+          currentToolName = inlineTool[1]
+          currentContent = [inlineTool[2]]
+        } else {
+          currentRole = 'user'
+          currentContent = [text]
+        }
       }
     } else if (line.startsWith('Assistant: ') || line.startsWith('A: ')) {
       flush()
@@ -154,10 +161,8 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
   const [searchQuery, setSearchQuery] = useState('')
   const [sortOrder, setSortOrder] = useState<SortOrder>('desc')
   const [isActive, setIsActive] = useState(false)
-  const searchInputRef = useRef<HTMLInputElement>(null)
   const [isTerminating, setIsTerminating] = useState(false)
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false)
-  const [lineageTokens, setLineageTokens] = useState<SessionLineageTokenCount | null>(null)
   const [liveMemory, setLiveMemory] = useState<SessionLiveMemory | null>(null)
   const [describeLoading, setDescribeLoading] = useState(false)
   const [describeJobId, setDescribeJobId] = useState<string | null>(null)
@@ -243,7 +248,6 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
   const [snapshotDeleteConfirm, setSnapshotDeleteConfirm] = useState<string | null>(null)
   const [showDeleteAllSummariesConfirm, setShowDeleteAllSummariesConfirm] = useState(false)
   const [deletingSummary, setDeletingSummary] = useState(false)
-  const [showConsolidateConfirm, setShowConsolidateConfirm] = useState(false)
 
   // Navigation state
   const [navPosition, setNavPosition] = useState<{ current: number; total: number } | null>(null)
@@ -357,23 +361,6 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
       .catch(() => {})
     return () => { mounted = false }
   }, [session?.session_id])
-
-  // Fetch estimated rehydrate token cost for this lineage (by nickname)
-  useEffect(() => {
-    if (!session?.nickname) {
-      setLineageTokens(null)
-      return
-    }
-    let mounted = true
-    getSessionLineageTokenCount(session.nickname)
-      .then((data) => {
-        if (mounted) setLineageTokens(data)
-      })
-      .catch(() => {
-        if (mounted) setLineageTokens(null)
-      })
-    return () => { mounted = false }
-  }, [session?.nickname])
 
   // Fetch live phys_footprint for the session's PID (server hits a 30s cache).
   useEffect(() => {
@@ -519,6 +506,7 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
           if (b.type === 'text' && b.text) return true
           if (b.type === 'thinking' && b.thinking && showThinking) return true
           if ((b.type === 'tool_use' || b.type === 'tool_result') && showTools) return true
+          if (b.type === 'compaction' && showTools) return true
           return false
         })
         if (!hasVisibleBlock) return false
@@ -633,7 +621,7 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
   }, [summaryEditing, summaryDraft])
 
 
-  const handleSummarize = useCallback(async (mode: 'full' | 'incremental' | 'consolidate' | 'v2' = 'full') => {
+  const handleSummarize = useCallback(async (mode: 'full' | 'incremental' | 'consolidate' = 'full') => {
     if (!session) return
     setSummaryLoading(true)
     try {
@@ -653,8 +641,18 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
       })
       // Start execution
       await runKdagJob(job.id, { model: modelOpt })
-      // Set initial polling state
+      // Set initial polling state — carry forward the session identity block
+      // (added to /api/sessions/:id/summary so MCP callers can read it).
+      // refreshSummary() will overwrite this with the authoritative server copy.
       setSummaryData({
+        session: summaryData?.session ?? {
+          id: session.id,
+          session_id: session.session_id,
+          nickname: session.nickname ?? null,
+          project_handle: session.project?.handle ?? null,
+          project_name: session.project?.name ?? null,
+          assistant_handle: session.assistant?.handle ?? '',
+        },
         summary: null,
         snapshots: summaryData?.snapshots || [],
         job: { id: job.id, run_id: null, status: 'running' as KdagJobStatus, error: null, duration_ms: null, created_at: job.created_at, step_progress: null },
@@ -742,6 +740,7 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
       setSummaryDraft(summaryData.summary.content)
       setSummaryMode('edit')
       setSummaryEditing(true)
+      setSummaryExpanded(true) // editing implies viewing the body
     }
   }, [summaryData?.summary])
 
@@ -785,6 +784,7 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
 
     setViewingSnapshotId(snapshotId)
     setSummaryEditing(false)
+    setSummaryExpanded(true) // picking a snapshot implies viewing its body
     try {
       const { snapshot } = await getSessionSummarySnapshot(session.id, snapshotId)
       setSnapshotContent(snapshot.content)
@@ -960,6 +960,11 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
 
   // Summarize modal state
   const [showSummarizeModal, setShowSummarizeModal] = useState(false)
+  // Which summarize flow the modal will run on confirm. 'full' = regenerate
+  // from scratch (the "Summarize" empty-state button); 'incremental' = fold in
+  // session content since the last summary (the "New Summary" button). The
+  // modal hosts the assistant + model pickers for both.
+  const [summarizeModalMode, setSummarizeModalMode] = useState<'full' | 'incremental'>('full')
 
   const jobStatus = summaryData?.job?.status
   const hasSummary = !!summaryData?.summary
@@ -977,12 +982,7 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
   // Keyboard navigation
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      // Cmd/Ctrl+F to focus search
-      if ((e.metaKey || e.ctrlKey) && e.key === 'f') {
-        e.preventDefault()
-        searchInputRef.current?.focus()
-        return
-      }
+      // Cmd/Ctrl+F is intentionally left to the browser's native page find.
 
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return
 
@@ -1005,22 +1005,24 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [backUrl, setLocation, navigatePrev, navigateNext, summaryEditing, handleSummaryCancel])
 
-  // Format duration
-  const formatDuration = (startedAt: string | null, endedAt: string | null) => {
+  // Session age: wall-clock span from the session's first message to its last.
+  // A session resumed across many days (and reset by /compact along the way)
+  // legitimately spans weeks, so roll hours into days past 24h — "1456h 15m"
+  // reads as "60d 16h" instead of an unreadable hour count.
+  const formatAge = (startedAt: string | null, endedAt: string | null) => {
     if (!startedAt || !endedAt) return null
     const start = new Date(startedAt).getTime()
     const end = new Date(endedAt).getTime()
-    const diffMs = end - start
-    const diffMins = Math.floor(diffMs / 60000)
-    const diffHours = Math.floor(diffMins / 60)
-    const remainingMins = diffMins % 60
+    const diffMins = Math.floor((end - start) / 60000)
+    if (diffMins <= 0) return '<1m'
 
-    if (diffHours > 0) {
-      return remainingMins > 0 ? `${diffHours}h ${remainingMins}m` : `${diffHours}h`
-    } else if (diffMins > 0) {
-      return `${diffMins}m`
-    }
-    return '<1m'
+    const days = Math.floor(diffMins / 1440)
+    const hours = Math.floor((diffMins % 1440) / 60)
+    const mins = diffMins % 60
+
+    if (days > 0) return hours > 0 ? `${days}d ${hours}h` : `${days}d`
+    if (hours > 0) return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`
+    return `${mins}m`
   }
 
   // Parse all chunks into segments, apply role filters, search filter, and sort
@@ -1075,7 +1077,54 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
     )
   }
 
-  const duration = formatDuration(session.started_at, session.ended_at)
+  const age = formatAge(session.started_at, session.ended_at)
+
+  // Advisory "summarize before /compact" cue. In-page mirror of the
+  // server-side session_context_threshold advisory (the authoritative,
+  // cycle-aware bell/toast lives in the task runner). Kept deliberately
+  // level-only here — context window high AND no current summary — so it can
+  // never contradict the bell. The precise "fresh cycle after /compact" re-arm
+  // is the evaluator's job; we don't re-derive chunk math client-side.
+  const ADVISE_SUMMARIZE_TOKENS = 650000
+  const showSummarizeAdvisory =
+    session.context_window_tokens != null &&
+    session.context_window_tokens >= ADVISE_SUMMARIZE_TOKENS &&
+    !hasSummary &&
+    !jobActive
+
+  // Context-window usage chip, shown on the AI Summary bar (always visible,
+  // collapsed or expanded). Moved here from the session metadata bar so the
+  // summarize-decision signal sits next to the summary it informs. Null when
+  // the session has no recorded context tokens.
+  const contextUsageChip = (() => {
+    if (session.context_window_tokens == null || session.context_window_tokens <= 0) return null
+    const ctxTokens = session.context_window_tokens
+    const maxTokens = getContextWindowSize(session.model)
+    const pct = maxTokens ? Math.round((ctxTokens / maxTokens) * 100) : null
+    const overThreshold = ctxTokens >= ADVISE_SUMMARIZE_TOKENS
+    return (
+      <span
+        class={`${styles.contextUsage}${overThreshold ? ` ${styles.contextUsageHot}` : ''}`}
+        title={`Context: ${formatTokenCount(ctxTokens)}${maxTokens ? ` / ${formatTokenCount(maxTokens)}` : ''} tokens (last turn)${overThreshold ? ` — past the ${formatTokenCount(ADVISE_SUMMARIZE_TOKENS)} summarize threshold` : ''}`}
+      >
+        {maxTokens && (
+          <span class={styles.contextBar}>
+            <span class={styles.contextFill} style={{ width: `${Math.min(pct!, 100)}%` }} />
+          </span>
+        )}
+        <span>{formatTokenCount(ctxTokens)}{maxTokens ? `/${formatTokenCount(maxTokens)}` : ''}</span>
+        {pct != null && <span class={styles.contextPct}>({pct}%)</span>}
+      </span>
+    )
+  })()
+
+  // Batch projection for the summarize controls (from the summary endpoint).
+  // newBatches = estimated LLM calls a "New Summary" would run; totalBatches =
+  // calls a full summarize would run. Estimate only. Undefined until the
+  // summary fetch resolves (or when the endpoint 404s for no summary/job).
+  const batchProjection = summaryData?.batches
+  const newBatches = batchProjection?.new ?? null
+  const totalBatches = batchProjection?.total ?? null
 
   const sessionTitle = session.name || (session.started_at
     ? (() => {
@@ -1113,19 +1162,6 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
               />
             )}
             {session.nickname ? <span class={styles.nickname}>{session.nickname}</span> : sessionTitle}
-            {lineageTokens && lineageTokens.estimated_tokens > 0 && (
-              <button
-                type="button"
-                class={styles.rehydrateCost}
-                onClick={() => {
-                  navigator.clipboard.writeText('/rehydrate')
-                  showToast('Copied /rehydrate')
-                }}
-                title={`Estimated cost to /rehydrate this lineage — ${lineageTokens.session_count} session${lineageTokens.session_count !== 1 ? 's' : ''} · ${lineageTokens.summary_count} summar${lineageTokens.summary_count !== 1 ? 'ies' : 'y'} · ${lineageTokens.compaction_count} compaction${lineageTokens.compaction_count !== 1 ? 's' : ''}. Click to copy /rehydrate.`}
-              >
-                ~{formatTokenCount(lineageTokens.estimated_tokens)} to rehydrate
-              </button>
-            )}
           </h1>
           {/* Meta row: description (left) + actions (right) */}
           <div class={styles.metaRow}>
@@ -1179,60 +1215,15 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
                 : <Sparkles size={14} />}
               {describeLoading ? 'Describing...' : 'Describe'}
             </button>
-            {!hasSummary && !jobActive && !jobFailed && (
-              <button
-                class={styles.summarizeButton}
-                onClick={() => setShowSummarizeModal(true)}
-                disabled={summaryLoading || backendsLoading}
-                title="Generate an AI summary of this session"
-              >
-                {summaryLoading
-                  ? <Loader size={14} class={styles.spinning} />
-                  : <Sparkles size={14} />}
-                Summarize
-              </button>
-            )}
-            {!hasSummary && !jobActive && jobFailed && (
-              <>
-                <button
-                  class={styles.summaryRetry}
-                  onClick={handleRetryFailed}
-                  disabled={summaryLoading}
-                  title={summaryData?.job?.error || 'Resume the failed job from completed batches (same transcript)'}
-                >
-                  {summaryLoading
-                    ? <Loader size={14} class={styles.spinning} />
-                    : <AlertTriangle size={14} />}
-                  Retry
-                </button>
-                <button
-                  class={styles.summarizeButton}
-                  onClick={() => handleSummarize('full')}
-                  disabled={summaryLoading || backendsLoading}
-                  title="Discard the failed job and start a new summary on the current transcript"
-                >
-                  <Sparkles size={14} />
-                  Start fresh
-                </button>
-              </>
-            )}
-            {jobActive && (
-              <span class={styles.summaryStatus}>
-                <Loader size={14} class={styles.spinning} />
-                {stepProgress && stepProgress.total > 1
-                  ? `Summarizing... (${stepProgress.completed}/${stepProgress.total})`
-                  : 'Summarizing...'}
-              </span>
-            )}
-            {hasSummary && (
-              <button
-                class={styles.summaryToggle}
-                onClick={() => setSummaryExpanded(v => !v)}
-              >
-                {summaryExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-                {summaryExpanded ? 'Hide Summary' : 'View Summary'}
-              </button>
-            )}
+            <Link
+              href={`/sessions/${id}/summaries`}
+              class={styles.summarizeButton}
+              title="View compactions and archived summaries for this session"
+              data-testid="session-page--summaries-link"
+            >
+              <Archive size={14} />
+              Summaries
+            </Link>
             {isActive && (
               <button
                 class={styles.terminateButton}
@@ -1306,54 +1297,64 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
                 {session.message_count} msgs
               </span>
             )}
-            {duration && (
-              <span class={styles.metaItem}>
+            {age && (
+              <span class={styles.metaItem} title="Session age — span from its first message to its last (calendar time, including idle gaps and /compact resets). Not active working time.">
                 <Clock size={14} />
-                {duration}
+                {age} old
               </span>
             )}
-            {session.context_window_tokens != null && session.context_window_tokens > 0 && (() => {
-              const ctxTokens = session.context_window_tokens!
-              const maxTokens = getContextWindowSize(session.model)
-              const pct = maxTokens ? Math.round((ctxTokens / maxTokens) * 100) : null
-              return (
-                <span
-                  class={styles.contextUsage}
-                  title={`Context: ${formatTokenCount(ctxTokens)}${maxTokens ? ` / ${formatTokenCount(maxTokens)}` : ''} tokens (last turn)`}
-                >
-                  {maxTokens && (
-                    <span class={styles.contextBar}>
-                      <span
-                        class={styles.contextFill}
-                        style={{ width: `${Math.min(pct!, 100)}%` }}
-                      />
-                    </span>
-                  )}
-                  <span>{formatTokenCount(ctxTokens)}{maxTokens ? `/${formatTokenCount(maxTokens)}` : ''}</span>
-                  {pct != null && <span class={styles.contextPct}>({pct}%)</span>}
-                </span>
-              )
-            })()}
+            {showSummarizeAdvisory && (
+              <span
+                class={styles.summarizeAdvisory}
+                title="Context window is high and there's no summary yet. Summarize now to capture the live context before /compact discards it."
+              >
+                <AlertTriangle size={12} />
+                Summarize before /compact
+              </span>
+            )}
           </>
         }
       />
       </div>
 
-      {/* AI-generated summary panel — rendered outside stickyTop so a long
-          summary doesn't make the sticky region taller than the viewport
-          and trap the page scroll. */}
-      {hasSummary && summaryExpanded && (
-        <div class={styles.summaryPanel}>
-          <div class={styles.summaryPanelHeader}>
-            <Sparkles size={14} />
-            <span>AI Summary</span>
-            {displayedAssistant && (
+      {/* AI Summary panel — rendered outside stickyTop so a long summary
+          doesn't make the sticky region taller than the viewport and trap the
+          page scroll. The header bar always shows (even before a summary
+          exists) and hosts all summary controls — context-usage chip, create
+          and recovery actions, snapshot picker, and the actions toolbar — in
+          both collapsed and expanded states. Only the summary body (markdown
+          or editor) is gated on expansion. */}
+      <div class={styles.summaryPanel}>
+          <div
+            class={styles.summaryPanelHeader}
+            onClick={hasSummary ? () => setSummaryExpanded(v => !v) : undefined}
+            title={hasSummary ? (summaryExpanded ? 'Hide summary' : 'View summary') : undefined}
+          >
+            {hasSummary ? (
+              <button
+                class={styles.summaryCollapseToggle}
+                onClick={(e) => { e.stopPropagation(); setSummaryExpanded(v => !v) }}
+                aria-expanded={summaryExpanded}
+              >
+                {summaryExpanded ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
+                <Sparkles size={14} />
+                <span>AI Summary</span>
+              </button>
+            ) : (
+              <span class={styles.summaryCollapseToggle} style={{ cursor: 'default' }}>
+                <Sparkles size={14} />
+                <span>AI Summary</span>
+                <span class={styles.summaryEmptyHint}>No summary yet</span>
+              </span>
+            )}
+            {hasSummary && displayedAssistant && (
               <span class={styles.assistantBadge}>{displayedAssistant}</span>
             )}
-            {snapshotsList.length > 1 && (
+            {hasSummary && snapshotsList.length > 1 && (
               <select
                 class={styles.snapshotSelect}
                 value={viewingSnapshotId || summaryData?.summary?.id || ''}
+                onClick={(e) => e.stopPropagation()}
                 onChange={(e) => handleSnapshotChange((e.target as HTMLSelectElement).value)}
               >
                 {snapshotsList.map((snap, i) => {
@@ -1367,14 +1368,15 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
                 })}
               </select>
             )}
-            {summaryData?.summary?.updated_at && !isViewingOldSnapshot && (
+            {hasSummary && summaryData?.summary?.updated_at && !isViewingOldSnapshot && (
               <span class={styles.summaryDate}>
                 {new Date(summaryData.summary.updated_at).toLocaleString(undefined, {
                   month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
                 })}
               </span>
             )}
-            <div class={styles.summaryActions}>
+            {hasSummary && (
+            <div class={styles.summaryActions} onClick={(e) => e.stopPropagation()}>
               {summaryEditing && !isViewingOldSnapshot && (
                 <div class={styles.summaryModeToggle} role="group" aria-label="Summary view">
                   <button
@@ -1420,63 +1422,6 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
                   <Pencil size={12} />
                 </button>
               ) : null}
-              <select
-                class={styles.assistantSelectSmall}
-                value={selectedAssistant}
-                onChange={(e) => {
-                  setSelectedAssistant((e.target as HTMLSelectElement).value)
-                  setSelectedModel('')
-                }}
-              >
-                {availableBackends.map(b => (
-                  <option key={b.key} value={b.key}>{b.name}</option>
-                ))}
-              </select>
-              <ModelCombobox
-                value={selectedModel}
-                onChange={setSelectedModel}
-                models={selectedBackend?.models || []}
-              />
-              <button
-                class={styles.regenerateBtn}
-                onClick={() => handleSummarize('full')}
-                disabled={summaryLoading || jobActive}
-                title="Regenerate summary from scratch"
-              >
-                <RefreshCw size={12} />
-                Regenerate
-              </button>
-              <button
-                class={styles.updateBtn}
-                onClick={() => handleSummarize('incremental')}
-                disabled={summaryLoading || jobActive}
-                title="Update summary with new session content since last summary"
-              >
-                <Sparkles size={12} />
-                Update
-              </button>
-              {snapshotsList.length >= 1 && (
-                <button
-                  class={styles.updateBtn}
-                  onClick={() => setShowConsolidateConfirm(true)}
-                  disabled={summaryLoading || jobActive}
-                  title="Merge all snapshots and any compaction records into one; old snapshots move to filesystem trash"
-                  data-testid="session-summary--consolidate"
-                >
-                  <Sparkles size={12} />
-                  Consolidate
-                </button>
-              )}
-              <button
-                class={styles.updateBtn}
-                onClick={() => handleSummarize('v2')}
-                disabled={summaryLoading || jobActive}
-                title="Summarize v2: fresh full summarize + consolidate against prior snapshot + historian editorial prune — all in one job"
-                data-testid="session-summary--v2"
-              >
-                <Sparkles size={12} />
-                Summarize v2
-              </button>
               {displayedSnapshotId && (
                 <CopyButton text={displayedSnapshotId} size={12} title="Copy snapshot UUID" />
               )}
@@ -1526,26 +1471,92 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
                 </div>
               </div>
             </div>
-          </div>
-          {summaryEditing && !isViewingOldSnapshot && summaryMode === 'edit' ? (
-            <div class={styles.summaryEditor}>
-              <CodeEditor
-                value={summaryDraft}
-                onChange={setSummaryDraft}
-                language="markdown"
-                onSave={handleSummarySave}
-                lineWrapping
-                autoFocus
-              />
+            )}
+            {/* Right cluster: create/recovery/status controls (moved off the
+                header) plus the always-visible context chip. margin-left:auto
+                floats it to the far right of the bar in every state, collapsed
+                or expanded. */}
+            <div class={styles.summaryHeaderRight} onClick={(e) => e.stopPropagation()}>
+              {jobActive && (
+                <span class={styles.summaryStatus}>
+                  <Loader size={12} class={styles.spinning} />
+                  {stepProgress && stepProgress.total > 1
+                    ? `Summarizing... (${stepProgress.completed}/${stepProgress.total})`
+                    : 'Summarizing...'}
+                </span>
+              )}
+              {!jobActive && jobFailed && (
+                <>
+                  <button
+                    class={styles.summaryRetry}
+                    onClick={handleRetryFailed}
+                    disabled={summaryLoading}
+                    title={summaryData?.job?.error || 'Resume the failed job from completed batches (same transcript)'}
+                  >
+                    {summaryLoading ? <Loader size={12} class={styles.spinning} /> : <AlertTriangle size={12} />}
+                    Retry
+                  </button>
+                  <button
+                    class={styles.summaryBarSummarize}
+                    onClick={() => handleSummarize('full')}
+                    disabled={summaryLoading || backendsLoading}
+                    title="Discard the failed job and start a new summary on the current transcript"
+                  >
+                    <Sparkles size={12} />
+                    Start fresh
+                  </button>
+                </>
+              )}
+              {!hasSummary && !jobActive && !jobFailed && (
+                <button
+                  class={styles.summaryBarSummarize}
+                  onClick={() => { setSummarizeModalMode('full'); setShowSummarizeModal(true) }}
+                  disabled={summaryLoading || backendsLoading}
+                  title="Generate an AI summary of this session"
+                >
+                  {summaryLoading ? <Loader size={12} class={styles.spinning} /> : <Sparkles size={12} />}
+                  Summarize
+                </button>
+              )}
+              {hasSummary && !jobActive && !jobFailed && (
+                <button
+                  class={styles.summaryBarSummarize}
+                  onClick={() => { setSummarizeModalMode('incremental'); setShowSummarizeModal(true) }}
+                  disabled={summaryLoading || newBatches === 0}
+                  title={newBatches === 0
+                    ? 'No new session content since the last summary'
+                    : `Generate a new summary that folds in session content since the last one${newBatches != null ? ` (~${newBatches} batch${newBatches === 1 ? '' : 'es'})` : ''}`}
+                >
+                  <Sparkles size={12} />
+                  New Summary
+                  {newBatches != null && newBatches > 0 && (
+                    <span class={styles.summaryBatchBadge}>{newBatches}</span>
+                  )}
+                </button>
+              )}
+              {contextUsageChip}
             </div>
-          ) : (
-            <div
-              class={styles.summaryMarkdown}
-              dangerouslySetInnerHTML={{ __html: summaryEditing && !isViewingOldSnapshot ? renderedSummaryDraft : displayedContent }}
-            />
+          </div>
+          {summaryExpanded && hasSummary && (
+            summaryEditing && !isViewingOldSnapshot && summaryMode === 'edit' ? (
+              <div class={styles.summaryEditor}>
+                <CodeEditor
+                  value={summaryDraft}
+                  onChange={setSummaryDraft}
+                  language="markdown"
+                  onSave={handleSummarySave}
+                  lineWrapping
+                  autoFocus
+                />
+              </div>
+            ) : (
+              <div
+                class={styles.summaryMarkdown}
+                dangerouslySetInnerHTML={{ __html: summaryEditing && !isViewingOldSnapshot ? renderedSummaryDraft : displayedContent }}
+              />
+            )
           )}
         </div>
-      )}
 
       <div class={styles.conversation} ref={conversationRef}>
         {/* Keep the live PTY mounted across view switches so toggling to
@@ -1740,6 +1751,30 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
                       )
                     }
 
+                    if (block.type === 'compaction') {
+                      if (!showTools) return null
+                      const isExpanded = allExpanded !== null ? allExpanded : !toggledBlocks.has(blockKey)
+                      return (
+                        <div key={blockKey} class={styles.toolBlock}>
+                          <button
+                            class={styles.toolHeader}
+                            onClick={() => { setAllExpanded(null); setToggledBlocks(prev => {
+                              const next = new Set(prev)
+                              next.has(blockKey) ? next.delete(blockKey) : next.add(blockKey)
+                              return next
+                            }) }}
+                          >
+                            <ChevronRight size={12} class={clsx(styles.toolChevron, isExpanded && styles.toolChevronOpen)} />
+                            <Code size={12} />
+                            <span>Compaction</span>
+                          </button>
+                          {isExpanded && (
+                            <pre class={styles.toolBody}>{block.text || 'Codex compacted prior context.'}</pre>
+                          )}
+                        </div>
+                      )
+                    }
+
                     return null
                   })}
                 </div>
@@ -1796,7 +1831,23 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
           aria-modal="true"
         >
           <div class={styles.modal}>
-            <h2 class={styles.modalTitle}>Summarize Session</h2>
+            <h2 class={styles.modalTitle}>
+              {summarizeModalMode === 'incremental' ? 'New Summary' : 'Summarize Session'}
+            </h2>
+            {(() => {
+              const batches = summarizeModalMode === 'incremental' ? newBatches : totalBatches
+              if (batches == null) return null
+              const calls = batches === 1
+                ? 'a single pass'
+                : `~${batches} batches + synthesis`
+              return (
+                <p class={styles.modalSummaryNote}>
+                  {summarizeModalMode === 'incremental'
+                    ? `Folds in session content since the last summary — runs ${calls}.`
+                    : `Summarizes the whole session — runs ${calls}.`}
+                </p>
+              )
+            })()}
             <div class={styles.modalField}>
               <label class={styles.modalLabel}>Assistant</label>
               <select
@@ -1837,13 +1888,13 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
                 class={styles.modalConfirm}
                 onClick={() => {
                   setShowSummarizeModal(false)
-                  handleSummarize('full')
+                  handleSummarize(summarizeModalMode)
                 }}
                 disabled={summaryLoading}
                 type="button"
               >
                 <Sparkles size={14} />
-                Summarize
+                {summarizeModalMode === 'incremental' ? 'New Summary' : 'Summarize'}
               </button>
             </div>
           </div>
@@ -1886,20 +1937,6 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
           variant="danger"
           onConfirm={handleDeleteAllSummaries}
           onCancel={() => setShowDeleteAllSummariesConfirm(false)}
-        />
-      )}
-
-      {showConsolidateConfirm && (
-        <ConfirmModal
-          title="Consolidate Summaries"
-          message={`Merge all ${snapshotsList.length} summary snapshot(s) plus any compaction records for this session into one consolidated summary? The old snapshots will be moved to /tmp/khef-trash/session-summaries/ and removed from the database. Compaction records remain in place.`}
-          confirmLabel="Consolidate"
-          variant="danger"
-          onConfirm={() => {
-            setShowConsolidateConfirm(false)
-            void handleSummarize('consolidate')
-          }}
-          onCancel={() => setShowConsolidateConfirm(false)}
         />
       )}
 

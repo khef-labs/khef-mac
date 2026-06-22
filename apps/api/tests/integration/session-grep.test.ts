@@ -160,7 +160,7 @@ describe('POST /api/sessions/grep', () => {
     expect(body.text).toMatch(/No matches/);
   });
 
-  it('resolves scope by nickname across lineage', async () => {
+  it('resolves scope by nickname across sessions', async () => {
     const res = await app.inject({
       method: 'POST',
       url: '/api/sessions/grep',

@@ -22,6 +22,38 @@ function formatMemoryBytes(bytes: number): string {
   return `${parseFloat(value.toFixed(1))} ${units[i]}`;
 }
 
+/**
+ * Parse the `Session coverage: <earliest> – <latest>` anchor line that
+ * the summarize and consolidate prompts emit at the top of every session
+ * summary they generate. Looked for on the first non-empty line of the
+ * snapshot's content head.
+ *
+ * Returns `{ earliest: null, latest: null }` if the line is absent or
+ * carries the `unknown` sentinel. ISO timestamps are kept verbatim — the
+ * UI parses them back into Date objects for rendering.
+ *
+ * Accepts both the en dash `–` (U+2013) and an ASCII `-` as the
+ * separator, with optional whitespace around it. Tolerates `\r\n` line
+ * endings in case a hand-edit drops Windows newlines into a snapshot.
+ */
+const COVERAGE_LINE = /^\s*Session coverage:\s+(\S+)\s*[–-]\s*(\S+)\s*$/m;
+export function parseCoverageLine(contentHead: string | null): {
+  earliest: string | null;
+  latest: string | null;
+} {
+  if (!contentHead) return { earliest: null, latest: null };
+  // Constrain the scan to the first non-empty line so a coverage-like
+  // string buried deeper in the content can't be promoted to provenance.
+  const firstLine = contentHead.replace(/^\s*\n+/, '').split(/\r?\n/, 1)[0] ?? '';
+  const m = firstLine.match(COVERAGE_LINE);
+  if (!m) return { earliest: null, latest: null };
+  const [, earliest, latest] = m;
+  // `Session coverage: unknown` (or any single-token form) yields no
+  // dates — the regex needs two tokens around the separator.
+  if (!earliest || !latest) return { earliest: null, latest: null };
+  return { earliest, latest };
+}
+
 interface SessionListQuery {
   assistant?: string;
   project?: string;
@@ -678,6 +710,82 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
   });
 
   /**
+   * GET /api/sessions/:id/compactions - List compaction events for a session.
+   * Each row is a chunk that matched a /compact continuation prompt or a Codex
+   * context-compaction marker, materialized into session_compactions by the sync.
+   * Ordered by chunk_index DESC (most recent compaction first), so the UI's
+   * #N numbering counts from the newest.
+   */
+  fastify.get('/:id/compactions', async (
+    request: FastifyRequest<{ Params: { id: string } }>,
+    reply: FastifyReply
+  ) => {
+    const { id } = request.params;
+
+    let session = await querySingle<{ id: string }>(
+      'SELECT id FROM sessions WHERE id = $1',
+      [id]
+    );
+    if (!session) {
+      session = await querySingle<{ id: string }>(
+        'SELECT id FROM sessions WHERE session_id = $1',
+        [id]
+      );
+    }
+    if (!session) return reply.status(404).send({ error: 'Session not found' });
+
+    const compactions = await query<{
+      id: string;
+      chunk_index: number;
+      kind: string;
+      content: string;
+      created_at: string;
+      event_at: string | null;
+    }>(
+      `SELECT id, chunk_index, kind, content, created_at, event_at
+       FROM session_compactions
+       WHERE session_id = $1
+       ORDER BY chunk_index DESC`,
+      [session.id]
+    );
+
+    return { compactions };
+  });
+
+  /**
+   * DELETE /api/sessions/:id/compactions/:compactionId - Delete one recorded
+   * compaction/continuation event for a session.
+   */
+  fastify.delete('/:id/compactions/:compactionId', async (
+    request: FastifyRequest<{ Params: { id: string; compactionId: string } }>,
+    reply: FastifyReply
+  ) => {
+    const { id, compactionId } = request.params;
+
+    let session = await querySingle<{ id: string }>(
+      'SELECT id FROM sessions WHERE id = $1',
+      [id]
+    );
+    if (!session) {
+      session = await querySingle<{ id: string }>(
+        'SELECT id FROM sessions WHERE session_id = $1',
+        [id]
+      );
+    }
+    if (!session) return reply.status(404).send({ error: 'Session not found' });
+
+    const deleted = await query<{ id: string }>(
+      'DELETE FROM session_compactions WHERE id = $1 AND session_id = $2 RETURNING id',
+      [compactionId, session.id]
+    );
+    if (deleted.length === 0) {
+      return reply.status(404).send({ error: 'Compaction not found' });
+    }
+
+    return reply.status(204).send();
+  });
+
+  /**
    * GET /api/sessions/:id/live-memory - Current phys_footprint for the session's PID.
    * Returns 404 if session not found. Returns { pid: null } if the session has no PID.
    * Returns { pid, memory_bytes: null } if vmmap fails (process exited, no permission).
@@ -721,21 +829,42 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
   ) => {
     const { id } = request.params;
 
-    // Find session by DB id, file-based session_id, or snapshot UUID
-    let session = await querySingle<{ id: string }>(
-      'SELECT id FROM sessions WHERE id = $1',
+    // Find session by DB id, file-based session_id, or snapshot UUID. Pulls
+    // the full identity row in one query so the response can echo back
+    // session_id / nickname / project / assistant — the historian agent and
+    // /rem-summary skill rely on these being in the tool result, not on a
+    // second round trip.
+    const sessionMetaSql = `
+      SELECT s.id, s.session_id, s.nickname,
+             p.handle as project_handle, p.name as project_name,
+             a.handle as assistant_handle
+      FROM sessions s
+      JOIN assistants a ON a.id = s.assistant_id
+      LEFT JOIN projects p ON p.id = s.project_id
+    `;
+    type SessionMetaRow = {
+      id: string;
+      session_id: string;
+      nickname: string | null;
+      project_handle: string | null;
+      project_name: string | null;
+      assistant_handle: string;
+    };
+
+    let session = await querySingle<SessionMetaRow>(
+      `${sessionMetaSql} WHERE s.id = $1`,
       [id]
     );
     if (!session) {
-      session = await querySingle<{ id: string }>(
-        'SELECT id FROM sessions WHERE session_id = $1',
+      session = await querySingle<SessionMetaRow>(
+        `${sessionMetaSql} WHERE s.session_id = $1`,
         [id]
       );
     }
     if (!session) {
-      // Try resolving via snapshot UUID
-      session = await querySingle<{ id: string }>(
-        'SELECT session_id as id FROM session_summary_snapshots WHERE id = $1',
+      // Try resolving via snapshot UUID — snapshot's session_id points to sessions.id
+      session = await querySingle<SessionMetaRow>(
+        `${sessionMetaSql} WHERE s.id = (SELECT session_id FROM session_summary_snapshots WHERE id = $1)`,
         [id]
       );
     }
@@ -743,17 +872,22 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
       return reply.status(404).send({ error: 'Session not found' });
     }
 
-    // Check for existing summary (snapshot pattern) — include assistant_handle
+    // Check for existing summary (snapshot pattern) — include assistant_handle.
+    // `chunk_count` is the gather-time chunk boundary the current summary
+    // covered (Phase 0); it lets the UI project how many new chunks an
+    // incremental "Catch up" would consume (total_chunks − chunk_count).
     const summary = await querySingle<{
       snapshot_id: string;
       content: string;
       assistant_handle: string;
       snapshot_created_at: string;
       updated_at: string;
+      chunk_count: number | null;
     }>(
       `SELECT ss.current_snapshot_id as snapshot_id, sss.content,
               a.handle as assistant_handle,
-              sss.created_at as snapshot_created_at, ss.updated_at
+              sss.created_at as snapshot_created_at, ss.updated_at,
+              sss.chunk_count
        FROM session_summaries ss
        JOIN session_summary_snapshots sss ON sss.id = ss.current_snapshot_id
        JOIN kdag.job_runs jr ON jr.id = sss.job_run_id
@@ -763,21 +897,88 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
       [session.id]
     );
 
-    // Fetch all snapshots (lightweight — no content)
+    // Batch projection for the summarize controls. The session_summary
+    // map_reduce step turns the gathered transcript into LLM calls: one
+    // single-pass call when the transcript is at/under the threshold, else
+    // ceil(transcript_chars / chunk_size) batch calls plus one synthesis call.
+    // We estimate transcript size from the character sum of the chunks each
+    // mode would gather (full = all chunks; incremental = chunks past the
+    // current summary's boundary). The split is on \n\n boundaries at run time,
+    // so the real count can differ by ±1 — this is a pre-launch estimate.
+    //
+    // Keep these in sync with the session-summary definition config
+    // (apps/api/db/seed/definitions/session-summary.md) and splitIntoBatches /
+    // BATCH_CHAR_LIMIT in kdag-executor.ts.
+    const SUMMARY_THRESHOLD_CHARS = 100_000;
+    const SUMMARY_CHUNK_SIZE_CHARS = 50_000;
+    const estimateBatches = (chars: number): number => {
+      if (chars <= 0) return 0;
+      if (chars <= SUMMARY_THRESHOLD_CHARS) return 1; // single-pass, no synthesis
+      return Math.ceil(chars / SUMMARY_CHUNK_SIZE_CHARS);
+    };
+
+    const summaryChunkCount = summary?.chunk_count ?? null;
+    const charSums = await querySingle<{ total_chars: string; new_chars: string }>(
+      `SELECT
+         COALESCE(SUM(length(content)), 0)::text AS total_chars,
+         COALESCE(SUM(length(content)) FILTER (WHERE chunk_index >= $2), 0)::text AS new_chars
+       FROM session_chunks WHERE session_id = $1`,
+      [session.id, summaryChunkCount ?? 0]
+    );
+    const totalChars = charSums ? parseInt(charSums.total_chars, 10) : 0;
+    const newChars = charSums ? parseInt(charSums.new_chars, 10) : 0;
+    const totalBatches = estimateBatches(totalChars);
+    const newBatches = summaryChunkCount != null ? estimateBatches(newChars) : totalBatches;
+
+    // Fetch all snapshots (lightweight — no full content). Each snapshot
+    // carries:
+    //   - `consolidated`: true when the snapshot's job ran the
+    //     `consolidate-session-summaries` definition (durable fact via the
+    //     job's definition_key, not a JOIN against soft-deleted source rows).
+    //   - `coverage_earliest` / `coverage_latest`: parsed from the first line
+    //     of the snapshot's content, which the summarize / consolidate
+    //     prompts emit in the shape `Session coverage: <ISO> – <ISO>`.
+    //     Pull only the first 200 chars of content so the parser has enough
+    //     to find the line without shipping the full body over the wire.
+    //
+    // The previous LEFT JOIN LATERAL against rows pointing back via
+    // consolidated_into_snapshot_id is gone because that view decayed as
+    // soft-deleted sources were Empty-Trashed or permanent-deleted; the
+    // backfill migration 20260601140851 prepended the coverage line on
+    // existing consolidated snapshots so the new path works for legacy rows
+    // too.
     const snapshots = await query<{
       id: string;
       assistant_handle: string;
       created_at: string;
+      content_head: string;
+      definition_key: string | null;
     }>(
-      `SELECT sss.id, a.handle as assistant_handle, sss.created_at
+      `SELECT sss.id, a.handle as assistant_handle, sss.created_at,
+              substring(sss.content from 1 for 200) AS content_head,
+              jd.key AS definition_key
        FROM session_summary_snapshots sss
        JOIN kdag.job_runs jr ON jr.id = sss.job_run_id
        JOIN kdag.jobs j ON j.id = jr.job_id
        JOIN assistants a ON a.id = j.assistant_id
+       LEFT JOIN kdag.job_definitions jd ON jd.id = j.definition_id
        WHERE sss.session_id = $1
+         AND sss.trashed_at IS NULL
        ORDER BY sss.created_at DESC`,
       [session.id]
     );
+
+    const snapshotsWithProvenance = snapshots.map(s => {
+      const coverage = parseCoverageLine(s.content_head);
+      return {
+        id: s.id,
+        assistant_handle: s.assistant_handle,
+        created_at: s.created_at,
+        consolidated: s.definition_key === 'consolidate-session-summaries',
+        coverage_earliest: coverage.earliest,
+        coverage_latest: coverage.latest,
+      };
+    });
 
     // Get the latest JOB targeting this session, then its latest run (if any).
     // Anchoring on the job (not the run) avoids a race where runKdagJob returns
@@ -848,6 +1049,14 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
     const showJob = latestRun && (isJobActive || summary);
 
     return {
+      session: {
+        id: session.id,
+        session_id: session.session_id,
+        nickname: session.nickname,
+        project_handle: session.project_handle,
+        project_name: session.project_name,
+        assistant_handle: session.assistant_handle,
+      },
       summary: summary ? {
         id: summary.snapshot_id,
         content: summary.content,
@@ -855,11 +1064,7 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
         created_at: summary.snapshot_created_at,
         updated_at: summary.updated_at,
       } : null,
-      snapshots: snapshots.map(s => ({
-        id: s.id,
-        assistant_handle: s.assistant_handle,
-        created_at: s.created_at,
-      })),
+      snapshots: snapshotsWithProvenance,
       job: showJob ? {
         id: latestRun.job_id,
         run_id: latestRun.run_id,
@@ -869,6 +1074,16 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
         created_at: latestRun.created_at,
         step_progress: stepProgress,
       } : null,
+      // Batch projection for the summarize controls: estimated LLM calls each
+      // mode would run if launched now (map_reduce batches; 1 = single-pass).
+      //   - total: a full summarize over the whole transcript
+      //   - new: a Catch up over content past the current summary's boundary
+      //          (equals total when there is no summary yet)
+      // Estimate only — the run-time \n\n split can differ by ±1.
+      batches: {
+        total: totalBatches,
+        new: newBatches,
+      },
     };
   });
 
@@ -931,6 +1146,69 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
   });
 
   /**
+   * PATCH /api/sessions/:id/summary/snapshots/:snapshotId - Update a specific summary snapshot
+   */
+  fastify.patch('/:id/summary/snapshots/:snapshotId', async (
+    request: FastifyRequest<{ Params: { id: string; snapshotId: string }; Body: { content: string } }>,
+    reply: FastifyReply
+  ) => {
+    const { id, snapshotId } = request.params;
+    const { content } = request.body || {};
+
+    if (!content || typeof content !== 'string') {
+      return reply.status(400).send({ error: 'content is required' });
+    }
+
+    let session = await querySingle<{ id: string }>(
+      'SELECT id FROM sessions WHERE id = $1',
+      [id]
+    );
+    if (!session) {
+      session = await querySingle<{ id: string }>(
+        'SELECT id FROM sessions WHERE session_id = $1',
+        [id]
+      );
+    }
+    if (!session) {
+      return reply.status(404).send({ error: 'Session not found' });
+    }
+
+    const snapshot = await querySingle<{ id: string }>(
+      'SELECT id FROM session_summary_snapshots WHERE id = $1 AND session_id = $2 AND trashed_at IS NULL',
+      [snapshotId, session.id]
+    );
+    if (!snapshot) {
+      return reply.status(404).send({ error: 'Snapshot not found' });
+    }
+
+    await query(
+      'UPDATE session_summary_snapshots SET content = $1 WHERE id = $2',
+      [content, snapshotId]
+    );
+
+    const current = await querySingle<{ current_snapshot_id: string }>(
+      'SELECT current_snapshot_id FROM session_summaries WHERE session_id = $1',
+      [session.id]
+    );
+    let updatedAt: string | null = null;
+    if (current?.current_snapshot_id === snapshotId) {
+      const updated = await querySingle<{ updated_at: string }>(
+        'UPDATE session_summaries SET updated_at = NOW() WHERE session_id = $1 RETURNING updated_at',
+        [session.id]
+      );
+      updatedAt = updated?.updated_at ?? null;
+    }
+
+    return {
+      snapshot: {
+        id: snapshotId,
+        content,
+        updated_at: updatedAt,
+      },
+    };
+  });
+
+  /**
    * GET /api/sessions/:id/summary/export - Export summary as markdown or slack mrkdwn
    */
   fastify.get('/:id/summary/export', async (
@@ -972,6 +1250,7 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
          LEFT JOIN kdag.jobs j ON j.id = jr.job_id
          LEFT JOIN assistants a ON a.id = j.assistant_id
          WHERE sss.session_id = $1
+           AND sss.trashed_at IS NULL
          ORDER BY sss.created_at ASC`,
         [session.id]
       );
@@ -1050,7 +1329,7 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
        JOIN kdag.job_runs jr ON jr.id = sss.job_run_id
        JOIN kdag.jobs j ON j.id = jr.job_id
        JOIN assistants a ON a.id = j.assistant_id
-       WHERE sss.id = $1 AND sss.session_id = $2`,
+       WHERE sss.id = $1 AND sss.session_id = $2 AND sss.trashed_at IS NULL`,
       [snapshotId, session.id]
     );
 
@@ -1069,9 +1348,12 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
   });
 
   /**
-   * DELETE /api/sessions/:id/summary/snapshots/:snapshotId - Delete a single snapshot.
-   * If it's the current snapshot, repoint to the next most recent.
-   * If it's the last snapshot, cascades through session_summaries.
+   * DELETE /api/sessions/:id/summary/snapshots/:snapshotId - Soft-delete a single snapshot.
+   * Sets trashed_at + trashed_reason='user-deleted'; the row stays in the DB and
+   * surfaces on the Deleted tab where it can be restored or permanently deleted.
+   * If it's the current snapshot, repoints session_summaries.current_snapshot_id
+   * to the next live (non-trashed) snapshot; if none remain, deletes the
+   * session_summaries row (the snapshot itself stays soft-deleted).
    */
   fastify.delete('/:id/summary/snapshots/:snapshotId', async (
     request: FastifyRequest<{ Params: { id: string; snapshotId: string } }>,
@@ -1094,7 +1376,7 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
     }
 
     const snapshot = await querySingle<{ id: string }>(
-      'SELECT id FROM session_summary_snapshots WHERE id = $1 AND session_id = $2',
+      'SELECT id FROM session_summary_snapshots WHERE id = $1 AND session_id = $2 AND trashed_at IS NULL',
       [snapshotId, session.id]
     );
     if (!snapshot) {
@@ -1114,35 +1396,35 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
       if (isCurrent) {
         const next = await client.query<{ id: string }>(
           `SELECT id FROM session_summary_snapshots
-           WHERE session_id = $1 AND id != $2
+           WHERE session_id = $1 AND id != $2 AND trashed_at IS NULL
            ORDER BY created_at DESC
            LIMIT 1`,
           [session.id, snapshotId]
         );
 
         if (next.rows.length > 0) {
-          // Repoint current to next, then delete old (avoids cascade on summaries row).
+          // Repoint current to next live snapshot, then soft-delete this one.
           await client.query(
             'UPDATE session_summaries SET current_snapshot_id = $1, updated_at = NOW() WHERE session_id = $2',
             [next.rows[0].id, session.id]
           );
-          await client.query(
-            'DELETE FROM session_summary_snapshots WHERE id = $1',
-            [snapshotId]
-          );
         } else {
-          // Last snapshot — cascade from session_summaries deletion handles the row.
+          // No remaining live snapshots — drop the session_summaries pointer first
+          // (FK references current_snapshot_id, but the snapshot row stays).
           await client.query(
-            'DELETE FROM session_summary_snapshots WHERE id = $1',
-            [snapshotId]
+            'DELETE FROM session_summaries WHERE session_id = $1',
+            [session.id]
           );
         }
-      } else {
-        await client.query(
-          'DELETE FROM session_summary_snapshots WHERE id = $1',
-          [snapshotId]
-        );
       }
+
+      await client.query(
+        `UPDATE session_summary_snapshots
+            SET trashed_at = NOW(),
+                trashed_reason = 'user-deleted'
+          WHERE id = $1`,
+        [snapshotId]
+      );
 
       await client.query('COMMIT');
     } catch (err) {
@@ -1156,7 +1438,9 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
   });
 
   /**
-   * DELETE /api/sessions/:id/summary - Delete all summaries for a session.
+   * DELETE /api/sessions/:id/summary - Soft-delete all live summaries for a session.
+   * Rows stay in the DB and surface on the Deleted tab; permanent deletion is a
+   * separate explicit action.
    */
   fastify.delete('/:id/summary', async (
     request: FastifyRequest<{ Params: { id: string } }>,
@@ -1178,13 +1462,236 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
       return reply.status(404).send({ error: 'Session not found' });
     }
 
-    // Deleting all snapshots cascades through session_summaries.current_snapshot_id.
-    await query(
-      'DELETE FROM session_summary_snapshots WHERE session_id = $1',
+    const client = await getClient();
+    try {
+      await client.query('BEGIN');
+
+      // Drop the session_summaries pointer first since it FKs into snapshots.
+      // The snapshot rows themselves stay (soft-deleted) — the pointer goes
+      // away because there is no live snapshot left to point at.
+      await client.query(
+        'DELETE FROM session_summaries WHERE session_id = $1',
+        [session.id]
+      );
+
+      await client.query(
+        `UPDATE session_summary_snapshots
+            SET trashed_at = NOW(),
+                trashed_reason = 'user-deleted'
+          WHERE session_id = $1
+            AND trashed_at IS NULL`,
+        [session.id]
+      );
+
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+
+    return reply.status(204).send();
+  });
+
+  /**
+   * GET /api/sessions/:id/summary/trash - List soft-deleted summary snapshots
+   * for a session (the "Deleted" tab on the session Summaries page).
+   * Ordered trashed_at DESC.
+   */
+  fastify.get('/:id/summary/trash', async (
+    request: FastifyRequest<{ Params: { id: string } }>,
+    reply: FastifyReply
+  ) => {
+    const { id } = request.params;
+
+    let session = await querySingle<{ id: string }>(
+      'SELECT id FROM sessions WHERE id = $1',
+      [id]
+    );
+    if (!session) {
+      session = await querySingle<{ id: string }>(
+        'SELECT id FROM sessions WHERE session_id = $1',
+        [id]
+      );
+    }
+    if (!session) {
+      return reply.status(404).send({ error: 'Session not found' });
+    }
+
+    const trash = await query<{
+      id: string;
+      content: string;
+      assistant_handle: string | null;
+      created_at: string;
+      trashed_at: string;
+      trashed_reason: string;
+      consolidated_into_snapshot_id: string | null;
+    }>(
+      `SELECT sss.id, sss.content, a.handle as assistant_handle, sss.created_at,
+              sss.trashed_at, sss.trashed_reason, sss.consolidated_into_snapshot_id
+         FROM session_summary_snapshots sss
+         LEFT JOIN kdag.job_runs jr ON jr.id = sss.job_run_id
+         LEFT JOIN kdag.jobs j ON j.id = jr.job_id
+         LEFT JOIN assistants a ON a.id = j.assistant_id
+        WHERE sss.session_id = $1
+          AND sss.trashed_at IS NOT NULL
+        ORDER BY sss.trashed_at DESC`,
       [session.id]
     );
 
+    return { trash };
+  });
+
+  /**
+   * POST /api/sessions/:id/summary/snapshots/:snapshotId/restore - Restore a
+   * soft-deleted snapshot. Clears trashed_at / trashed_reason; leaves
+   * consolidated_into_snapshot_id untouched so the provenance link is preserved
+   * (the consolidated snapshot it was merged into can coexist).
+   *
+   * If the session has no live current snapshot after restore, points
+   * session_summaries.current_snapshot_id at the restored row.
+   */
+  fastify.post('/:id/summary/snapshots/:snapshotId/restore', async (
+    request: FastifyRequest<{ Params: { id: string; snapshotId: string } }>,
+    reply: FastifyReply
+  ) => {
+    const { id, snapshotId } = request.params;
+
+    let session = await querySingle<{ id: string }>(
+      'SELECT id FROM sessions WHERE id = $1',
+      [id]
+    );
+    if (!session) {
+      session = await querySingle<{ id: string }>(
+        'SELECT id FROM sessions WHERE session_id = $1',
+        [id]
+      );
+    }
+    if (!session) {
+      return reply.status(404).send({ error: 'Session not found' });
+    }
+
+    const snapshot = await querySingle<{ id: string; job_run_id: string }>(
+      `SELECT id, job_run_id FROM session_summary_snapshots
+        WHERE id = $1 AND session_id = $2 AND trashed_at IS NOT NULL`,
+      [snapshotId, session.id]
+    );
+    if (!snapshot) {
+      return reply.status(404).send({ error: 'Trashed snapshot not found' });
+    }
+
+    const client = await getClient();
+    try {
+      await client.query('BEGIN');
+
+      await client.query(
+        `UPDATE session_summary_snapshots
+            SET trashed_at = NULL,
+                trashed_reason = NULL
+          WHERE id = $1`,
+        [snapshotId]
+      );
+
+      const summaryPtr = await client.query<{ session_id: string }>(
+        'SELECT session_id FROM session_summaries WHERE session_id = $1',
+        [session.id]
+      );
+
+      if (summaryPtr.rows.length === 0) {
+        await client.query(
+          'INSERT INTO session_summaries (session_id, current_snapshot_id, updated_at) VALUES ($1, $2, NOW())',
+          [session.id, snapshotId]
+        );
+      }
+
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+
+    return { restored: true, snapshot_id: snapshotId };
+  });
+
+  /**
+   * DELETE /api/sessions/:id/summary/snapshots/:snapshotId/permanent -
+   * Permanently delete a soft-deleted snapshot. The only code path that issues
+   * a real DELETE FROM session_summary_snapshots. Only callable from the
+   * Deleted tab (snapshot must already be soft-deleted).
+   */
+  fastify.delete('/:id/summary/snapshots/:snapshotId/permanent', async (
+    request: FastifyRequest<{ Params: { id: string; snapshotId: string } }>,
+    reply: FastifyReply
+  ) => {
+    const { id, snapshotId } = request.params;
+
+    let session = await querySingle<{ id: string }>(
+      'SELECT id FROM sessions WHERE id = $1',
+      [id]
+    );
+    if (!session) {
+      session = await querySingle<{ id: string }>(
+        'SELECT id FROM sessions WHERE session_id = $1',
+        [id]
+      );
+    }
+    if (!session) {
+      return reply.status(404).send({ error: 'Session not found' });
+    }
+
+    const snapshot = await querySingle<{ id: string }>(
+      `SELECT id FROM session_summary_snapshots
+        WHERE id = $1 AND session_id = $2 AND trashed_at IS NOT NULL`,
+      [snapshotId, session.id]
+    );
+    if (!snapshot) {
+      return reply.status(404).send({ error: 'Trashed snapshot not found (permanent-delete only works on soft-deleted rows)' });
+    }
+
+    await query(
+      'DELETE FROM session_summary_snapshots WHERE id = $1',
+      [snapshotId]
+    );
+
     return reply.status(204).send();
+  });
+
+  /**
+   * DELETE /api/sessions/:id/summary/trash - Empty Trash: permanently delete
+   * every soft-deleted snapshot for this session.
+   */
+  fastify.delete('/:id/summary/trash', async (
+    request: FastifyRequest<{ Params: { id: string } }>,
+    reply: FastifyReply
+  ) => {
+    const { id } = request.params;
+
+    let session = await querySingle<{ id: string }>(
+      'SELECT id FROM sessions WHERE id = $1',
+      [id]
+    );
+    if (!session) {
+      session = await querySingle<{ id: string }>(
+        'SELECT id FROM sessions WHERE session_id = $1',
+        [id]
+      );
+    }
+    if (!session) {
+      return reply.status(404).send({ error: 'Session not found' });
+    }
+
+    const result = await query<{ id: string }>(
+      `DELETE FROM session_summary_snapshots
+        WHERE session_id = $1
+          AND trashed_at IS NOT NULL
+        RETURNING id`,
+      [session.id]
+    );
+
+    return { deleted_count: result.length };
   });
 
   /**
@@ -1208,341 +1715,52 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
   });
 
   /**
-   * GET /api/sessions/by-nickname/:nickname - Get session lineage by nickname
-   * Returns all sessions sharing a nickname with summary snapshot IDs and compaction summary chunk IDs.
+   * GET /api/sessions/most-recent-by-nickname/:nickname
+   *
+   * Returns the single best session that holds the given nickname. Live
+   * sessions (`ended_at IS NULL`) always win over ended sessions, regardless
+   * of `started_at` — when you ask for "lotti", you almost always mean the
+   * live one. Within each bucket (live / ended), the most recently started
+   * session wins. Used by the `get_session_summary` MCP tool to resolve a
+   * nickname argument to a session DB id.
+   *
+   * 404 if no session matches.
    */
-  fastify.get('/by-nickname/:nickname', async (
+  fastify.get('/most-recent-by-nickname/:nickname', async (
     request: FastifyRequest<{ Params: { nickname: string } }>,
     reply: FastifyReply
   ) => {
-    const { nickname } = request.params;
-    const normalizedNickname = nickname.toLowerCase().trim();
+    const normalizedNickname = request.params.nickname.toLowerCase().trim();
 
-    // Find all sessions with this nickname, chronologically
-    const sessions = await query<{
+    const session = await querySingle<{
       id: string;
       session_id: string;
-      project_id: string | null;
+      nickname: string | null;
       project_handle: string | null;
       project_name: string | null;
       assistant_handle: string;
       message_count: number | null;
       started_at: string | null;
       ended_at: string | null;
-      nickname: string | null;
     }>(
-      `SELECT s.id, s.session_id, s.project_id,
-              p.handle as project_handle, p.display_name as project_display_name, p.name as project_name,
-              a.handle as assistant_handle,
-              s.message_count, s.started_at, s.ended_at, s.nickname
-       FROM sessions s
-       JOIN assistants a ON a.id = s.assistant_id
-       LEFT JOIN projects p ON p.id = s.project_id
-       WHERE s.nickname = $1
-       ORDER BY s.started_at ASC NULLS LAST`,
-      [normalizedNickname]
-    );
-
-    if (sessions.length === 0) {
-      return reply.status(404).send({ error: 'No sessions found with this nickname' });
-    }
-
-    const sessionDbIds = sessions.map(s => s.id);
-
-    // Fetch all summary snapshots for these sessions
-    const snapshots = await query<{
-      session_id: string;
-      snapshot_id: string;
-      created_at: string;
-      chunk_count: number | null;
-    }>(
-      `SELECT sss.session_id::text, sss.id as snapshot_id, sss.created_at, sss.chunk_count
-       FROM session_summary_snapshots sss
-       WHERE sss.session_id = ANY($1)
-       ORDER BY sss.created_at ASC`,
-      [sessionDbIds]
-    );
-
-    // Fetch compaction summary chunks for these sessions
-    const compactions = await query<{
-      session_id: string;
-      chunk_id: string;
-      chunk_index: number;
-    }>(
-      `SELECT s.id::text as session_id, sc.id as chunk_id, sc.chunk_index
-       FROM session_chunks sc
-       JOIN sessions s ON s.id = sc.session_id
-       WHERE sc.session_id = ANY($1)
-         AND sc.content LIKE 'User: This session is being continued%'
-       ORDER BY sc.chunk_index ASC`,
-      [sessionDbIds]
-    );
-
-    // Check which sessions are currently live
-    const liveRows = await query<{ session_id: string; pid: number | null; last_seen_at: string }>(
-      `SELECT session_id, pid, last_seen_at::text
-       FROM sessions
-       WHERE nickname = $1 AND status = 'active'`,
-      [normalizedNickname]
-    );
-    const liveMap = new Map(liveRows.map(r => [r.session_id, r]));
-
-    // Group snapshots and compactions by session
-    const snapshotsBySession = new Map<string, typeof snapshots>();
-    for (const snap of snapshots) {
-      if (!snapshotsBySession.has(snap.session_id)) snapshotsBySession.set(snap.session_id, []);
-      snapshotsBySession.get(snap.session_id)!.push(snap);
-    }
-    const compactionsBySession = new Map<string, typeof compactions>();
-    for (const comp of compactions) {
-      if (!compactionsBySession.has(comp.session_id)) compactionsBySession.set(comp.session_id, []);
-      compactionsBySession.get(comp.session_id)!.push(comp);
-    }
-
-    const result = sessions.map(s => {
-      const live = liveMap.get(s.session_id);
-      return {
-        session_id: s.session_id,
-        session_db_id: s.id,
-        status: live ? 'active' : 'inactive',
-        project: s.project_id ? { handle: s.project_handle, name: s.project_name } : null,
-        assistant: s.assistant_handle,
-        message_count: s.message_count,
-        started_at: s.started_at,
-        ended_at: s.ended_at,
-        is_live: !!live,
-        pid: live?.pid ?? null,
-        last_seen_at: live?.last_seen_at ?? null,
-        summaries: (snapshotsBySession.get(s.id) || []).map(snap => ({
-          snapshot_id: snap.snapshot_id,
-          created_at: snap.created_at,
-          chunk_count: snap.chunk_count,
-        })),
-        compactions: (compactionsBySession.get(s.id) || []).map(comp => ({
-          chunk_id: comp.chunk_id,
-          chunk_index: comp.chunk_index,
-        })),
-      };
-    });
-
-    return {
-      nickname: normalizedNickname,
-      sessions: result,
-      total: result.length,
-      live_count: liveRows.length,
-    };
-  });
-
-  /**
-   * GET /api/sessions/by-nickname/:nickname/token-count - Estimated token cost to rehydrate a lineage
-   * Returns byte totals and a token estimate (bytes/4) for all summary snapshots and compaction
-   * chunks across the lineage. Pure aggregate query — no file writes, no content fetch.
-   */
-  fastify.get('/by-nickname/:nickname/token-count', async (
-    request: FastifyRequest<{ Params: { nickname: string } }>,
-    reply: FastifyReply
-  ) => {
-    const normalizedNickname = request.params.nickname.toLowerCase().trim();
-
-    const rows = await query<{
-      total_bytes: string;
-      session_count: string;
-      summary_count: string;
-      compaction_count: string;
-    }>(
-      `WITH sess AS (
-         SELECT id FROM sessions WHERE nickname = $1
-       ),
-       snap AS (
-         SELECT COALESCE(SUM(octet_length(content)), 0)::bigint AS b,
-                COUNT(*)::int AS n
-           FROM session_summary_snapshots
-          WHERE session_id IN (SELECT id FROM sess)
-       ),
-       comp AS (
-         SELECT COALESCE(SUM(octet_length(content)), 0)::bigint AS b,
-                COUNT(*)::int AS n
-           FROM session_chunks
-          WHERE session_id IN (SELECT id FROM sess)
-            AND content LIKE 'User: This session is being continued%'
-       )
-       SELECT ((SELECT b FROM snap) + (SELECT b FROM comp))::text AS total_bytes,
-              (SELECT COUNT(*) FROM sess)::text AS session_count,
-              (SELECT n FROM snap)::text AS summary_count,
-              (SELECT n FROM comp)::text AS compaction_count`,
-      [normalizedNickname]
-    );
-
-    const row = rows[0];
-    const sessionCount = Number(row?.session_count ?? 0);
-
-    if (sessionCount === 0) {
-      return reply.status(404).send({ error: 'No sessions found with this nickname' });
-    }
-
-    const totalBytes = Number(row?.total_bytes ?? 0);
-
-    return {
-      nickname: normalizedNickname,
-      total_bytes: totalBytes,
-      estimated_tokens: Math.round(totalBytes / 4),
-      session_count: sessionCount,
-      summary_count: Number(row?.summary_count ?? 0),
-      compaction_count: Number(row?.compaction_count ?? 0),
-    };
-  });
-
-  /**
-   * POST /api/sessions/by-nickname/:nickname/export - Export lineage summaries and compactions to disk
-   */
-  fastify.post('/by-nickname/:nickname/export', async (
-    request: FastifyRequest<{ Params: { nickname: string }; Body: { path?: string } }>,
-    reply: FastifyReply
-  ) => {
-    const { nickname } = request.params;
-    const normalizedNickname = nickname.toLowerCase().trim();
-    const basePath = request.body?.path || `tmp/lineage/${normalizedNickname}`;
-
-    const fs = await import('fs');
-    const pathLib = await import('path');
-    const resolvedBase = pathLib.resolve(basePath);
-
-    // Find all sessions with this nickname, chronologically
-    const sessions = await query<{
-      id: string;
-      session_id: string;
-      project_handle: string | null;
-      assistant_handle: string;
-      message_count: number | null;
-      started_at: string | null;
-      ended_at: string | null;
-    }>(
-      `SELECT s.id, s.session_id,
-              p.handle as project_handle,
+      `SELECT s.id, s.session_id, s.nickname,
+              p.handle as project_handle, p.name as project_name,
               a.handle as assistant_handle,
               s.message_count, s.started_at, s.ended_at
        FROM sessions s
        JOIN assistants a ON a.id = s.assistant_id
        LEFT JOIN projects p ON p.id = s.project_id
        WHERE s.nickname = $1
-       ORDER BY s.started_at ASC NULLS LAST`,
+       ORDER BY (s.ended_at IS NULL) DESC, s.started_at DESC NULLS LAST
+       LIMIT 1`,
       [normalizedNickname]
     );
 
-    if (sessions.length === 0) {
-      return reply.status(404).send({ error: 'No sessions found with this nickname' });
+    if (!session) {
+      return reply.status(404).send({ error: 'No session found with this nickname' });
     }
 
-    const sessionDbIds = sessions.map(s => s.id);
-
-    // Fetch all summary snapshot content
-    const snapshots = await query<{
-      session_id: string;
-      snapshot_id: string;
-      content: string;
-      created_at: string;
-      chunk_count: number | null;
-    }>(
-      `SELECT sss.session_id::text, sss.id as snapshot_id, sss.content, sss.created_at, sss.chunk_count
-       FROM session_summary_snapshots sss
-       WHERE sss.session_id = ANY($1)
-       ORDER BY sss.created_at ASC`,
-      [sessionDbIds]
-    );
-
-    // Fetch compaction summary chunk content
-    const compactions = await query<{
-      session_id: string;
-      chunk_id: string;
-      chunk_index: number;
-      content: string;
-    }>(
-      `SELECT s.id::text as session_id, sc.id as chunk_id, sc.chunk_index, sc.content
-       FROM session_chunks sc
-       JOIN sessions s ON s.id = sc.session_id
-       WHERE sc.session_id = ANY($1)
-         AND sc.content LIKE 'User: This session is being continued%'
-       ORDER BY sc.chunk_index ASC`,
-      [sessionDbIds]
-    );
-
-    // Group by session
-    const snapshotsBySession = new Map<string, typeof snapshots>();
-    for (const snap of snapshots) {
-      if (!snapshotsBySession.has(snap.session_id)) snapshotsBySession.set(snap.session_id, []);
-      snapshotsBySession.get(snap.session_id)!.push(snap);
-    }
-    const compactionsBySession = new Map<string, typeof compactions>();
-    for (const comp of compactions) {
-      if (!compactionsBySession.has(comp.session_id)) compactionsBySession.set(comp.session_id, []);
-      compactionsBySession.get(comp.session_id)!.push(comp);
-    }
-
-    // Write to disk
-    fs.mkdirSync(resolvedBase, { recursive: true });
-
-    const fileList: string[] = [];
-    let totalContentBytes = 0;
-
-    // Write lineage metadata
-    const lineageMeta = {
-      nickname: normalizedNickname,
-      exported_at: new Date().toISOString(),
-      sessions: sessions.map((s, i) => ({
-        index: i,
-        session_id: s.session_id,
-        project: s.project_handle,
-        assistant: s.assistant_handle,
-        message_count: s.message_count,
-        started_at: s.started_at,
-        ended_at: s.ended_at,
-        summary_count: (snapshotsBySession.get(s.id) || []).length,
-        compaction_count: (compactionsBySession.get(s.id) || []).length,
-      })),
-    };
-    const metaFile = pathLib.join(resolvedBase, '00-lineage.json');
-    fs.writeFileSync(metaFile, JSON.stringify(lineageMeta, null, 2));
-    fileList.push(metaFile);
-
-    for (let i = 0; i < sessions.length; i++) {
-      const s = sessions[i];
-      const prefix = String(i + 1).padStart(2, '0');
-      const shortId = s.session_id.split('-')[0];
-      const sessionDir = pathLib.join(resolvedBase, `${prefix}-${shortId}`);
-      fs.mkdirSync(sessionDir, { recursive: true });
-
-      const sessionSnaps = snapshotsBySession.get(s.id) || [];
-      for (let j = 0; j < sessionSnaps.length; j++) {
-        const snap = sessionSnaps[j];
-        const snapFile = pathLib.join(sessionDir, `summary-${j + 1}-${snap.snapshot_id.split('-')[0]}.md`);
-        const header = `<!-- Session: ${s.session_id} | Snapshot: ${snap.snapshot_id} | Created: ${snap.created_at} -->\n\n`;
-        const snapContent = header + snap.content;
-        fs.writeFileSync(snapFile, snapContent);
-        totalContentBytes += Buffer.byteLength(snapContent, 'utf8');
-        fileList.push(snapFile);
-      }
-
-      const sessionComps = compactionsBySession.get(s.id) || [];
-      for (let j = 0; j < sessionComps.length; j++) {
-        const comp = sessionComps[j];
-        const compFile = pathLib.join(sessionDir, `compaction-${j + 1}-chunk${comp.chunk_index}.md`);
-        const compHeader = `<!-- Session: ${s.session_id} | Chunk: ${comp.chunk_id} | Index: ${comp.chunk_index} -->\n\n`;
-        const compContent = compHeader + comp.content;
-        fs.writeFileSync(compFile, compContent);
-        totalContentBytes += Buffer.byteLength(compContent, 'utf8');
-        fileList.push(compFile);
-      }
-    }
-
-    return {
-      nickname: normalizedNickname,
-      path: resolvedBase,
-      sessions: sessions.length,
-      files: fileList.length,
-      file_list: fileList,
-      total_content_bytes: totalContentBytes,
-      estimated_tokens: Math.round(totalContentBytes / 4),
-    };
+    return { session };
   });
 
   /**

@@ -4,7 +4,7 @@
   top: 0;
   left: 240px; /* AppShell sidebar width */
   right: 0;
-  bottom: var(--dbx-bottom, 36px); /* room for PageMetaFooter bar; 0 in desktop app */
+  bottom: var(--page-meta-footer-height, 36px); /* room for PageMetaFooter bar; 0 when hidden */
   display: flex;
   align-items: stretch;
   background: var(--bg);
@@ -1350,4 +1350,3 @@
   border: 1px solid var(--error);
 }
 .conflictDangerBtn:hover { opacity: 0.9; }
-

@@ -104,6 +104,22 @@ describe('Codex session sync parsing', () => {
       },
       {
         timestamp: '2026-05-02T01:27:45.000Z',
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          role: 'user',
+          content: [{ type: 'compaction', encrypted_content: 'ciphertext' }],
+        },
+      },
+      {
+        timestamp: '2026-05-02T01:27:46.000Z',
+        type: 'event_msg',
+        payload: {
+          type: 'context_compacted',
+        },
+      },
+      {
+        timestamp: '2026-05-02T01:27:47.000Z',
         type: 'event_msg',
         payload: {
           type: 'token_count',
@@ -134,13 +150,15 @@ describe('Codex session sync parsing', () => {
     expect(parsed.name).toBe('rollout');
     expect(parsed.projectPath).toBe('/Users/example/projects/example-org/example-project');
     expect(parsed.startedAt?.toISOString()).toBe('2026-05-02T01:26:22.968Z');
-    expect(parsed.endedAt?.toISOString()).toBe('2026-05-02T01:27:45.000Z');
+    expect(parsed.endedAt?.toISOString()).toBe('2026-05-02T01:27:47.000Z');
     expect(parsed.messages.map((m) => m.content)).toEqual([
       'Please inspect Codex sync.',
       'I will inspect the session file.',
       '[Tool: exec_command] {"cmd":"rg codex"}',
       '[Tool: check_live_messages] {"session_id":"019de64b-39f2-7e21-a056-33aa5c87c322"}',
       '[Tool Result: check_live_messages] live inbox content',
+      '[Tool: context_compaction] Codex stored this compaction summary as encrypted_content; Khef cannot decrypt it.',
+      '[Tool: context_compaction] Codex reported that context compaction completed.',
     ]);
     expect(parsed.usage.totalInputTokens).toBe(1000);
     expect(parsed.usage.totalCacheReadTokens).toBe(400);

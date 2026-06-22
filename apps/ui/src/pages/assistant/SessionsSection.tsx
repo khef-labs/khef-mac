@@ -55,6 +55,36 @@ const GROUP_PAGE_SIZE = 10
 type SortField = 'name' | 'updated'
 type SortDir = 'asc' | 'desc'
 
+type ActiveSortField = 'context' | 'name' | 'duration'
+
+/** Context tokens used by an active session, 0 when unknown (sorts last on desc) */
+function activeContextTokens(s: ActiveSession): number {
+  return s.transcript?.context_window_tokens ?? 0
+}
+
+function sortActiveSessions(
+  sessions: ActiveSession[],
+  field: ActiveSortField,
+  dir: SortDir
+): ActiveSession[] {
+  return [...sessions].sort((a, b) => {
+    let cmp: number
+    if (field === 'name') {
+      const aN = (a.nickname || a.session_id).toLowerCase()
+      const bN = (b.nickname || b.session_id).toLowerCase()
+      cmp = aN.localeCompare(bN)
+    } else if (field === 'duration') {
+      const aT = a.first_seen_at ? new Date(a.first_seen_at).getTime() : Date.now()
+      const bT = b.first_seen_at ? new Date(b.first_seen_at).getTime() : Date.now()
+      // older first_seen_at = longer duration; invert so larger duration is "bigger"
+      cmp = bT - aT
+    } else {
+      cmp = activeContextTokens(a) - activeContextTokens(b)
+    }
+    return dir === 'desc' ? -cmp : cmp
+  })
+}
+
 interface ProjectGroup {
   name: string
   projectId: string | null
@@ -151,6 +181,7 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
   // Sort state
   const [projectSort, setProjectSort] = useState<{ field: SortField; dir: SortDir }>({ field: 'updated', dir: 'desc' })
   const [sessionSort, setSessionSort] = useState<{ field: SortField; dir: SortDir }>({ field: 'updated', dir: 'desc' })
+  const [activeSort, setActiveSort] = useState<{ field: ActiveSortField; dir: SortDir }>({ field: 'context', dir: 'desc' })
 
   // Per-project pagination (keyed by project handle/name)
   const [groupPages, setGroupPages] = useState<Record<string, number>>({})
@@ -240,17 +271,20 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
     return sortedGroups.flatMap(g => g.sessions.map(s => String(s.id)))
   }, [sortedGroups])
 
-  // Filter active sessions by search query
+  // Filter active sessions by search query, then sort by the chosen field
   const filteredActive = useMemo(() => {
-    if (!debouncedQuery) return activeSessions
-    const q = debouncedQuery.toLowerCase()
-    return activeSessions.filter(s => {
-      const nick = (s.nickname || '').toLowerCase()
-      const proj = (s.project?.handle || s.project?.name || '').toLowerCase()
-      const sid = s.session_id.toLowerCase()
-      return nick.includes(q) || proj.includes(q) || sid.includes(q)
-    })
-  }, [activeSessions, debouncedQuery])
+    let result = activeSessions
+    if (debouncedQuery) {
+      const q = debouncedQuery.toLowerCase()
+      result = activeSessions.filter(s => {
+        const nick = (s.nickname || '').toLowerCase()
+        const proj = (s.project?.handle || s.project?.name || '').toLowerCase()
+        const sid = s.session_id.toLowerCase()
+        return nick.includes(q) || proj.includes(q) || sid.includes(q)
+      })
+    }
+    return sortActiveSessions(result, activeSort.field, activeSort.dir)
+  }, [activeSessions, debouncedQuery, activeSort])
 
   const handleScan = useCallback(() => {
     setIsScanning(true)
@@ -304,6 +338,12 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
 
   const toggleSessionSort = useCallback((field: SortField) => {
     setSessionSort(prev =>
+      prev.field === field ? { field, dir: prev.dir === 'asc' ? 'desc' : 'asc' } : { field, dir: field === 'name' ? 'asc' : 'desc' }
+    )
+  }, [])
+
+  const toggleActiveSort = useCallback((field: ActiveSortField) => {
+    setActiveSort(prev =>
       prev.field === field ? { field, dir: prev.dir === 'asc' ? 'desc' : 'asc' } : { field, dir: field === 'name' ? 'asc' : 'desc' }
     )
   }, [])
@@ -389,6 +429,8 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
 
       {/* Active sessions banner */}
       {filteredActive.length > 0 && (() => {
+        // filteredActive is already sorted; build groups preserving that order so
+        // each group's chips stay sorted and groups are ordered by their best session.
         const grouped = new Map<string, ActiveSession[]>()
         for (const s of filteredActive) {
           const key = s.project?.handle || s.project?.name || (s.project_dir ? cleanProjectDir(s.project_dir) : 'unknown')
@@ -396,12 +438,36 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
           list.push(s)
           grouped.set(key, list)
         }
+        const sortArrow = activeSort.dir === 'asc' ? <ArrowUp size={10} /> : <ArrowDown size={10} />
         return (
           <div class={styles.activeBanner}>
             <div class={styles.activeHeader}>
               <div class={styles.activeLabel}>
                 <span class={styles.activeDot} />
                 {activeSessions.length} Active
+              </div>
+              <div class={styles.activeSortGroup}>
+                <button
+                  class={clsx(styles.sortBtn, activeSort.field === 'context' && styles.sortBtnActive)}
+                  onClick={() => toggleActiveSort('context')}
+                  title="Sort by context window usage"
+                >
+                  Context {activeSort.field === 'context' && sortArrow}
+                </button>
+                <button
+                  class={clsx(styles.sortBtn, activeSort.field === 'name' && styles.sortBtnActive)}
+                  onClick={() => toggleActiveSort('name')}
+                  title="Sort by name"
+                >
+                  Name {activeSort.field === 'name' && sortArrow}
+                </button>
+                <button
+                  class={clsx(styles.sortBtn, activeSort.field === 'duration' && styles.sortBtnActive)}
+                  onClick={() => toggleActiveSort('duration')}
+                  title="Sort by session age"
+                >
+                  Age {activeSort.field === 'duration' && sortArrow}
+                </button>
               </div>
               <button
                 class={styles.scanButton}

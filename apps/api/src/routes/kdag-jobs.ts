@@ -4,29 +4,17 @@
  */
 
 import { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
-import * as os from 'node:os';
-import * as path from 'node:path';
 import { query, querySingle } from '../db/client';
 import { executeJob, retryJobRun, rerunJobFromStep, hasPoolCapacity, cancelJobProcess, checkBackendAvailability, getQueueState } from '../services/kdag-executor';
 import { getJobErrors, clearJobErrors } from '../services/job-errors';
 import { logger } from '../lib/logger';
+import {
+  KdagJobRequestBody,
+  KdagJobRequestError,
+  createKdagJobFromRequest,
+} from '../services/task-runner/job-request';
 
 const log = logger.child({ component: 'kdag-jobs' });
-
-interface CreateJobBody {
-  assistant_handle?: string;
-  job_type?: string;
-  definition_key?: string;
-  session_id?: string;
-  prompt_text?: string;
-  system_prompt_text?: string;
-  model?: string;
-  cli_flags?: Record<string, unknown>;
-  mode?: 'full' | 'incremental' | 'consolidate' | 'v2';
-  project_id?: string;
-  // Generic inputs for definition-driven jobs: { input_type_key: content_string }
-  inputs?: Record<string, string>;
-}
 
 interface JobListQuery {
   status?: string;
@@ -39,440 +27,46 @@ interface JobListQuery {
   offset?: string;
 }
 
-function isPathLikeInput(typeKey: string): boolean {
-  return typeKey === 'path' || typeKey.endsWith('_path') || typeKey.endsWith('_dir');
-}
-
-function normalizeKdagInputContent(typeKey: string, content: string): string {
-  if (!isPathLikeInput(typeKey)) return content;
-
-  const trimmed = content.trim();
-  if (!trimmed) return content;
-
-  let normalized = trimmed;
-  if (normalized === '~') {
-    normalized = os.homedir();
-  } else if (normalized.startsWith('~/')) {
-    normalized = path.join(os.homedir(), normalized.slice(2));
-  }
-
-  return normalized;
-}
-
 export default async function promptJobRoutes(fastify: FastifyInstance) {
   /**
    * POST /api/prompt/job - Create a new job with inputs
    */
   fastify.post('/job', async (
-    request: FastifyRequest<{ Body: CreateJobBody }>,
+    request: FastifyRequest<{ Body: KdagJobRequestBody & { notify_live_session_id?: string | null; notify_os_banner?: boolean } }>,
     reply: FastifyReply
   ) => {
-    const body = request.body;
-
-    if (!body.job_type && !body.definition_key) {
-      return reply.status(400).send({ error: 'job_type or definition_key is required' });
-    }
-
-    // Resolve definition — explicit definition_key takes priority, then auto-resolve from job_type/mode
-    let definitionId: string | null = null;
-    const sessionSummaryDefault =
-      body.mode === 'consolidate' ? 'consolidate-session-summaries' :
-      body.mode === 'v2' ? 'session-summary-v2' :
-      'session-summary';
-    const defKey = body.definition_key || (body.job_type === 'session_summary' ? sessionSummaryDefault : body.job_type);
-    if (defKey) {
-      const def = await querySingle<{ id: string }>(
-        'SELECT id FROM kdag.job_definitions WHERE key = $1',
-        [defKey]
-      );
-      if (body.definition_key && !def) {
-        return reply.status(400).send({ error: `Unknown definition_key: ${body.definition_key}` });
-      }
-      if (def) {
-        definitionId = def.id;
-      }
-    }
-
-    // Resolve job type (for backward compat — still stored on jobs)
-    const jobTypeKey = body.job_type || (body.definition_key === 'session-summary' ? 'session_summary' : 'custom');
-    const jobType = await querySingle<{ id: number }>(
-      'SELECT id FROM kdag.job_types WHERE key = $1',
-      [jobTypeKey]
-    );
-    if (!jobType) {
-      return reply.status(400).send({ error: `Unknown job_type: ${jobTypeKey}` });
-    }
-
-    // Resolve assistant
-    const assistantHandle = body.assistant_handle || 'claude-code';
-    const assistant = await querySingle<{ id: string }>(
-      'SELECT id FROM assistants WHERE handle = $1',
-      [assistantHandle]
-    );
-    if (!assistant) {
-      return reply.status(400).send({ error: `Unknown assistant: ${assistantHandle}` });
-    }
-
-    let promptText = body.prompt_text || '';
-    let projectId: string | null = null;
-
-    // Resolve project from body if provided
-    if (body.project_id) {
-      const project = await querySingle<{ id: string }>(
-        'SELECT id FROM projects WHERE id::text = $1 OR handle = $1 OR LOWER(name) = LOWER($1)',
-        [body.project_id]
-      );
-      if (project) {
-        projectId = project.id;
-      }
-    }
-
-    // Collect inputs to insert after job creation
-    const inputs: Array<{ typeKey: string; content: string | null; refType: string | null; refId: string | null }> = [];
-
-    if (body.job_type === 'session_summary') {
-      if (!body.session_id) {
-        return reply.status(400).send({ error: 'session_id is required for session_summary jobs' });
-      }
-
-      // Load session
-      let session = await querySingle<{ id: string; project_id: string | null; nickname: string | null; name: string | null; session_id: string }>(
-        'SELECT id, project_id, nickname, name, session_id FROM sessions WHERE id = $1',
-        [body.session_id]
-      );
-      if (!session) {
-        session = await querySingle<{ id: string; project_id: string | null; nickname: string | null; name: string | null; session_id: string }>(
-          'SELECT id, project_id, nickname, name, session_id FROM sessions WHERE session_id = $1',
-          [body.session_id]
-        );
-      }
-      if (!session) {
-        return reply.status(404).send({ error: 'Session not found' });
-      }
-
-      // Check for existing pending/running run for this session
-      const existingRun = await querySingle<{ id: string; status: string }>(
-        `SELECT jr.id, jr.status FROM kdag.job_runs jr
-         JOIN kdag.jobs j ON j.id = jr.job_id
-         JOIN kdag.job_types jt ON jt.id = j.job_type_id
-         JOIN kdag.job_inputs ji ON ji.job_id = j.id
-         JOIN kdag.input_types it ON it.id = ji.input_type_id
-         WHERE jt.key = 'session_summary'
-           AND it.key = 'transcript'
-           AND ji.ref_type = 'session'
-           AND ji.ref_id = $1
-           AND jr.status IN ('pending', 'running')
-         LIMIT 1`,
-        [session.id]
-      );
-      if (existingRun) {
-        return reply.status(409).send({
-          error: `A ${existingRun.status} summary run already exists for this session`,
-          run_id: existingRun.id,
-        });
-      }
-
-      projectId = session.project_id;
-
-      const isConsolidate = body.mode === 'consolidate';
-      const isIncremental = body.mode === 'incremental';
-      const isV2 = body.mode === 'v2';
-
-      if (isConsolidate) {
-        const snapshots = await query<{ id: string; content: string; assistant_handle: string | null; created_at: string }>(
-          `SELECT sss.id, sss.content, a.handle as assistant_handle, sss.created_at
-           FROM session_summary_snapshots sss
-           LEFT JOIN kdag.job_runs jr ON jr.id = sss.job_run_id
-           LEFT JOIN kdag.jobs j ON j.id = jr.job_id
-           LEFT JOIN assistants a ON a.id = j.assistant_id
-           WHERE sss.session_id = $1
-           ORDER BY sss.created_at ASC`,
-          [session.id]
-        );
-
-        // Pull any Claude Code compaction chunks from this session's transcript —
-        // they capture the pre-compaction narrative and should fold into the consolidated summary.
-        const compactions = await query<{ chunk_index: number; content: string }>(
-          `SELECT chunk_index, content
-           FROM session_chunks
-           WHERE session_id = $1
-             AND content LIKE 'User: This session is being continued%'
-           ORDER BY chunk_index ASC`,
-          [session.id]
-        );
-
-        if (snapshots.length + compactions.length < 2) {
-          return reply.status(400).send({ error: 'Consolidate requires at least 2 sources (summary snapshots + compactions combined)' });
-        }
-
-        const snapshotParts = snapshots.map((snap, i) => {
-          const date = new Date(snap.created_at).toISOString();
-          const who = snap.assistant_handle || 'unknown';
-          return `## Summary Snapshot ${i + 1} (${who}, ${date})\n\n${snap.content}`;
-        });
-
-        const compactionParts = compactions.map((comp, i) => {
-          return `## Compaction ${i + 1} (chunk ${comp.chunk_index})\n\n${comp.content}`;
-        });
-
-        const joined = [...compactionParts, ...snapshotParts].join('\n\n---\n\n');
-
-        const sessionLabel = session.name || session.session_id;
-        const metaLines: string[] = [];
-        if (session.nickname) metaLines.push(`Session Nickname: ${session.nickname}`);
-        metaLines.push(`Session: ${sessionLabel}`);
-        metaLines.push(`Summary snapshot count: ${snapshots.length}`);
-        metaLines.push(`Compaction count: ${compactions.length}`);
-        const metaHeader = metaLines.join('\n') + '\n\n---\n\n';
-
-        const consolidatedInput = metaHeader + joined;
-
-        const promptRow = await querySingle<{ content: string }>(
-          "SELECT content FROM prompts WHERE handle = 'consolidate-session-summaries'"
-        );
-        if (!promptRow) {
-          return reply.status(500).send({ error: 'Prompt template consolidate-session-summaries not found. Run db:seed.' });
-        }
-
-        inputs.push({ typeKey: 'prompt', content: promptRow.content, refType: null, refId: null });
-        inputs.push({ typeKey: 'transcript', content: consolidatedInput, refType: 'session', refId: session.id });
-      } else {
-        // Full / incremental / v2 modes — load session chunks as transcript input.
-        // v2 mirrors full mode (whole-transcript fresh summarize) but also folds
-        // in any existing summary at the consolidate step, then runs an editorial
-        // prune. So it loads chunkOffset=0 like full, but also fetches existing
-        // summary if present (without erroring on absence, unlike incremental).
-        let existingSummary: string | null = null;
-        let chunkOffset = 0;
-        if (isIncremental) {
-          const summaryRow = await querySingle<{ content: string; chunk_count: number | null }>(
-            `SELECT sss.content, sss.chunk_count
-             FROM session_summaries ss
-             JOIN session_summary_snapshots sss ON sss.id = ss.current_snapshot_id
-             WHERE ss.session_id = $1`,
-            [session.id]
-          );
-          if (!summaryRow) {
-            return reply.status(400).send({ error: 'No existing summary to update. Use full mode.' });
+    try {
+      // notify_* fields are delivery metadata — extract and strip so they don't
+      // end up in the persisted request_payload / job_inputs.
+      const { notify_live_session_id, notify_os_banner, ...body } = request.body;
+      const notifyTarget = (notify_live_session_id || notify_os_banner !== undefined)
+        ? {
+            liveSessionId: notify_live_session_id ?? null,
+            osBanner: notify_os_banner === true,
           }
-          existingSummary = summaryRow.content;
-          if (summaryRow.chunk_count !== null) {
-            chunkOffset = summaryRow.chunk_count;
-          }
-        } else if (isV2) {
-          const summaryRow = await querySingle<{ content: string }>(
-            `SELECT sss.content
-             FROM session_summaries ss
-             JOIN session_summary_snapshots sss ON sss.id = ss.current_snapshot_id
-             WHERE ss.session_id = $1`,
-            [session.id]
-          );
-          if (summaryRow) {
-            existingSummary = summaryRow.content;
-          }
-        }
-
-        const chunks = await query<{ content: string }>(
-          'SELECT content FROM session_chunks WHERE session_id = $1 AND chunk_index >= $2 ORDER BY chunk_index',
-          [session.id, chunkOffset]
-        );
-
-        if (isIncremental && chunks.length === 0) {
-          return reply.status(400).send({ error: 'No new session content since last summary. Nothing to update.' });
-        }
-
-        const metaLines: string[] = [];
-        if (session.nickname) metaLines.push(`Session Nickname: ${session.nickname}`);
-        if (session.name) metaLines.push(`Session Title: ${session.name}`);
-        metaLines.push(`Session ID: ${session.session_id}`);
-        const metaHeader = metaLines.length > 0 ? metaLines.join('\n') + '\n\n---\n\n' : '';
-        const transcript = metaHeader + chunks.map(c => c.content).join('\n\n');
-
-        if (!body.prompt_text) {
-          // v2 always starts from a fresh summarize-session pass; the consolidate
-          // step is where existing_summary gets folded in.
-          const promptHandle = isIncremental ? 'update-session-summary' : 'summarize-session';
-          const promptRow = await querySingle<{ content: string }>(
-            'SELECT content FROM prompts WHERE handle = $1',
-            [promptHandle]
-          );
-          if (!promptRow) {
-            return reply.status(500).send({ error: `Prompt template ${promptHandle} not found. Run db:seed.` });
-          }
-          promptText = promptRow.content;
-        }
-
-        inputs.push({ typeKey: 'prompt', content: promptText, refType: null, refId: null });
-        inputs.push({ typeKey: 'transcript', content: transcript, refType: 'session', refId: session.id });
-
-        if (isIncremental && existingSummary) {
-          inputs.push({ typeKey: 'existing_summary', content: existingSummary, refType: null, refId: null });
-        }
-        // v2 always inserts existing_summary (empty string when absent) so the
-        // consolidate step's template renders cleanly with no missing-placeholder
-        // surprises. When empty, the consolidate prompt sees a single substantive
-        // snapshot and acts as light cleanup before the historian prune.
-        if (isV2) {
-          inputs.push({ typeKey: 'existing_summary', content: existingSummary || '', refType: null, refId: null });
-        }
-
-        const chunkPromptRow = await querySingle<{ content: string }>(
-          "SELECT content FROM prompts WHERE handle = 'summarize-session-chunk'",
-          []
-        );
-        if (!chunkPromptRow) {
-          return reply.status(500).send({ error: 'Prompt template summarize-session-chunk not found. Run db:seed.' });
-        }
-        inputs.push({ typeKey: 'chunk_prompt', content: chunkPromptRow.content, refType: null, refId: null });
+        : undefined;
+      const result = await createKdagJobFromRequest(body, undefined, notifyTarget);
+      return reply.status(201).send({
+        job: {
+          id: result.jobId,
+          job_type: result.jobType,
+          definition_key: result.definitionKey,
+          created_at: result.createdAt,
+        },
+      });
+    } catch (err) {
+      if (err instanceof KdagJobRequestError) {
+        return reply.status(err.statusCode).send({ error: err.message, ...(err.extra || {}) });
       }
-
-    } else if (body.job_type === 'custom') {
-      if (!body.prompt_text) {
-        return reply.status(400).send({ error: 'prompt_text is required for custom jobs' });
-      }
-      inputs.push({ typeKey: 'prompt', content: promptText, refType: null, refId: null });
-    } else if (body.definition_key && body.inputs) {
-      // Generic definition-driven job creation with explicit inputs
-
-      // For slack-channel-sync, honor the definition's promise of resolving
-      // channel_id/workspace_id from the registered slack_channels row when only
-      // channel_name is supplied. Also backfills workspace_name, export_path,
-      // last_message_ts, and slack_channel_db_id so the export step sees the
-      // same fields a hand-built call would have provided.
-      //
-      // When channel_name is shared across workspaces, any partial disambiguator
-      // the caller already supplied (workspace_id, workspace_name, channel_id,
-      // slack_channel_db_id) narrows the lookup before we declare ambiguity.
-      if (defKey === 'slack-channel-sync' && body.inputs.channel_name) {
-        const needsResolve = !body.inputs.channel_id || !body.inputs.workspace_id;
-        if (needsResolve) {
-          const filters: string[] = ['channel_name = $1'];
-          const params: (string | undefined)[] = [String(body.inputs.channel_name)];
-          const extraLabels: Array<{ field: string; value: string }> = [];
-          const addFilter = (col: string, field: string, val: unknown) => {
-            if (val) {
-              params.push(String(val));
-              filters.push(`${col} = $${params.length}`);
-              extraLabels.push({ field, value: String(val) });
-            }
-          };
-          addFilter('workspace_id', 'workspace_id', body.inputs.workspace_id);
-          addFilter('workspace_name', 'workspace_name', body.inputs.workspace_name);
-          addFilter('channel_id', 'channel_id', body.inputs.channel_id);
-          addFilter('id', 'slack_channel_db_id', body.inputs.slack_channel_db_id);
-
-          const candidates = await query<{
-            id: string;
-            channel_id: string;
-            workspace_id: string;
-            workspace_name: string | null;
-            export_path: string | null;
-            last_message_ts: string | null;
-          }>(
-            `SELECT id, channel_id, workspace_id, workspace_name, export_path, last_message_ts
-             FROM slack_channels
-             WHERE ${filters.join(' AND ')}`,
-            params as string[]
-          );
-          if (candidates.length === 0) {
-            const supplied = extraLabels.map(l => `${l.field}='${l.value}'`).join(', ');
-            const suffix = supplied ? ` matching ${supplied}` : '';
-            return reply.status(400).send({
-              error: `No registered Slack channel with channel_name='${body.inputs.channel_name}'${suffix}. Register it first or pass channel_id and workspace_id explicitly.`,
-            });
-          }
-          if (candidates.length > 1) {
-            const workspaces = candidates.map(c => c.workspace_name ? `${c.workspace_name} (${c.workspace_id})` : c.workspace_id).join(', ');
-            return reply.status(400).send({
-              error: `${candidates.length} registered Slack channels share channel_name='${body.inputs.channel_name}' across workspaces: ${workspaces}. Pass workspace_id or workspace_name to disambiguate.`,
-            });
-          }
-          const row = candidates[0];
-          if (!body.inputs.channel_id) body.inputs.channel_id = row.channel_id;
-          if (!body.inputs.workspace_id) body.inputs.workspace_id = row.workspace_id;
-          if (!body.inputs.workspace_name && row.workspace_name) body.inputs.workspace_name = row.workspace_name;
-          if (!body.inputs.slack_channel_db_id) body.inputs.slack_channel_db_id = row.id;
-          if (!body.inputs.export_path && row.export_path) body.inputs.export_path = row.export_path;
-          if (!body.inputs.last_message_ts && row.last_message_ts) body.inputs.last_message_ts = row.last_message_ts;
-        }
-      }
-
-      // Validate required inputs against definition
-      const defInputs = await query<{ input_type: string; required: boolean }>(
-        `SELECT it.key as input_type, jdi.required
-         FROM kdag.job_definition_inputs jdi
-         JOIN kdag.input_types it ON it.id = jdi.input_type_id
-         WHERE jdi.definition_id = $1`,
-        [definitionId]
-      );
-      for (const di of defInputs) {
-        if (di.required && !body.inputs[di.input_type]) {
-          return reply.status(400).send({ error: `Missing required input: ${di.input_type}` });
-        }
-      }
-      for (const [typeKey, content] of Object.entries(body.inputs)) {
-        if (content) {
-          inputs.push({
-            typeKey,
-            content: normalizeKdagInputContent(typeKey, String(content)),
-            refType: null,
-            refId: null,
-          });
-        }
-      }
-    } else if (body.definition_key) {
-      // definition_key without inputs — only valid if definition has no required inputs
-      const requiredInputs = await query<{ input_type: string }>(
-        `SELECT it.key as input_type
-         FROM kdag.job_definition_inputs jdi
-         JOIN kdag.input_types it ON it.id = jdi.input_type_id
-         WHERE jdi.definition_id = $1 AND jdi.required = true`,
-        [definitionId]
-      );
-      if (requiredInputs.length > 0) {
-        return reply.status(400).send({
-          error: `Definition requires inputs: ${requiredInputs.map(i => i.input_type).join(', ')}`,
-        });
-      }
-    } else {
-      return reply.status(400).send({ error: `Unknown job_type: ${body.job_type}` });
+      throw err;
     }
-
-    // Add system prompt input if provided
-    if (body.system_prompt_text) {
-      inputs.push({ typeKey: 'system_prompt', content: body.system_prompt_text, refType: null, refId: null });
-    }
-
-    // Insert job
-    const job = await querySingle<{ id: string; created_at: string }>(
-      `INSERT INTO kdag.jobs (job_type_id, assistant_id, project_id, definition_id)
-       VALUES ($1, $2, $3, $4)
-       RETURNING id, created_at`,
-      [jobType.id, assistant.id, projectId, definitionId]
-    );
-
-    // Insert inputs
-    for (const input of inputs) {
-      const inputType = await querySingle<{ id: number }>(
-        'SELECT id FROM kdag.input_types WHERE key = $1',
-        [input.typeKey]
-      );
-      await query(
-        'INSERT INTO kdag.job_inputs (job_id, input_type_id, content, ref_type, ref_id) VALUES ($1, $2, $3, $4, $5)',
-        [job!.id, inputType!.id, input.content, input.refType, input.refId]
-      );
-    }
-
-    log.info({ jobId: job!.id, jobType: jobTypeKey, definitionKey: defKey }, 'Job created');
-
-    return reply.status(201).send({ job: { id: job!.id, job_type: jobTypeKey, definition_key: defKey || null, created_at: job!.created_at } });
   });
 
   /**
    * POST /api/prompt/job/:id/run - Start or queue a job
    */
   fastify.post('/job/:id/run', async (
-    request: FastifyRequest<{ Params: { id: string }; Body?: { model?: string; cli_flags?: Record<string, unknown>; step_timeout_ms?: number; batch_delay_ms?: number; assistant_handle?: string; queue?: boolean } }>,
+    request: FastifyRequest<{ Params: { id: string }; Body?: { model?: string; cli_flags?: Record<string, unknown>; step_timeout_ms?: number; batch_delay_ms?: number; assistant_handle?: string; queue?: boolean; notify_live_session_id?: string | null; notify_os_banner?: boolean } }>,
     reply: FastifyReply
   ) => {
     const { id } = request.params;
@@ -486,6 +80,34 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
 
     if (!job) {
       return reply.status(404).send({ error: 'Job not found' });
+    }
+
+    // If the caller wants to (re)set completion-notification delivery metadata,
+    // do it BEFORE we start/queue a run so the notifier sees the right value
+    // when the run completes. Reject if the job has already completed — at
+    // that point there's nothing to notify on and the request is ambiguous.
+    if (body.notify_live_session_id !== undefined || body.notify_os_banner !== undefined) {
+      const latestRun = await querySingle<{ status: string }>(
+        `SELECT status FROM kdag.job_runs WHERE job_id = $1 ORDER BY created_at DESC LIMIT 1`,
+        [id]
+      );
+      if (latestRun?.status === 'completed') {
+        return reply.status(409).send({
+          error: 'Cannot set notification delivery metadata on a job whose latest run is completed',
+        });
+      }
+    }
+    if (body.notify_live_session_id !== undefined) {
+      await query(
+        'UPDATE kdag.jobs SET notify_live_session_id = $1 WHERE id = $2',
+        [body.notify_live_session_id, id]
+      );
+    }
+    if (body.notify_os_banner !== undefined) {
+      await query(
+        'UPDATE kdag.jobs SET notify_os_banner = $1 WHERE id = $2',
+        [body.notify_os_banner === true, id]
+      );
     }
 
     // Switch assistant if requested
@@ -611,6 +233,7 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
     const sql = `
       SELECT
         j.id, jt.key as job_type, j.requested_by, j.created_at,
+        j.notify_live_session_id, j.notify_os_banner,
         a.handle as assistant_handle,
         p.id::text as project_id,
         p.handle as project_handle,
@@ -693,6 +316,8 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
         definition_key: j.definition_key || null,
         definition_name: j.definition_name || null,
         requested_by: j.requested_by,
+        notify_live_session_id: j.notify_live_session_id || null,
+        notify_os_banner: j.notify_os_banner,
         assistant_handle: j.assistant_handle,
         project_id: j.project_id || null,
         project_handle: j.project_handle,
@@ -743,14 +368,32 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
 
     const job = await querySingle<any>(
       `SELECT j.id, j.definition_id, jt.key as job_type, j.requested_by, j.created_at,
+              j.notify_live_session_id, j.notify_os_banner,
               a.handle as assistant_handle,
               p.id::text as project_id, p.handle as project_handle, p.name as project_name,
-              jd.key as definition_key, jd.name as definition_name
+              jd.key as definition_key, jd.name as definition_name,
+              -- For session-scoped jobs (e.g. session_summary), surface the
+              -- session this job covers: its DB row id (sess.id, for linking to
+              -- the session page), file UUID, and nickname. Sourced from the
+              -- job's transcript input pointing at a session.
+              sess.id::text as session_db_id,
+              sess.session_id as session_file_uuid,
+              sess.nickname as session_nickname
        FROM kdag.jobs j
        JOIN kdag.job_types jt ON jt.id = j.job_type_id
        JOIN assistants a ON a.id = j.assistant_id
        LEFT JOIN projects p ON p.id = j.project_id
        LEFT JOIN kdag.job_definitions jd ON jd.id = j.definition_id
+       LEFT JOIN LATERAL (
+         SELECT s.id, s.session_id, s.nickname
+           FROM kdag.job_inputs ji
+           JOIN kdag.input_types it ON it.id = ji.input_type_id
+           JOIN sessions s ON s.id = ji.ref_id::uuid
+          WHERE ji.job_id = j.id
+            AND ji.ref_type = 'session'
+            AND it.key = 'transcript'
+          LIMIT 1
+       ) sess ON true
        WHERE j.id = $1`,
       [id]
     );
@@ -861,10 +504,16 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
         definition_key: job.definition_key || null,
         definition_name: job.definition_name || null,
         requested_by: job.requested_by,
+        notify_live_session_id: job.notify_live_session_id || null,
+        notify_os_banner: job.notify_os_banner,
         assistant_handle: job.assistant_handle,
         project_id: job.project_id || null,
         project_handle: job.project_handle,
         project_name: job.project_name,
+        // Session this job summarizes, when applicable (null for non-session jobs).
+        session_db_id: job.session_db_id || null,
+        session_file_uuid: job.session_file_uuid || null,
+        session_nickname: job.session_nickname || null,
         created_at: job.created_at,
       },
       inputs: inputs.map((i: any) => ({
@@ -1046,7 +695,7 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
    * POST /api/prompt/job/:id/rerun - Rerun a completed job from a specific step (queues if busy)
    */
   fastify.post('/job/:id/rerun', async (
-    request: FastifyRequest<{ Params: { id: string }; Body?: { from_step?: string; from_batch?: number; model?: string; step_timeout_ms?: number; batch_delay_ms?: number; queue?: boolean } }>,
+    request: FastifyRequest<{ Params: { id: string }; Body?: { from_step?: string; from_batch?: number; model?: string; step_timeout_ms?: number; batch_delay_ms?: number; queue?: boolean; notify_live_session_id?: string | null; notify_os_banner?: boolean } }>,
     reply: FastifyReply
   ) => {
     const { id } = request.params;
@@ -1090,6 +739,19 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
     );
     if (!completedRun) {
       return reply.status(400).send({ error: 'No completed run to rerun from' });
+    }
+
+    if (body.notify_live_session_id !== undefined) {
+      await query(
+        'UPDATE kdag.jobs SET notify_live_session_id = $1 WHERE id = $2',
+        [body.notify_live_session_id, id],
+      );
+    }
+    if (body.notify_os_banner !== undefined) {
+      await query(
+        'UPDATE kdag.jobs SET notify_os_banner = $1 WHERE id = $2',
+        [body.notify_os_banner === true, id],
+      );
     }
 
     if (!hasPoolCapacity()) {
@@ -1205,6 +867,134 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
   });
 
   /**
+   * POST /api/kdag/jobs/bulk-delete-by-filter - Delete every job matching the
+   * given filters in one call. Mirrors GET /jobs filter semantics (status,
+   * project, job_type, definition_key). Jobs with running/queued runs are
+   * always skipped. No 100-job cap.
+   */
+  fastify.post('/jobs/bulk-delete-by-filter', async (
+    request: FastifyRequest<{ Body: {
+      status?: string;
+      project?: string;
+      job_type?: string;
+      definition_key?: string;
+    } }>,
+    reply: FastifyReply
+  ) => {
+    const { status, project, job_type, definition_key } = request.body || {};
+
+    if (!status && !project && !job_type && !definition_key) {
+      return reply.status(400).send({
+        error: 'At least one filter (status, project, job_type, definition_key) is required',
+      });
+    }
+
+    const conditions: string[] = [];
+    const params: any[] = [];
+    let paramIndex = 1;
+
+    if (status) {
+      const statuses = status.split(',').map(s => s.trim()).filter(Boolean);
+      if (statuses.length === 1) {
+        const s = statuses[0];
+        if (s === 'active') {
+          conditions.push(`lr.status = 'running'`);
+        } else if (s === 'pending') {
+          conditions.push(`(lr.status = 'pending' OR lr.status IS NULL)`);
+        } else {
+          conditions.push(`lr.status = $${paramIndex++}`);
+          params.push(s);
+        }
+      } else {
+        const dbStatuses = statuses.map(s => s === 'active' ? 'running' : s);
+        const hasPending = statuses.includes('pending');
+        const nonPending = dbStatuses.filter(s => s !== 'pending');
+        const parts: string[] = [];
+        if (nonPending.length > 0) {
+          parts.push(`lr.status = ANY($${paramIndex++})`);
+          params.push(nonPending);
+        }
+        if (hasPending) {
+          parts.push(`lr.status = 'pending'`);
+          parts.push(`lr.status IS NULL`);
+        }
+        conditions.push(`(${parts.join(' OR ')})`);
+      }
+    }
+    if (project) {
+      conditions.push(`(p.handle = $${paramIndex} OR p.name = $${paramIndex})`);
+      params.push(project);
+      paramIndex++;
+    }
+    if (job_type) {
+      conditions.push(`jt.key = $${paramIndex++}`);
+      params.push(job_type);
+    }
+    if (definition_key) {
+      const defKeys = definition_key.split(',').map(k => k.trim()).filter(Boolean);
+      if (defKeys.length === 1) {
+        conditions.push(`jd.key = $${paramIndex++}`);
+        params.push(defKeys[0]);
+      } else if (defKeys.length > 1) {
+        conditions.push(`jd.key = ANY($${paramIndex++})`);
+        params.push(defKeys);
+      }
+    }
+
+    const whereClause = `WHERE ${conditions.join(' AND ')}`;
+
+    // Match the GET /jobs subquery shape so semantics line up exactly.
+    const matchedSql = `
+      SELECT j.id, lr.status as run_status
+      FROM kdag.jobs j
+      JOIN kdag.job_types jt ON jt.id = j.job_type_id
+      LEFT JOIN projects p ON p.id = j.project_id
+      LEFT JOIN kdag.job_definitions jd ON jd.id = j.definition_id
+      LEFT JOIN LATERAL (
+        SELECT status FROM kdag.job_runs WHERE job_id = j.id ORDER BY created_at DESC LIMIT 1
+      ) lr ON true
+      ${whereClause}
+    `;
+
+    const matched = await query<{ id: string; run_status: string | null }>(matchedSql, params);
+    const totalMatched = matched.length;
+
+    if (totalMatched === 0) {
+      return reply.status(200).send({ deleted: 0, skipped: 0, total_matched: 0 });
+    }
+
+    // Exclude jobs with an active run (latest-run filter above is best-effort —
+    // a job could have a running run that isn't latest, so re-check explicitly).
+    const matchedIds = matched.map((m) => m.id);
+    const activeRows = await query<{ job_id: string }>(
+      `SELECT DISTINCT job_id FROM kdag.job_runs
+       WHERE job_id = ANY($1) AND status IN ('running', 'queued')`,
+      [matchedIds]
+    );
+    const activeJobIds = new Set(activeRows.map((r) => r.job_id));
+    const deletableIds = matchedIds.filter((id) => !activeJobIds.has(id));
+
+    if (deletableIds.length === 0) {
+      return reply.status(200).send({
+        deleted: 0,
+        skipped: totalMatched,
+        total_matched: totalMatched,
+      });
+    }
+
+    const deleted = await query<{ id: string }>(
+      'DELETE FROM kdag.jobs WHERE id = ANY($1) RETURNING id',
+      [deletableIds]
+    );
+
+    return reply.status(200).send({
+      deleted: deleted.length,
+      skipped: totalMatched - deleted.length,
+      total_matched: totalMatched,
+    });
+  });
+
+  /**
    * GET /api/kdag/job/:id/steps/:stepKey - Get step results by definition step key
    */
   fastify.get('/job/:id/steps/:stepKey', async (
@@ -1286,10 +1076,14 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
   });
 
   /**
-   * GET /api/kdag/backends - List available kdag backends with model suggestions
+   * GET /api/kdag/backends - List available kdag backends with model suggestions.
+   * Availability is probed once at startup and held for the life of the process
+   * (the Codex model probe is slow). Pass ?refresh=true to force a re-probe,
+   * e.g. after installing a CLI without restarting the API.
    */
-  fastify.get('/backends', async (_request, reply) => {
-    const backends = await checkBackendAvailability();
+  fastify.get<{ Querystring: { refresh?: string } }>('/backends', async (request, reply) => {
+    const force = request.query.refresh === 'true' || request.query.refresh === '1';
+    const backends = await checkBackendAvailability(force);
     return reply.send({ backends });
   });
 

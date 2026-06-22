@@ -34,6 +34,62 @@ export const STATUS_FALLBACK: Record<string, string[]> = {
 
 export const CANVAS_TYPES = new Set(['canvas', 'widget', 'animation', 'prototype', 'quiz'])
 
+export const CONTENT_THEMES = ['default', 'sunrise', 'oceanic', 'forest', 'synthwave', 'sepia'] as const
+export const CONTENT_CODE_THEMES = ['github', 'dracula', 'monokai', 'solarized', 'nord', 'tokyo', 'pastel'] as const
+export const CONTENT_CODE_CHROMES = ['plain', 'bar', 'stripe', 'glow'] as const
+
+export type ContentTheme = typeof CONTENT_THEMES[number]
+export type ContentCodeTheme = typeof CONTENT_CODE_THEMES[number]
+export type ContentCodeChrome = typeof CONTENT_CODE_CHROMES[number]
+
+export interface ContentStyleSelection {
+  theme: ContentTheme
+  codeTheme: ContentCodeTheme
+  codeChrome: ContentCodeChrome
+}
+
+const CONTENT_STYLE_DEFAULTS: ContentStyleSelection = {
+  theme: 'default',
+  codeTheme: 'github',
+  codeChrome: 'plain',
+}
+
+function pickFrom<T extends string>(values: readonly T[], raw: unknown, fallback: T): T {
+  return typeof raw === 'string' && (values as readonly string[]).includes(raw) ? (raw as T) : fallback
+}
+
+// Cascade: memory.metadata → project.metadata → built-in default.
+// Memory wins on every key it explicitly sets; otherwise the project's value
+// is used; otherwise the built-in default.
+export function resolveContentStyle(
+  memoryMetadata: Record<string, string> | null | undefined,
+  projectMetadata?: Record<string, string> | null,
+): ContentStyleSelection {
+  const pick = <T extends string>(values: readonly T[], key: string, fallback: T): T => {
+    const fromMemory = memoryMetadata?.[key]
+    if (typeof fromMemory === 'string' && (values as readonly string[]).includes(fromMemory)) {
+      return fromMemory as T
+    }
+    const fromProject = projectMetadata?.[key]
+    if (typeof fromProject === 'string' && (values as readonly string[]).includes(fromProject)) {
+      return fromProject as T
+    }
+    return fallback
+  }
+  return {
+    theme: pick(CONTENT_THEMES, 'content.theme', CONTENT_STYLE_DEFAULTS.theme),
+    codeTheme: pick(CONTENT_CODE_THEMES, 'content.code_theme', CONTENT_STYLE_DEFAULTS.codeTheme),
+    codeChrome: pick(CONTENT_CODE_CHROMES, 'content.code_chrome', CONTENT_STYLE_DEFAULTS.codeChrome),
+  }
+}
+
+// pickFrom retained for callers that still resolve a single key
+export { pickFrom as _pickFrom }
+
+export function contentStyleClassNames(style: ContentStyleSelection): string {
+  return `khef-content theme-${style.theme} code-${style.codeTheme} code-chrome-${style.codeChrome}`
+}
+
 const LOADING_MESSAGES = [
   'Flibgittering...',
   'Pondering the cosmos...',
@@ -235,10 +291,28 @@ function wrapJsonContent(content: string): string {
   return content
 }
 
+// Stamp <pre> with data-lang="..." derived from the inner <code class="language-xxx">,
+// so the code-chrome-bar theme can surface a language label above each block.
+// Skips diagram languages — those are replaced by renderDiagramBlocks downstream,
+// which expects the original `<pre><code class="language-xxx">` shape.
+const DIAGRAM_LANGS_SKIP = new Set(['mermaid', 'd2', 'plantuml', 'graphviz'])
+function annotateCodeBlocksWithLang(html: string): string {
+  return html.replace(
+    /<pre>(\s*<code\b[^>]*\bclass="([^"]*)"[^>]*>)/g,
+    (match, codeOpen: string, classAttr: string) => {
+      const langMatch = classAttr.match(/(?:^|\s)language-([A-Za-z0-9_+-]+)/)
+      if (!langMatch) return match
+      const lang = langMatch[1]
+      if (DIAGRAM_LANGS_SKIP.has(lang)) return match
+      return `<pre data-lang="${lang}">${codeOpen}`
+    }
+  )
+}
+
 export async function renderMarkdown(content: string, theme: DiagramTheme, maxWidth?: number, useBreaks = false): Promise<string> {
   const processor = useBreaks ? markdownProcessorWithBreaks : markdownProcessor
   const file = await processor.process(wrapJsonContent(content))
-  const html = String(file)
+  const html = annotateCodeBlocksWithLang(String(file))
   return renderDiagramBlocks(html, theme, maxWidth)
 }
 
@@ -246,6 +320,7 @@ export interface TocItem {
   id: string
   text: string
   depth: number
+  start?: number
 }
 
 function getNodeText(node: any): string {
@@ -280,6 +355,7 @@ export function buildToc(content: string): TocItem[] {
           id: slugger.slug(text),
           text,
           depth: node.depth,
+          start: node.position?.start?.offset,
         })
       }
     }

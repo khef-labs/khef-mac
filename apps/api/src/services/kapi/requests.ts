@@ -1,5 +1,5 @@
 import { query, querySingle, getClient } from '../../db/client';
-import { KapiError } from './definitions';
+import { KapiError } from './folders';
 import type {
   KapiAuthConfig,
   KapiBodyLanguage,
@@ -22,8 +22,8 @@ const BODY_LANGUAGES: readonly KapiBodyLanguage[] = [
 const SCRIPT_LANGUAGES: readonly KapiScriptLanguage[] = ['javascript', 'shell'];
 
 export interface CreateRequestInput {
-  definition_id: string;
-  folder_id?: string | null;
+  folder_id: string;
+  subfolder_id?: string | null;
   name: string;
   method: KapiHttpMethod;
   path?: string;
@@ -41,7 +41,7 @@ export interface CreateRequestInput {
 }
 
 export interface UpdateRequestInput {
-  folder_id?: string | null;
+  subfolder_id?: string | null;
   name?: string;
   method?: KapiHttpMethod;
   path?: string;
@@ -85,12 +85,12 @@ function validateScriptLanguage(
   }
 }
 
-export async function listRequests(definitionId: string): Promise<KapiRequest[]> {
+export async function listRequests(folderId: string): Promise<KapiRequest[]> {
   return query<KapiRequest>(
     `SELECT * FROM kapi.requests
-     WHERE definition_id = $1
+     WHERE folder_id = $1
      ORDER BY order_index, created_at`,
-    [definitionId]
+    [folderId]
   );
 }
 
@@ -113,7 +113,7 @@ export async function createRequest(input: CreateRequestInput): Promise<KapiRequ
 
   const row = await querySingle<KapiRequest>(
     `INSERT INTO kapi.requests
-       (definition_id, folder_id, name, method, path, query_params, headers,
+       (folder_id, subfolder_id, name, method, path, query_params, headers,
         body_type, body_content, body_language, auth_override,
         pre_script_content, pre_script_language,
         test_script_content, test_script_language,
@@ -121,8 +121,8 @@ export async function createRequest(input: CreateRequestInput): Promise<KapiRequ
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
      RETURNING *`,
     [
-      input.definition_id,
-      input.folder_id ?? null,
+      input.folder_id,
+      input.subfolder_id ?? null,
       input.name,
       input.method,
       input.path ?? '',
@@ -161,7 +161,7 @@ export async function updateRequest(
       values.push(value);
     };
 
-    if (input.folder_id !== undefined) push('folder_id', input.folder_id);
+    if (input.subfolder_id !== undefined) push('subfolder_id', input.subfolder_id);
     if (input.name !== undefined) push('name', input.name);
     if (input.method !== undefined) {
       validateMethod(input.method);

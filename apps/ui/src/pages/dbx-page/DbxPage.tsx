@@ -18,7 +18,6 @@ import { SnapshotsModal } from './SnapshotsModal'
 const UI_SESSION_ID = 'khef-ui'
 import { ConfirmModal, useToast } from '../../components/ui'
 import { loadStore, saveStore } from '../../lib/store'
-import { isDesktopApp } from '../../lib/settings'
 import { useDocumentTitle } from '../../hooks'
 import type { TreeNode, SqlTab, DetailViewTab, CodeViewTab, SchemaErdTab, Tab, ResultTab, Message } from './types'
 import { ResultGrid } from './ResultGrid'
@@ -983,7 +982,7 @@ export function DbxPage() {
   // ─── Render ───
 
   return (
-    <div class={styles.wrapper} style={isDesktopApp() ? { '--dbx-bottom': '0px' } as any : undefined}>
+    <div class={styles.wrapper}>
       {/* Sidebar */}
       <div
         class={styles.sidebar}

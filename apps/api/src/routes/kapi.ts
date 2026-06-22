@@ -3,20 +3,20 @@
  * of public.projects). Mounted at /api/kapi.
  *
  * Collection-scoped lists/creates: /api/kapi/collections/:collectionId/...
- * Id-scoped reads/updates/deletes:  /api/kapi/{definitions,requests,scripts,environments,runs}/:id
+ * Id-scoped reads/updates/deletes:  /api/kapi/{folders,requests,scripts,environments,runs}/:id
  */
 
 import { FastifyInstance, FastifyPluginAsync, FastifyReply } from 'fastify';
 import {
   KapiError,
-  createDefinition,
-  deleteDefinition,
-  getDefinitionById,
-  listDefinitions,
-  updateDefinition,
-  type CreateDefinitionInput,
-  type UpdateDefinitionInput,
-} from '../services/kapi/definitions';
+  createFolder,
+  deleteFolder,
+  getFolderById,
+  listFolders,
+  updateFolder,
+  type CreateFolderInput,
+  type UpdateFolderInput,
+} from '../services/kapi/folders';
 import {
   createCollection,
   deleteCollection,
@@ -123,14 +123,14 @@ const kapiRoutes: FastifyPluginAsync = async (fastify: FastifyInstance) => {
     }
   });
 
-  // ---------- Collection-scoped: definitions ----------
+  // ---------- Collection-scoped: folders ----------
   fastify.get<{ Params: { id: string } }>(
-    '/collections/:id/definitions',
+    '/collections/:id/folders',
     async (request, reply) => {
       try {
         const collection = await resolveCollection(request.params.id);
         if (!collection) return reply.status(404).send({ error: 'Collection not found' });
-        return { definitions: await listDefinitions(collection.id) };
+        return { folders: await listFolders(collection.id) };
       } catch (err) {
         return handleError(err, reply);
       }
@@ -139,16 +139,16 @@ const kapiRoutes: FastifyPluginAsync = async (fastify: FastifyInstance) => {
 
   fastify.post<{
     Params: { id: string };
-    Body: Omit<CreateDefinitionInput, 'collection_id'>;
-  }>('/collections/:id/definitions', async (request, reply) => {
+    Body: Omit<CreateFolderInput, 'collection_id'>;
+  }>('/collections/:id/folders', async (request, reply) => {
     try {
       const collection = await resolveCollection(request.params.id);
       if (!collection) return reply.status(404).send({ error: 'Collection not found' });
-      const definition = await createDefinition({
+      const folder = await createFolder({
         ...request.body,
         collection_id: collection.id,
       });
-      return reply.status(201).send({ definition });
+      return reply.status(201).send({ folder });
     } catch (err) {
       return handleError(err, reply);
     }
@@ -225,46 +225,46 @@ const kapiRoutes: FastifyPluginAsync = async (fastify: FastifyInstance) => {
     }
   });
 
-  // ---------- Definitions (id-scoped) ----------
-  fastify.get<{ Params: { id: string } }>('/definitions/:id', async (request, reply) => {
+  // ---------- Folders (id-scoped) ----------
+  fastify.get<{ Params: { id: string } }>('/folders/:id', async (request, reply) => {
     try {
-      const definition = await getDefinitionById(request.params.id);
-      if (!definition) return reply.status(404).send({ error: 'Definition not found' });
-      return { definition };
+      const folder = await getFolderById(request.params.id);
+      if (!folder) return reply.status(404).send({ error: 'Folder not found' });
+      return { folder };
     } catch (err) {
       return handleError(err, reply);
     }
   });
 
-  fastify.patch<{ Params: { id: string }; Body: UpdateDefinitionInput }>(
-    '/definitions/:id',
+  fastify.patch<{ Params: { id: string }; Body: UpdateFolderInput }>(
+    '/folders/:id',
     async (request, reply) => {
       try {
-        const definition = await updateDefinition(request.params.id, request.body);
-        return { definition };
+        const folder = await updateFolder(request.params.id, request.body);
+        return { folder };
       } catch (err) {
         return handleError(err, reply);
       }
     }
   );
 
-  fastify.delete<{ Params: { id: string } }>('/definitions/:id', async (request, reply) => {
+  fastify.delete<{ Params: { id: string } }>('/folders/:id', async (request, reply) => {
     try {
-      await deleteDefinition(request.params.id);
+      await deleteFolder(request.params.id);
       return reply.status(204).send();
     } catch (err) {
       return handleError(err, reply);
     }
   });
 
-  // ---------- Requests (nested under definition) ----------
+  // ---------- Requests (nested under folder) ----------
   fastify.get<{ Params: { id: string } }>(
-    '/definitions/:id/requests',
+    '/folders/:id/requests',
     async (request, reply) => {
       try {
-        const definition = await getDefinitionById(request.params.id);
-        if (!definition) return reply.status(404).send({ error: 'Definition not found' });
-        return { requests: await listRequests(definition.id) };
+        const folder = await getFolderById(request.params.id);
+        if (!folder) return reply.status(404).send({ error: 'Folder not found' });
+        return { requests: await listRequests(folder.id) };
       } catch (err) {
         return handleError(err, reply);
       }
@@ -273,12 +273,12 @@ const kapiRoutes: FastifyPluginAsync = async (fastify: FastifyInstance) => {
 
   fastify.post<{
     Params: { id: string };
-    Body: Omit<CreateRequestInput, 'definition_id'>;
-  }>('/definitions/:id/requests', async (request, reply) => {
+    Body: Omit<CreateRequestInput, 'folder_id'>;
+  }>('/folders/:id/requests', async (request, reply) => {
     try {
-      const definition = await getDefinitionById(request.params.id);
-      if (!definition) return reply.status(404).send({ error: 'Definition not found' });
-      const created = await createRequest({ ...request.body, definition_id: definition.id });
+      const folder = await getFolderById(request.params.id);
+      if (!folder) return reply.status(404).send({ error: 'Folder not found' });
+      const created = await createRequest({ ...request.body, folder_id: folder.id });
       return reply.status(201).send({ request: created });
     } catch (err) {
       return handleError(err, reply);

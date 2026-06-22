@@ -25,7 +25,7 @@ export const htmlSanitizeSchema = {
     video: ['src', 'controls', 'preload', 'poster', 'width', 'height', 'style', 'playsInline'],
     source: ['src', 'type'],
     code: ['className'],
-    pre: ['className'],
+    pre: ['className', 'dataLang'],
     span: ['className', 'style'],
     div: ['style'],
     hr: ['style'],

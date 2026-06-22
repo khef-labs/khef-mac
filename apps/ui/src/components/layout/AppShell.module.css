@@ -91,6 +91,20 @@
   color: #fff;
 }
 
+/* Bell icon highlight — replaces the count badge for the Alerts nav row.
+   Defaults to warning color; severity classes override for error/info. */
+.bellActive {
+  color: var(--warning);
+}
+
+.bellError {
+  color: var(--error);
+}
+
+.bellInfo {
+  color: var(--info, var(--brand-blue));
+}
+
 .main {
   position: relative;
   background-color: var(--bg);

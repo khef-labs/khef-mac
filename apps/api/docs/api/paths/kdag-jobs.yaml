@@ -125,7 +125,10 @@ KdagJobRun:
       '404':
         $ref: ../components/responses.yaml#/NotFound
       '409':
-        description: Another job is already running (only when queue=false)
+        description: >
+          Another job is already running (only when queue=false), OR
+          notify_live_session_id was supplied but the job's latest run is
+          already completed (cannot set a notify target on a done job).
       '429':
         description: Queue is full
 

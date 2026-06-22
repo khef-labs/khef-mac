@@ -1,7 +1,7 @@
 import ky from 'ky'
 import type {
   KapiCollection,
-  KapiDefinition,
+  KapiFolder,
   KapiEnvVar,
   KapiEnvironment,
   KapiHttpMethod,
@@ -74,15 +74,15 @@ export async function deleteKapiCollection(id: string): Promise<void> {
   await client.delete(`kapi/collections/${id}`)
 }
 
-// ---------- Definitions ----------
-export async function listKapiDefinitions(collectionId: string): Promise<KapiDefinition[]> {
+// ---------- Folders ----------
+export async function listKapiFolders(collectionId: string): Promise<KapiFolder[]> {
   const res = await client
-    .get(`kapi/collections/${collectionId}/definitions`)
-    .json<{ definitions: KapiDefinition[] }>()
-  return res.definitions
+    .get(`kapi/collections/${collectionId}/folders`)
+    .json<{ folders: KapiFolder[] }>()
+  return res.folders
 }
 
-export async function createKapiDefinition(
+export async function createKapiFolder(
   collectionId: string,
   input: {
     handle: string
@@ -90,37 +90,37 @@ export async function createKapiDefinition(
     description?: string | null
     base_url?: string | null
   }
-): Promise<KapiDefinition> {
+): Promise<KapiFolder> {
   const res = await client
-    .post(`kapi/collections/${collectionId}/definitions`, { json: input })
-    .json<{ definition: KapiDefinition }>()
-  return res.definition
+    .post(`kapi/collections/${collectionId}/folders`, { json: input })
+    .json<{ folder: KapiFolder }>()
+  return res.folder
 }
 
-export async function updateKapiDefinition(
+export async function updateKapiFolder(
   id: string,
-  input: Partial<Pick<KapiDefinition, 'handle' | 'name' | 'description' | 'base_url'>>
-): Promise<KapiDefinition> {
+  input: Partial<Pick<KapiFolder, 'handle' | 'name' | 'description' | 'base_url'>>
+): Promise<KapiFolder> {
   const res = await client
-    .patch(`kapi/definitions/${id}`, { json: input })
-    .json<{ definition: KapiDefinition }>()
-  return res.definition
+    .patch(`kapi/folders/${id}`, { json: input })
+    .json<{ folder: KapiFolder }>()
+  return res.folder
 }
 
-export async function deleteKapiDefinition(id: string): Promise<void> {
-  await client.delete(`kapi/definitions/${id}`)
+export async function deleteKapiFolder(id: string): Promise<void> {
+  await client.delete(`kapi/folders/${id}`)
 }
 
 // ---------- Requests ----------
-export async function listKapiRequests(definitionId: string): Promise<KapiRequest[]> {
+export async function listKapiRequests(folderId: string): Promise<KapiRequest[]> {
   const res = await client
-    .get(`kapi/definitions/${definitionId}/requests`)
+    .get(`kapi/folders/${folderId}/requests`)
     .json<{ requests: KapiRequest[] }>()
   return res.requests
 }
 
 export async function createKapiRequest(
-  definitionId: string,
+  folderId: string,
   input: {
     name: string
     method: KapiHttpMethod
@@ -133,7 +133,7 @@ export async function createKapiRequest(
   }
 ): Promise<KapiRequest> {
   const res = await client
-    .post(`kapi/definitions/${definitionId}/requests`, { json: input })
+    .post(`kapi/folders/${folderId}/requests`, { json: input })
     .json<{ request: KapiRequest }>()
   return res.request
 }

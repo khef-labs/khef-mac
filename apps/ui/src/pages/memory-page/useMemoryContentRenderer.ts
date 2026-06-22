@@ -3,7 +3,9 @@ import type { RefObject } from 'preact'
 import {
   buildHeadingPositions,
   buildToc,
+  contentStyleClassNames,
   renderMarkdown,
+  resolveContentStyle,
   stripVideoFromContent,
 } from './lib'
 import {
@@ -15,6 +17,7 @@ import type { Memory } from '../../types'
 
 interface UseMemoryContentRendererOptions {
   memory: Memory | null
+  projectMetadata?: Record<string, string> | null
   isEditingContent: boolean
   editContent: string
   contentMode: 'edit' | 'preview'
@@ -24,8 +27,16 @@ interface UseMemoryContentRendererOptions {
   editMaxWidth: string
 }
 
+const DIAGRAM_THEME_VALUES: readonly DiagramTheme[] = ['neutral', 'light', 'dark', 'forest', 'ocean']
+function pickDiagramTheme(raw: unknown): DiagramTheme | null {
+  return typeof raw === 'string' && (DIAGRAM_THEME_VALUES as readonly string[]).includes(raw)
+    ? (raw as DiagramTheme)
+    : null
+}
+
 export function useMemoryContentRenderer({
   memory,
+  projectMetadata,
   isEditingContent,
   editContent,
   contentMode,
@@ -70,8 +81,11 @@ export function useMemoryContentRenderer({
     const maxWidth = memory.metadata?.['svg-max-width']
       ? parseInt(memory.metadata['svg-max-width'], 10)
       : getSettings().diagram.defaultMaxWidth
-    // Use per-memory theme override if set, otherwise global theme
-    const theme = (memory.metadata?.['export-image-theme'] as DiagramTheme) || globalDiagramTheme
+    // Diagram theme cascade: memory → project → global setting
+    const theme =
+      pickDiagramTheme(memory.metadata?.['export-image-theme']) ??
+      pickDiagramTheme(projectMetadata?.['export-image-theme']) ??
+      globalDiagramTheme
     // Use displayContent (which uses snapshotContent when viewing historical version)
     let contentToRender = isViewingHistoricalSnapshot && snapshotContent !== null ? snapshotContent : memory.content
     // For video type, strip the video URL and <video> tags — rendered by VideoPlayer
@@ -88,7 +102,7 @@ export function useMemoryContentRenderer({
     return () => {
       isActive = false
     }
-  }, [memory, globalDiagramTheme, isViewingHistoricalSnapshot, snapshotContent])
+  }, [memory, projectMetadata, globalDiagramTheme, isViewingHistoricalSnapshot, snapshotContent])
 
   // Render edit-mode markdown (debounced)
   useEffect(() => {
@@ -98,7 +112,10 @@ export function useMemoryContentRenderer({
       : memory?.metadata?.['svg-max-width']
         ? parseInt(memory.metadata['svg-max-width'], 10)
         : getSettings().diagram.defaultMaxWidth
-    const theme = (memory?.metadata?.['export-image-theme'] as DiagramTheme) || globalDiagramTheme
+    const theme =
+      pickDiagramTheme(memory?.metadata?.['export-image-theme']) ??
+      pickDiagramTheme(projectMetadata?.['export-image-theme']) ??
+      globalDiagramTheme
     const timer = setTimeout(() => {
       renderMarkdown(editContent, theme, maxWidth, true)
         .then((html) => {
@@ -112,7 +129,7 @@ export function useMemoryContentRenderer({
       isActive = false
       clearTimeout(timer)
     }
-  }, [editContent, editMaxWidth, memory?.metadata, globalDiagramTheme, isEditingContent])
+  }, [editContent, editMaxWidth, memory?.metadata, projectMetadata, globalDiagramTheme, isEditingContent])
 
   // TOC source and items
   const tocSource = useMemo(() => {
@@ -124,6 +141,12 @@ export function useMemoryContentRenderer({
     }
     return memory?.content ?? ''
   }, [isEditingContent, editContent, isViewingHistoricalSnapshot, snapshotContent, memory?.content])
+
+  const contentStyle = useMemo(
+    () => resolveContentStyle(memory?.metadata, projectMetadata),
+    [memory?.metadata, projectMetadata],
+  )
+  const contentStyleClass = useMemo(() => contentStyleClassNames(contentStyle), [contentStyle])
 
   const tocItems = useMemo(() => buildToc(tocSource), [tocSource])
   const headingPositions = useMemo(() => isEditingContent ? buildHeadingPositions(editContent) : [], [editContent, isEditingContent])
@@ -246,5 +269,7 @@ export function useMemoryContentRenderer({
     canShowToc,
     showToc,
     handleTocClick,
+    contentStyle,
+    contentStyleClass,
   }
 }

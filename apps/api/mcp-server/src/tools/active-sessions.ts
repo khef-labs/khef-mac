@@ -47,7 +47,7 @@ export const tools: Tool[] = [
   {
   name: "claim_nickname",
   description:
-    "Claim a specific nickname for this session. Used for session continuity — when starting a fresh session that continues a previous line of work, claim the same nickname to link them. Multiple active sessions can share a nickname (for handoff). Use the /continue-as skill for the full handoff workflow.",
+    "Claim a specific nickname for this session. Used when two sessions intentionally share a name (e.g., for cross-session broadcast messaging, or to tag a fresh session as a continuation of a previous one for human readability). Multiple active sessions can hold the same nickname — the `sessions.nickname` index is non-unique.",
   inputSchema: {
     type: "object",
     properties: {

@@ -101,6 +101,8 @@ export interface FilterValues {
   date_to: string // Range mode end
   date_range_mode: boolean // Toggle for range mode
   pinned: string // '' | 'true'
+  syncedClaude: string // '' | 'true'
+  syncedCodex: string // '' | 'true'
 }
 
 interface FiltersPanelProps {
@@ -250,6 +252,8 @@ export function FiltersPanel({ filters, onChange, projects, typeOptions, typeHie
       date_to: '',
       date_range_mode: false,
       pinned: '',
+      syncedClaude: '',
+      syncedCodex: '',
     })
   }
 
@@ -261,6 +265,8 @@ export function FiltersPanel({ filters, onChange, projects, typeOptions, typeHie
   if (filters.handle) activeFilters.push(['handle', filters.handle])
   if (filters.status) activeFilters.push(['status', filters.status])
   if (filters.pinned) activeFilters.push(['pinned', filters.pinned])
+  if (filters.syncedClaude) activeFilters.push(['syncedClaude', filters.syncedClaude])
+  if (filters.syncedCodex) activeFilters.push(['syncedCodex', filters.syncedCodex])
   if (filters.date_range_mode) {
     if (filters.date_from) activeFilters.push(['date_from', filters.date_from])
     if (filters.date_to) activeFilters.push(['date_to', filters.date_to])
@@ -336,6 +342,15 @@ export function FiltersPanel({ filters, onChange, projects, typeOptions, typeHie
 
   const setPinned = () => {
     onChange({ ...filters, pinned: isPinnedActive ? '' : 'true' })
+  }
+
+  const isSyncedClaudeActive = filters.syncedClaude === 'true'
+  const isSyncedCodexActive = filters.syncedCodex === 'true'
+  const setSyncedClaude = () => {
+    onChange({ ...filters, syncedClaude: isSyncedClaudeActive ? '' : 'true' })
+  }
+  const setSyncedCodex = () => {
+    onChange({ ...filters, syncedCodex: isSyncedCodexActive ? '' : 'true' })
   }
 
   return (
@@ -546,6 +561,12 @@ export function FiltersPanel({ filters, onChange, projects, typeOptions, typeHie
             <button type="button" class={isPinnedActive ? styles.quickButtonActive : styles.quickButton} onClick={setPinned}>
               Pinned
             </button>
+            <button type="button" class={isSyncedClaudeActive ? styles.quickButtonActive : styles.quickButton} onClick={setSyncedClaude} title="Synced to Claude (CLAUDE.md)">
+              Claude
+            </button>
+            <button type="button" class={isSyncedCodexActive ? styles.quickButtonActive : styles.quickButton} onClick={setSyncedCodex} title="Synced to Codex (AGENTS.md)">
+              Codex
+            </button>
           </div>
         </div>
       </div>
@@ -566,6 +587,10 @@ export function FiltersPanel({ filters, onChange, projects, typeOptions, typeHie
               }
             } else if (key === 'pinned') {
               displayValue = 'Pinned'
+            } else if (key === 'syncedClaude') {
+              displayValue = 'Claude'
+            } else if (key === 'syncedCodex') {
+              displayValue = 'Codex'
             } else if (key === 'handle') {
               displayValue = `Handle: ${value}`
             } else if (key === 'date') {

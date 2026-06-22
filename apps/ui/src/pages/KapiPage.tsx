@@ -21,29 +21,29 @@ import {
 import {
   activateKapiEnvironment,
   createKapiCollection,
-  createKapiDefinition,
+  createKapiFolder,
   createKapiEnvironment,
   createKapiRequest,
   deleteKapiCollection,
-  deleteKapiDefinition,
+  deleteKapiFolder,
   deleteKapiEnvVar,
   deleteKapiEnvironment,
   deleteKapiRequest,
   listKapiCollections,
-  listKapiDefinitions,
+  listKapiFolders,
   listKapiEnvVars,
   listKapiEnvironments,
   listKapiRequests,
   renameKapiEnvVar,
   runKapiRequest,
   updateKapiCollection,
-  updateKapiDefinition,
+  updateKapiFolder,
   updateKapiRequest,
   upsertKapiEnvVar,
 } from '../lib/kapi-api'
 import type {
   KapiCollection,
-  KapiDefinition,
+  KapiFolder,
   KapiEnvVar,
   KapiEnvironment,
   KapiHttpMethod,
@@ -127,14 +127,14 @@ function tryFormatJson(text: string | null): string {
 }
 
 interface CreateModalState {
-  kind: 'definition' | 'request'
-  definitionId?: string
+  kind: 'folder' | 'request'
+  folderId?: string
   /** When set, modal is in edit mode. The id targets the existing row. */
   editing?: { id: string; initial: Record<string, string> }
 }
 
 interface ContextMenuState {
-  kind: 'definition' | 'request'
+  kind: 'folder' | 'request'
   id: string
   x: number
   y: number
@@ -149,12 +149,12 @@ export function KapiPage({ initialCollectionHandle }: Props) {
   const [collectionsModalOpen, setCollectionsModalOpen] = useState(false)
   const [bootstrapping, setBootstrapping] = useState(true)
 
-  // Definitions / requests
-  const [definitions, setDefinitions] = useState<KapiDefinition[]>([])
+  // Folders / requests
+  const [folders, setFolders] = useState<KapiFolder[]>([])
   const [requestsByDef, setRequestsByDef] = useState<Record<string, KapiRequest[]>>({})
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
   const [activeRequest, setActiveRequest] = useState<KapiRequest | null>(null)
-  const [activeDefinition, setActiveDefinition] = useState<KapiDefinition | null>(null)
+  const [activeFolder, setActiveFolder] = useState<KapiFolder | null>(null)
   const [treeFilter, setTreeFilter] = useState('')
   const [tab, setTab] = useState<Tab>('headers')
   const [run, setRun] = useState<KapiRun | null>(null)
@@ -194,7 +194,7 @@ export function KapiPage({ initialCollectionHandle }: Props) {
   // Pending restore — set when persisted selection exists, cleared once the
   // matching request finishes loading.
   const [pendingRestore, setPendingRestore] = useState<{
-    definitionId: string
+    folderId: string
     requestId: string | null
   } | null>(null)
 
@@ -252,35 +252,35 @@ export function KapiPage({ initialCollectionHandle }: Props) {
 
   // Reset child state when the active collection changes
   useEffect(() => {
-    setDefinitions([])
+    setFolders([])
     setRequestsByDef({})
     setExpanded({})
     setActiveRequest(null)
-    setActiveDefinition(null)
+    setActiveFolder(null)
     setEnvironments([])
     setEnvVars([])
     setRun(null)
     setRunError(null)
   }, [activeCollection?.id])
 
-  // Load definitions when active collection is known
+  // Load folders when active collection is known
   useEffect(() => {
     if (!activeCollection) return
     let cancelled = false
     const collectionId = activeCollection.id
     const persisted = loadStore().kapi.selectionByCollection[collectionId]
-    listKapiDefinitions(collectionId)
+    listKapiFolders(collectionId)
       .then((defs) => {
         if (cancelled) return
-        setDefinitions(defs)
-        const restoredDef = persisted?.definitionId
-          ? defs.find((d) => d.id === persisted.definitionId)
+        setFolders(defs)
+        const restoredDef = persisted?.folderId
+          ? defs.find((d) => d.id === persisted.folderId)
           : null
         const expandTarget = restoredDef ?? defs[0]
         if (expandTarget) setExpanded((m) => ({ ...m, [expandTarget.id]: true }))
         if (restoredDef) {
           setPendingRestore({
-            definitionId: restoredDef.id,
+            folderId: restoredDef.id,
             requestId: persisted?.requestId ?? null,
           })
         }
@@ -291,10 +291,10 @@ export function KapiPage({ initialCollectionHandle }: Props) {
     }
   }, [activeCollection?.id])
 
-  // Activate the persisted request once its definition's children have loaded.
+  // Activate the persisted request once its folder's children have loaded.
   useEffect(() => {
     if (!pendingRestore) return
-    const list = requestsByDef[pendingRestore.definitionId]
+    const list = requestsByDef[pendingRestore.folderId]
     if (!list) return
     if (pendingRestore.requestId) {
       const req = list.find((r) => r.id === pendingRestore.requestId)
@@ -313,13 +313,13 @@ export function KapiPage({ initialCollectionHandle }: Props) {
         selectionByCollection: {
           ...store.kapi.selectionByCollection,
           [activeCollection.id]: {
-            definitionId: activeDefinition?.id ?? null,
+            folderId: activeFolder?.id ?? null,
             requestId: activeRequest?.id ?? null,
           },
         },
       },
     })
-  }, [activeCollection?.id, activeDefinition?.id, activeRequest?.id])
+  }, [activeCollection?.id, activeFolder?.id, activeRequest?.id])
 
   // Load environments when active collection changes
   useEffect(() => {
@@ -349,7 +349,7 @@ export function KapiPage({ initialCollectionHandle }: Props) {
   }, [activeEnv?.id])
 
 
-  // Load requests for any expanded definition we haven't fetched yet
+  // Load requests for any expanded folder we haven't fetched yet
   useEffect(() => {
     const pending = Object.keys(expanded).filter(
       (defId) => expanded[defId] && !requestsByDef[defId]
@@ -366,8 +366,8 @@ export function KapiPage({ initialCollectionHandle }: Props) {
   useEffect(() => {
     if (!activeRequest) return
     setDraftMethod(activeRequest.method)
-    const def = definitions.find((d) => d.id === activeRequest.definition_id) ?? null
-    setActiveDefinition(def)
+    const def = folders.find((d) => d.id === activeRequest.folder_id) ?? null
+    setActiveFolder(def)
     const isAbsolute = /^https?:\/\//i.test(activeRequest.path)
     setDraftUrl(isAbsolute ? activeRequest.path : (def?.base_url ?? '') + activeRequest.path)
     setDraftHeaders(
@@ -383,7 +383,7 @@ export function KapiPage({ initialCollectionHandle }: Props) {
     setDraftBody(activeRequest.body_content)
     setRun(null)
     setRunError(null)
-  }, [activeRequest, definitions])
+  }, [activeRequest, folders])
 
   const onSelectRequest = (req: KapiRequest) => setActiveRequest(req)
 
@@ -411,7 +411,7 @@ export function KapiPage({ initialCollectionHandle }: Props) {
     try {
       const cleanHeaders = draftHeaders.filter((h) => h.key.trim())
       const cleanQuery = draftQuery.filter((q) => q.key.trim())
-      const baseUrl = activeDefinition?.base_url ?? ''
+      const baseUrl = activeFolder?.base_url ?? ''
       const storedPath =
         baseUrl && draftUrl.startsWith(baseUrl)
           ? draftUrl.slice(baseUrl.length)
@@ -427,7 +427,7 @@ export function KapiPage({ initialCollectionHandle }: Props) {
       setActiveRequest(updated)
       setRequestsByDef((m) => ({
         ...m,
-        [updated.definition_id]: (m[updated.definition_id] ?? []).map((r) =>
+        [updated.folder_id]: (m[updated.folder_id] ?? []).map((r) =>
           r.id === updated.id ? updated : r
         ),
       }))
@@ -455,23 +455,23 @@ export function KapiPage({ initialCollectionHandle }: Props) {
   const onCreate = async (input: Record<string, string>) => {
     if (!createModal || !activeCollection) return
     const editingId = createModal.editing?.id
-    if (createModal.kind === 'definition') {
+    if (createModal.kind === 'folder') {
       if (editingId) {
-        const updated = await updateKapiDefinition(editingId, {
+        const updated = await updateKapiFolder(editingId, {
           handle: input.handle,
           name: input.name,
           base_url: input.base_url || null,
         })
-        setDefinitions((prev) =>
+        setFolders((prev) =>
           prev.map((d) => (d.id === editingId ? updated : d))
         )
       } else {
-        const def = await createKapiDefinition(activeCollection.id, {
+        const def = await createKapiFolder(activeCollection.id, {
           handle: input.handle,
           name: input.name,
           base_url: input.base_url || null,
         })
-        setDefinitions((prev) => [def, ...prev])
+        setFolders((prev) => [def, ...prev])
         setExpanded((m) => ({ ...m, [def.id]: true }))
       }
     } else if (createModal.kind === 'request') {
@@ -483,20 +483,20 @@ export function KapiPage({ initialCollectionHandle }: Props) {
         })
         setRequestsByDef((m) => ({
           ...m,
-          [updated.definition_id]: (m[updated.definition_id] ?? []).map((r) =>
+          [updated.folder_id]: (m[updated.folder_id] ?? []).map((r) =>
             r.id === editingId ? updated : r
           ),
         }))
         if (activeRequest?.id === editingId) setActiveRequest(updated)
-      } else if (createModal.definitionId) {
-        const req = await createKapiRequest(createModal.definitionId, {
+      } else if (createModal.folderId) {
+        const req = await createKapiRequest(createModal.folderId, {
           name: input.name,
           method: (input.method as KapiHttpMethod) || 'GET',
           path: input.path || '',
         })
         setRequestsByDef((m) => ({
           ...m,
-          [req.definition_id]: [...(m[req.definition_id] ?? []), req],
+          [req.folder_id]: [...(m[req.folder_id] ?? []), req],
         }))
         setActiveRequest(req)
       }
@@ -505,25 +505,25 @@ export function KapiPage({ initialCollectionHandle }: Props) {
   }
 
   const onDelete = async (menu: ContextMenuState) => {
-    if (menu.kind === 'definition') {
-      const def = definitions.find((d) => d.id === menu.id)
+    if (menu.kind === 'folder') {
+      const def = folders.find((d) => d.id === menu.id)
       if (!def) return
       if (
         !window.confirm(
-          `Delete definition "${def.name}"? This also removes all its requests.`
+          `Delete folder "${def.name}"? This also removes all its requests.`
         )
       )
         return
-      await deleteKapiDefinition(menu.id)
-      setDefinitions((prev) => prev.filter((d) => d.id !== menu.id))
+      await deleteKapiFolder(menu.id)
+      setFolders((prev) => prev.filter((d) => d.id !== menu.id))
       setRequestsByDef((m) => {
         const next = { ...m }
         delete next[menu.id]
         return next
       })
-      if (activeRequest?.definition_id === menu.id) {
+      if (activeRequest?.folder_id === menu.id) {
         setActiveRequest(null)
-        setActiveDefinition(null)
+        setActiveFolder(null)
       }
     } else {
       const req = Object.values(requestsByDef)
@@ -534,7 +534,7 @@ export function KapiPage({ initialCollectionHandle }: Props) {
       await deleteKapiRequest(menu.id)
       setRequestsByDef((m) => ({
         ...m,
-        [req.definition_id]: (m[req.definition_id] ?? []).filter(
+        [req.folder_id]: (m[req.folder_id] ?? []).filter(
           (r) => r.id !== menu.id
         ),
       }))
@@ -543,11 +543,11 @@ export function KapiPage({ initialCollectionHandle }: Props) {
   }
 
   const onEdit = (menu: ContextMenuState) => {
-    if (menu.kind === 'definition') {
-      const def = definitions.find((d) => d.id === menu.id)
+    if (menu.kind === 'folder') {
+      const def = folders.find((d) => d.id === menu.id)
       if (!def) return
       setCreateModal({
-        kind: 'definition',
+        kind: 'folder',
         editing: {
           id: def.id,
           initial: {
@@ -564,7 +564,7 @@ export function KapiPage({ initialCollectionHandle }: Props) {
       if (!req) return
       setCreateModal({
         kind: 'request',
-        definitionId: req.definition_id,
+        folderId: req.folder_id,
         editing: {
           id: req.id,
           initial: {
@@ -636,7 +636,7 @@ export function KapiPage({ initialCollectionHandle }: Props) {
     if (!col) return
     if (
       !window.confirm(
-        `Delete collection "${col.name}"? This also removes all its definitions, environments, scripts, and run history.`
+        `Delete collection "${col.name}"? This also removes all its folders, environments, scripts, and run history.`
       )
     )
       return
@@ -741,7 +741,7 @@ export function KapiPage({ initialCollectionHandle }: Props) {
     setActiveRequest(updatedReq)
     setRequestsByDef((m) => ({
       ...m,
-      [updatedReq.definition_id]: (m[updatedReq.definition_id] ?? []).map((r) =>
+      [updatedReq.folder_id]: (m[updatedReq.folder_id] ?? []).map((r) =>
         r.id === updatedReq.id ? updatedReq : r
       ),
     }))
@@ -818,15 +818,15 @@ export function KapiPage({ initialCollectionHandle }: Props) {
   )
 
   const allExpanded =
-    definitions.length > 0 && definitions.every((d) => expanded[d.id])
+    folders.length > 0 && folders.every((d) => expanded[d.id])
 
-  // Filter: match against definition name/handle and each request's
+  // Filter: match against folder name/handle and each request's
   // name/method/path. When a def's name matches, show all its requests.
   // When only some requests match, show just those. When the filter is
   // non-empty, treat every shown def as expanded so matches are visible
   // without extra clicks.
   const lowerFilter = treeFilter.trim().toLowerCase()
-  const defMatches = (d: KapiDefinition) =>
+  const defMatches = (d: KapiFolder) =>
     d.name.toLowerCase().includes(lowerFilter) ||
     d.handle.toLowerCase().includes(lowerFilter)
   const reqMatches = (r: KapiRequest) =>
@@ -834,8 +834,8 @@ export function KapiPage({ initialCollectionHandle }: Props) {
     r.path.toLowerCase().includes(lowerFilter) ||
     r.method.toLowerCase().includes(lowerFilter)
   const filteredDefs = !lowerFilter
-    ? definitions
-    : definitions.filter((def) => {
+    ? folders
+    : folders.filter((def) => {
         if (defMatches(def)) return true
         const reqs = requestsByDef[def.id] ?? []
         return reqs.some(reqMatches)
@@ -843,7 +843,7 @@ export function KapiPage({ initialCollectionHandle }: Props) {
   const requestsFor = (defId: string): KapiRequest[] => {
     const reqs = requestsByDef[defId] ?? []
     if (!lowerFilter) return reqs
-    const def = definitions.find((d) => d.id === defId)
+    const def = folders.find((d) => d.id === defId)
     if (def && defMatches(def)) return reqs
     return reqs.filter(reqMatches)
   }
@@ -855,14 +855,14 @@ export function KapiPage({ initialCollectionHandle }: Props) {
   // currently-expanded defs.
   useEffect(() => {
     if (!lowerFilter) return
-    const missing = definitions.filter((d) => !requestsByDef[d.id])
+    const missing = folders.filter((d) => !requestsByDef[d.id])
     if (missing.length === 0) return
     missing.forEach((def) => {
       listKapiRequests(def.id)
         .then((reqs) => setRequestsByDef((m) => ({ ...m, [def.id]: reqs })))
         .catch((err) => setLoadError(err.message))
     })
-  }, [lowerFilter, definitions])
+  }, [lowerFilter, folders])
 
   // Inspect drawer (collapsible section in the response pane for errors,
   // env writes, and script logs). Auto-opens when the run has any script
@@ -903,7 +903,7 @@ export function KapiPage({ initialCollectionHandle }: Props) {
       setExpanded({})
     } else {
       const next: Record<string, boolean> = {}
-      for (const d of definitions) next[d.id] = true
+      for (const d of folders) next[d.id] = true
       setExpanded(next)
     }
   }
@@ -1125,13 +1125,13 @@ export function KapiPage({ initialCollectionHandle }: Props) {
         </div>
 
         <div class={styles.defsBar}>
-          <span class={styles.envLabel}>Defs</span>
+          <span class={styles.envLabel}>Folders</span>
           <span class={styles.defsBarSpacer} />
           <button
             class={styles.iconBtn}
-            title={allExpanded ? 'Collapse all definitions' : 'Expand all definitions'}
+            title={allExpanded ? 'Collapse all folders' : 'Expand all folders'}
             onClick={onToggleExpandAll}
-            disabled={definitions.length === 0}
+            disabled={folders.length === 0}
             data-testid="kapi--expand-all"
           >
             {allExpanded ? (
@@ -1142,10 +1142,10 @@ export function KapiPage({ initialCollectionHandle }: Props) {
           </button>
           <button
             class={styles.iconBtn}
-            title="New definition"
-            onClick={() => setCreateModal({ kind: 'definition' })}
+            title="New folder"
+            onClick={() => setCreateModal({ kind: 'folder' })}
             disabled={!activeCollection}
-            data-testid="kapi--new-definition"
+            data-testid="kapi--new-folder"
           >
             +
           </button>
@@ -1193,14 +1193,14 @@ export function KapiPage({ initialCollectionHandle }: Props) {
                 Create one
               </button>
             </div>
-          ) : definitions.length === 0 ? (
+          ) : folders.length === 0 ? (
             <div class={styles.empty}>
-              No definitions yet.
+              No folders yet.
               <br />
               <button
                 class={styles.inlineBtn}
                 style="margin-top: 8px"
-                onClick={() => setCreateModal({ kind: 'definition' })}
+                onClick={() => setCreateModal({ kind: 'folder' })}
               >
                 Create one
               </button>
@@ -1218,7 +1218,7 @@ export function KapiPage({ initialCollectionHandle }: Props) {
                   onContextMenu={(e) => {
                     e.preventDefault()
                     setContextMenu({
-                      kind: 'definition',
+                      kind: 'folder',
                       id: def.id,
                       x: e.clientX,
                       y: e.clientY,
@@ -1238,7 +1238,7 @@ export function KapiPage({ initialCollectionHandle }: Props) {
                     title="New request"
                     onClick={(e) => {
                       e.stopPropagation()
-                      setCreateModal({ kind: 'request', definitionId: def.id })
+                      setCreateModal({ kind: 'request', folderId: def.id })
                       setExpanded((m) => ({ ...m, [def.id]: true }))
                     }}
                   >
@@ -1287,12 +1287,12 @@ export function KapiPage({ initialCollectionHandle }: Props) {
         {!activeRequest ? (
           <div class={styles.emptyState}>
             <h2>Select or create a request</h2>
-            <div>Build and send HTTP requests against your saved definitions.</div>
+            <div>Build and send HTTP requests against your saved folders.</div>
           </div>
         ) : (
           <>
             <div class={styles.breadcrumb}>
-              <span>{activeDefinition?.name}</span>
+              <span>{activeFolder?.name}</span>
               <span>/</span>
               <b>{activeRequest.name}</b>
             </div>
@@ -2070,7 +2070,7 @@ interface ModalField {
 
 function CreateModal({ state, onCancel, onSubmit }: CreateModalProps) {
   const fields: ModalField[] =
-    state.kind === 'definition'
+    state.kind === 'folder'
       ? [
           { key: 'handle', label: 'Handle (kebab-case)', required: true },
           { key: 'name', label: 'Name', required: true },
@@ -2135,11 +2135,11 @@ function CreateModal({ state, onCancel, onSubmit }: CreateModalProps) {
       >
         <h3>
           {isEditing
-            ? state.kind === 'definition'
-              ? 'Edit definition'
+            ? state.kind === 'folder'
+              ? 'Edit folder'
               : 'Edit request'
-            : state.kind === 'definition'
-            ? 'New definition'
+            : state.kind === 'folder'
+            ? 'New folder'
             : 'New request'}
         </h3>
         {fields.map((f, idx) => (

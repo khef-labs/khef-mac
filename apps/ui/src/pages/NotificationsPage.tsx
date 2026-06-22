@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'preact/hooks'
 import { useLocation } from 'wouter-preact'
-import { AlertCircle, AlertTriangle, Bell, ExternalLink, Info, X } from 'lucide-preact'
+import { AlertCircle, AlertTriangle, Bell, CheckCircle, ExternalLink, Info, X } from 'lucide-preact'
 import clsx from 'clsx'
 import {
   NOTIFICATION_SEVERITY_RANK,
@@ -22,6 +22,8 @@ function iconFor(severity: NotificationSeverity) {
       return AlertCircle
     case 'warning':
       return AlertTriangle
+    case 'success':
+      return CheckCircle
     default:
       return Info
   }
@@ -135,6 +137,7 @@ export function NotificationsPage() {
                     class={clsx(
                       styles.notif,
                       n.severity === 'info' && styles.severityInfo,
+                      n.severity === 'success' && styles.severitySuccess,
                       n.severity === 'warning' && styles.severityWarning,
                       n.severity === 'error' && styles.severityError
                     )}

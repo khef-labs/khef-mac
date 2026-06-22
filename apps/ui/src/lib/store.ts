@@ -90,10 +90,10 @@ export interface KhefState {
     sidebarWidth: number
     /** Active collection (handle or id). Restored on /kapi entry. */
     activeCollectionId: string | null
-    /** Per-collection last-selected definition + request for restore on revisit. */
+    /** Per-collection last-selected folder + request for restore on revisit. */
     selectionByCollection: Record<
       string,
-      { definitionId: string | null; requestId: string | null }
+      { folderId: string | null; requestId: string | null }
     >
   }
   // Diff page (project diff sidebar width)
@@ -502,11 +502,41 @@ export function loadStore(): KhefState {
     mcpDismissedServers: (l.mcpDismissedServers as string[] | undefined) ?? DEFAULTS.mcpDismissedServers,
     splashSeen: (l.splashSeen as boolean | undefined) ?? DEFAULTS.splashSeen,
     dbx: { ...DEFAULTS.dbx, ...(l.dbx ?? {}) },
-    kapi: { ...DEFAULTS.kapi, ...(l.kapi ?? {}) },
+    kapi: { ...DEFAULTS.kapi, ...migrateLegacyKapi(l.kapi) },
     diff: { ...DEFAULTS.diff, ...migrateLegacyDiff(l.diff) },
     imageBrowser: { ...DEFAULTS.imageBrowser, ...migrateImageBrowser(l.imageBrowser) },
     chat: { ...migrateLegacyChatKeys(), ...((l.chat as KhefState['chat'] | undefined) ?? {}) },
   }
+}
+
+/**
+ * One-time migration: kapi's sidebar grouping was renamed from "definition" to
+ * "folder" in the 2026-05-28 rename (DB migration
+ * 20260528125348_rename_kapi_definitions_to_folders). The persisted shape of
+ * `selectionByCollection` used to be `{ definitionId, requestId }`. Rewrite
+ * any surviving `definitionId` keys to `folderId` so the last-selected
+ * restore keeps working on the first visit after pulling.
+ */
+function migrateLegacyKapi(raw: unknown): Partial<KhefState['kapi']> {
+  if (!raw || typeof raw !== 'object') return {}
+  const r = raw as Record<string, unknown>
+  const out: Partial<KhefState['kapi']> = { ...(r as Partial<KhefState['kapi']>) }
+  const sel = r.selectionByCollection
+  if (sel && typeof sel === 'object') {
+    const next: Record<string, { folderId: string | null; requestId: string | null }> = {}
+    for (const [collId, entry] of Object.entries(sel as Record<string, unknown>)) {
+      if (!entry || typeof entry !== 'object') continue
+      const e = entry as Record<string, unknown>
+      const folderId =
+        (e.folderId as string | null | undefined) ??
+        (e.definitionId as string | null | undefined) ??
+        null
+      const requestId = (e.requestId as string | null | undefined) ?? null
+      next[collId] = { folderId, requestId }
+    }
+    out.selectionByCollection = next
+  }
+  return out
 }
 
 /**

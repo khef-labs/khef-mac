@@ -1,6 +1,16 @@
 import AppKit
 import SwiftUI
 
+/// A borderless NSWindow that can still take key focus. AppKit defaults
+/// `canBecomeKey` and `canBecomeMain` to `false` for `.borderless` windows,
+/// which would prevent the SwiftUI TextField (session filter) from
+/// receiving keyboard input. Overriding restores normal app-window
+/// keyboard behavior while keeping the chromeless look.
+final class FocusableBorderlessWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+}
+
 final class FloatingPanelController: NSWindowController {
     var isPanelVisible: Bool {
         window?.isVisible == true
@@ -9,37 +19,43 @@ final class FloatingPanelController: NSWindowController {
     init(viewModel: VoicePanelViewModel) {
         let rootView = VoicePanelView(viewModel: viewModel)
         let hostingController = NSHostingController(rootView: rootView)
-        hostingController.sizingOptions = .preferredContentSize
+        // .preferredContentSize forces the window back toward SwiftUI's
+        // preferred size, which fights external resizers like Magnet. Leave
+        // it default so AX-driven resize requests stick.
 
-        let defaultSize = NSSize(width: 440, height: 1200)
+        let defaultSize = NSSize(width: 440, height: 820)
 
-        let panel = NSPanel(
+        // Plain NSWindow so the app behaves like a regular Mac app:
+        // appears in Mission Control + Cmd+Tab, Magnet can snap to any
+        // half/third without hitting an artificial width cap. Trade-off
+        // (chosen 2026-05-25): no always-on-top.
+        //
+        // styleMask intentionally omits .titled — even with
+        // titlebarAppearsTransparent + fullSizeContentView + safe-area
+        // ignored, AppKit reserves ~28pt of titlebar height above the
+        // content. Dropping .titled removes that reservation so the
+        // rounded dark surface sits flush with the top of the window.
+        let window = FocusableBorderlessWindow(
             contentRect: NSRect(origin: .zero, size: defaultSize),
-            styleMask: [.titled, .fullSizeContentView, .resizable],
+            styleMask: [.borderless, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
 
-        panel.isFloatingPanel = true
-        panel.level = .floating
-        panel.titleVisibility = .hidden
-        panel.titlebarAppearsTransparent = true
-        panel.standardWindowButton(.closeButton)?.isHidden = true
-        panel.standardWindowButton(.miniaturizeButton)?.isHidden = true
-        panel.standardWindowButton(.zoomButton)?.isHidden = true
-        panel.becomesKeyOnlyIfNeeded = true
-        panel.isMovableByWindowBackground = true
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        panel.backgroundColor = .clear
-        panel.isOpaque = false
-        panel.hasShadow = true
-        panel.contentViewController = hostingController
-        panel.minSize = NSSize(width: 400, height: 500)
-        panel.maxSize = NSSize(width: 460, height: 1600)
-        panel.setContentSize(defaultSize)
-        panel.center()
+        // .borderless windows default to non-key and non-main — opt in
+        // explicitly so the window can receive focus and respond to keyboard
+        // shortcuts inside the SwiftUI view.
+        window.isMovableByWindowBackground = true
+        window.backgroundColor = .clear
+        window.isOpaque = false
+        window.hasShadow = true
+        window.contentViewController = hostingController
+        window.minSize = NSSize(width: 400, height: 500)
+        // No artificial maxSize — let Magnet / user resize freely.
+        window.setContentSize(defaultSize)
+        window.center()
 
-        super.init(window: panel)
+        super.init(window: window)
     }
 
     func showPanel() {

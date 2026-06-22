@@ -654,19 +654,13 @@ export class KhefClient {
     });
   }
 
-  async getSessionLineage(nickname: string) {
-    return this.request(`/api/sessions/by-nickname/${encodeURIComponent(nickname)}`);
-  }
-
-  async exportSessionLineage(nickname: string, path?: string) {
-    return this.request(`/api/sessions/by-nickname/${encodeURIComponent(nickname)}/export`, {
-      method: 'POST',
-      body: JSON.stringify({ path }),
-    });
-  }
-
-  async getSessionLineageTokenCount(nickname: string) {
-    return this.request(`/api/sessions/by-nickname/${encodeURIComponent(nickname)}/token-count`);
+  /**
+   * Look up the most-recent session that holds a given nickname. Returns
+   * `{ session }` or `{ session: null }` when no session matches. Used by the
+   * `get_session_summary` MCP tool to resolve a nickname argument to a DB id.
+   */
+  async getSessionByNickname(nickname: string) {
+    return this.request(`/api/sessions/most-recent-by-nickname/${encodeURIComponent(nickname)}`);
   }
 
   async getGraphHealth(projectId: string) {
@@ -1595,6 +1589,8 @@ export class KhefClient {
     assistant_handle?: string;
     inputs?: Record<string, string>;
     project_id?: string;
+    notify_live_session_id?: string | null;
+    notify_os_banner?: boolean;
   }) {
     return this.request('/api/kdag/job', {
       method: 'POST',
@@ -1602,12 +1598,14 @@ export class KhefClient {
     });
   }
 
-  async runKdagJob(jobId: string, opts?: { from_step?: string; from_batch?: number; model?: string; step_timeout_ms?: number; batch_delay_ms?: number; queue?: boolean }) {
+  async runKdagJob(jobId: string, opts?: { from_step?: string; from_batch?: number; model?: string; step_timeout_ms?: number; batch_delay_ms?: number; queue?: boolean; notify_live_session_id?: string | null; notify_os_banner?: boolean }) {
     const body: Record<string, unknown> = {};
     if (opts?.model) body.model = opts.model;
     if (opts?.step_timeout_ms) body.step_timeout_ms = opts.step_timeout_ms;
     if (opts?.batch_delay_ms) body.batch_delay_ms = opts.batch_delay_ms;
     if (opts?.queue !== undefined) body.queue = opts.queue;
+    if (opts?.notify_live_session_id !== undefined) body.notify_live_session_id = opts.notify_live_session_id;
+    if (opts?.notify_os_banner !== undefined) body.notify_os_banner = opts.notify_os_banner;
     if (opts?.from_step) {
       body.from_step = opts.from_step;
       if (opts.from_batch != null) body.from_batch = opts.from_batch;
@@ -2369,13 +2367,13 @@ export class KhefClient {
     return { deleted: true };
   }
 
-  async listKapiDefinitions(collectionIdOrHandle: string) {
+  async listKapiFolders(collectionIdOrHandle: string) {
     return this.request(
-      `/api/kapi/collections/${collectionIdOrHandle}/definitions`
+      `/api/kapi/collections/${collectionIdOrHandle}/folders`
     );
   }
 
-  async createKapiDefinition(
+  async createKapiFolder(
     collectionIdOrHandle: string,
     input: {
       handle: string;
@@ -2385,24 +2383,24 @@ export class KhefClient {
       default_auth?: Record<string, unknown>;
     }
   ) {
-    return this.request(`/api/kapi/collections/${collectionIdOrHandle}/definitions`, {
+    return this.request(`/api/kapi/collections/${collectionIdOrHandle}/folders`, {
       method: "POST",
       body: JSON.stringify(input),
     });
   }
 
-  async updateKapiDefinition(
+  async updateKapiFolder(
     id: string,
     input: Record<string, unknown>
   ) {
-    return this.request(`/api/kapi/definitions/${id}`, {
+    return this.request(`/api/kapi/folders/${id}`, {
       method: "PATCH",
       body: JSON.stringify(input),
     });
   }
 
-  async deleteKapiDefinition(id: string) {
-    const response = await fetch(`${this.baseUrl}/api/kapi/definitions/${id}`, {
+  async deleteKapiFolder(id: string) {
+    const response = await fetch(`${this.baseUrl}/api/kapi/folders/${id}`, {
       method: "DELETE",
     });
     if (!response.ok) {
@@ -2411,12 +2409,12 @@ export class KhefClient {
     return { deleted: true };
   }
 
-  async listKapiRequests(definitionId: string) {
-    return this.request(`/api/kapi/definitions/${definitionId}/requests`);
+  async listKapiRequests(folderId: string) {
+    return this.request(`/api/kapi/folders/${folderId}/requests`);
   }
 
   async addKapiRequest(
-    definitionId: string,
+    folderId: string,
     input: {
       name: string;
       method: string;
@@ -2428,7 +2426,7 @@ export class KhefClient {
       body_language?: string;
     }
   ) {
-    return this.request(`/api/kapi/definitions/${definitionId}/requests`, {
+    return this.request(`/api/kapi/folders/${folderId}/requests`, {
       method: "POST",
       body: JSON.stringify(input),
     });
@@ -2542,7 +2540,7 @@ export class KhefClient {
   async debugRaiseNotification(input: {
     id?: string;
     kind?: string;
-    severity?: 'info' | 'warning' | 'error';
+    severity?: 'info' | 'success' | 'warning' | 'error';
     title?: string;
     body?: string;
   }) {
@@ -2556,5 +2554,118 @@ export class KhefClient {
     return this.request(`/api/notifications/${encodeURIComponent(id)}/_debug-clear`, {
       method: 'POST',
     });
+  }
+
+  // ── Task Runner (schedules, stuck claims, status) ────────────────────
+
+  async listSchedules(options?: { limit?: number; offset?: number; enabled?: boolean }) {
+    const qs = new URLSearchParams();
+    if (options?.limit) qs.set('limit', String(options.limit));
+    if (options?.offset) qs.set('offset', String(options.offset));
+    if (options?.enabled !== undefined) qs.set('enabled', options.enabled ? 'true' : 'false');
+    const params = qs.toString() ? `?${qs}` : '';
+    return this.request(`/api/task-runner/schedules${params}`);
+  }
+
+  async getSchedule(scheduleId: string) {
+    return this.request(`/api/task-runner/schedules/${encodeURIComponent(scheduleId)}`);
+  }
+
+  async createSchedule(body: {
+    name: string;
+    description?: string;
+    enabled?: boolean;
+    cron_expression: string;
+    timezone?: string;
+    kdag_job_request: Record<string, unknown>;
+    misfire_policy?: 'skip' | 'fire_once' | 'catch_up';
+    catch_up_max?: number;
+    created_by_session_id?: string;
+  }) {
+    return this.request('/api/task-runner/schedules', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  async updateSchedule(scheduleId: string, body: Record<string, unknown>) {
+    return this.request(`/api/task-runner/schedules/${encodeURIComponent(scheduleId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    });
+  }
+
+  async deleteSchedule(scheduleId: string) {
+    return this.request(`/api/task-runner/schedules/${encodeURIComponent(scheduleId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async runScheduleNow(scheduleId: string) {
+    return this.request(`/api/task-runner/schedules/${encodeURIComponent(scheduleId)}/run-now`, {
+      method: 'POST',
+    });
+  }
+
+  async listStuckClaims() {
+    return this.request('/api/task-runner/stuck-claims');
+  }
+
+  async getTaskRunnerStatus() {
+    return this.request('/api/task-runner/status');
+  }
+
+  // ── Triggers ──
+
+  async listTriggers(options?: { limit?: number; offset?: number; enabled?: boolean }) {
+    const qs = new URLSearchParams();
+    if (options?.limit) qs.set('limit', String(options.limit));
+    if (options?.offset) qs.set('offset', String(options.offset));
+    if (options?.enabled !== undefined) qs.set('enabled', options.enabled ? 'true' : 'false');
+    const params = qs.toString() ? `?${qs}` : '';
+    return this.request(`/api/task-runner/triggers${params}`);
+  }
+
+  async getTrigger(triggerId: string) {
+    return this.request(`/api/task-runner/triggers/${encodeURIComponent(triggerId)}`);
+  }
+
+  async createTrigger(body: {
+    name: string;
+    description?: string;
+    enabled?: boolean;
+    condition_type: string;
+    condition_config?: Record<string, unknown>;
+    debounce_seconds?: number;
+    kdag_job_request: Record<string, unknown>;
+    created_by_session_id?: string;
+  }) {
+    return this.request('/api/task-runner/triggers', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  async updateTrigger(triggerId: string, body: Record<string, unknown>) {
+    return this.request(`/api/task-runner/triggers/${encodeURIComponent(triggerId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    });
+  }
+
+  async deleteTrigger(triggerId: string) {
+    return this.request(`/api/task-runner/triggers/${encodeURIComponent(triggerId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async evaluateTrigger(triggerId: string) {
+    return this.request(`/api/task-runner/triggers/${encodeURIComponent(triggerId)}/evaluate`, {
+      method: 'POST',
+    });
+  }
+
+  async listConditionTypes() {
+    return this.request('/api/task-runner/condition-types');
   }
 }

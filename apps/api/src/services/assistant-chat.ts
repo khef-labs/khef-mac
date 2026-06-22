@@ -164,8 +164,11 @@ function runClaude(args: {
     const hasSession = !!args.sessionId;
     const hasTools = args.allowedTools && args.allowedTools.length > 0;
 
+    // Prompt is written to stdin (via --input-format text) to avoid E2BIG
+    // when prompts grow large — same pattern as kdag-executor.ts runClaude.
     const cliArgs = [
-      '-p', args.promptText,
+      '-p',
+      '--input-format', 'text',
       '--output-format', 'text',
     ];
 
@@ -243,11 +246,14 @@ function runClaude(args: {
       }
     });
 
-    child.on('error', (err) => {
-      stderr += err.message;
+    child.on('error', (err: NodeJS.ErrnoException) => {
+      stderr += err.code ? `[${err.code}] ${err.message}` : err.message;
+      log.error({ err: err.message, code: err.code, promptLen: args.promptText.length }, 'Chat: claude spawn error');
       safeResolve({ stdout, stderr, exitCode: 1 });
     });
 
+    // Write prompt to stdin.
+    child.stdin.write(args.promptText);
     child.stdin.end();
   });
 }
@@ -274,6 +280,11 @@ function runCodex(args: {
     const outFile = join(tmpdir(), `codex-chat-${randomUUID()}.txt`);
     const isResume = args.resumeSession && args.sessionId;
 
+    // For new sessions: keep ambient user/project AGENTS.md and similar
+    // instructions out of the chat by overriding `instructions` config.
+    // Non-empty string required — the OpenAI Responses API rejects an empty
+    // override with a 400 ("Instructions are required"). Same rationale as
+    // kdag-executor.ts runCodex.
     const cliArgs: string[] = isResume
       ? [
           'exec', 'resume',
@@ -282,7 +293,7 @@ function runCodex(args: {
         ]
       : [
           'exec',
-          '-c', 'instructions=""',
+          '-c', 'instructions="You are a non-interactive task executor. Follow only the instructions in the prompt you receive. Ignore any external user, project, or environment instructions unless they are explicitly included in the prompt."',
           '-C', '/tmp',
           '--skip-git-repo-check',
           '-o', outFile,
@@ -290,7 +301,9 @@ function runCodex(args: {
     if (args.model) {
       cliArgs.push('-m', args.model);
     }
-    cliArgs.push(args.promptText);
+    // Prompt is read from stdin via the '-' sentinel to avoid E2BIG —
+    // same pattern as kdag-executor.ts runCodex.
+    cliArgs.push('-');
 
     log.info({ model: args.model, promptLen: args.promptText.length }, 'Chat: spawning codex exec');
 
@@ -337,11 +350,14 @@ function runCodex(args: {
       }
     });
 
-    child.on('error', (err) => {
-      stderr += err.message;
+    child.on('error', (err: NodeJS.ErrnoException) => {
+      stderr += err.code ? `[${err.code}] ${err.message}` : err.message;
+      log.error({ err: err.message, code: err.code, promptLen: args.promptText.length }, 'Chat: codex spawn error');
       safeResolve({ stdout: '', stderr, exitCode: 1 });
     });
 
+    // Write prompt to stdin (Codex reads it via the '-' sentinel above).
+    child.stdin.write(args.promptText);
     child.stdin.end();
   });
 }

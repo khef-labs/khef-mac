@@ -12,8 +12,7 @@ import { fsDelete } from '../../lib/api'
 import { loadStore, saveStore } from '../../lib/store'
 import { LoadingMessage, useToast } from '../../components/ui'
 import { FolderPicker } from '../../components/folder-picker/FolderPicker'
-import { isDesktopApp } from '../../lib/settings'
-import { Star, ChevronLeft, ChevronRight, FolderOpen, FolderTree, Copy, Trash2, ImagePlus, FolderInput, Clock, X } from 'lucide-preact'
+import { Star, ChevronLeft, ChevronRight, FolderOpen, FolderTree, Copy, Trash2, ImagePlus, FolderInput, Clock, X, ZoomIn, ZoomOut, Maximize } from 'lucide-preact'
 import clsx from 'clsx'
 import styles from './ImageBrowserPage.module.css'
 
@@ -68,7 +67,100 @@ export function ImageBrowserPage() {
   const filmstripRef = useRef<HTMLDivElement | null>(null)
   const { showToast } = useToast()
 
+  // --- zoom & pan (single view, transient — resets per image) ---
+  const ZOOM_MIN = 0.25
+  const ZOOM_MAX = 8
+  const ZOOM_STEP = 1.15
+  const [zoom, setZoom] = useState(1)
+  const [pan, setPan] = useState({ x: 0, y: 0 })
+  const [panning, setPanning] = useState(false)
+  const canvasRef = useRef<HTMLDivElement | null>(null)
+  const panStart = useRef({ x: 0, y: 0, px: 0, py: 0 })
+
   const current: ListedImage | null = images[selectedIdx] ?? null
+
+  const clampZoom = useCallback((z: number) => Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, z)), [])
+
+  const resetZoom = useCallback(() => {
+    setZoom(1)
+    setPan({ x: 0, y: 0 })
+  }, [])
+
+  // Reset zoom/pan whenever the displayed image or the view mode changes
+  useEffect(() => { resetZoom() }, [current?.path, view, resetZoom])
+
+  // Zoom toward a focal point (canvas-relative px). Keeps the point under
+  // the cursor anchored as the scale changes.
+  const zoomAt = useCallback((nextZoomRaw: number, focalX?: number, focalY?: number) => {
+    setZoom((prevZoom) => {
+      const nextZoom = clampZoom(nextZoomRaw)
+      if (nextZoom === prevZoom) return prevZoom
+      const rect = canvasRef.current?.getBoundingClientRect()
+      if (rect && focalX != null && focalY != null) {
+        // Point relative to canvas center, where the transform origin sits.
+        const cx = focalX - rect.width / 2
+        const cy = focalY - rect.height / 2
+        setPan((prevPan) => {
+          const ratio = nextZoom / prevZoom
+          return { x: cx - (cx - prevPan.x) * ratio, y: cy - (cy - prevPan.y) * ratio }
+        })
+      } else if (nextZoom === 1) {
+        setPan({ x: 0, y: 0 })
+      }
+      return nextZoom
+    })
+  }, [clampZoom])
+
+  const zoomIn = useCallback(() => zoomAt(zoom * ZOOM_STEP), [zoom, zoomAt])
+  const zoomOut = useCallback(() => zoomAt(zoom / ZOOM_STEP), [zoom, zoomAt])
+
+  function handleWheel(e: WheelEvent) {
+    if (!current) return
+    e.preventDefault()
+    const rect = canvasRef.current?.getBoundingClientRect()
+    const fx = rect ? e.clientX - rect.left : undefined
+    const fy = rect ? e.clientY - rect.top : undefined
+    // Scale the zoom by the actual wheel magnitude so a gentle trackpad
+    // scroll nudges slowly instead of jumping a full step per event.
+    // Cap per-event delta so a big mouse-wheel notch can't overshoot.
+    const WHEEL_SENSITIVITY = 0.0015
+    const delta = Math.max(-0.25, Math.min(0.25, -e.deltaY * WHEEL_SENSITIVITY))
+    zoomAt(zoom * (1 + delta), fx, fy)
+  }
+
+  function handlePanDown(e: MouseEvent) {
+    if (zoom <= 1 || e.button !== 0) return
+    // Don't start a pan when grabbing a control (nav arrows, zoom buttons).
+    if (e.target instanceof Element && e.target.closest('button')) return
+    e.preventDefault()
+    setPanning(true)
+    panStart.current = { x: e.clientX, y: e.clientY, px: pan.x, py: pan.y }
+    function onMove(ev: MouseEvent) {
+      setPan({
+        x: panStart.current.px + (ev.clientX - panStart.current.x),
+        y: panStart.current.py + (ev.clientY - panStart.current.y),
+      })
+    }
+    function onUp() {
+      document.removeEventListener('mousemove', onMove)
+      document.removeEventListener('mouseup', onUp)
+      setPanning(false)
+    }
+    document.addEventListener('mousemove', onMove)
+    document.addEventListener('mouseup', onUp)
+  }
+
+  function handleCanvasDoubleClick(e: MouseEvent) {
+    if (!current) return
+    if (zoom === 1) {
+      const rect = canvasRef.current?.getBoundingClientRect()
+      const fx = rect ? e.clientX - rect.left : undefined
+      const fy = rect ? e.clientY - rect.top : undefined
+      zoomAt(2, fx, fy)
+    } else {
+      resetZoom()
+    }
+  }
 
   // Persist preferences whenever they change
   useEffect(() => {
@@ -137,11 +229,14 @@ export function ImageBrowserPage() {
       else if (k === 'm') setMetaOpen((v) => !v)
       else if (k === 'g') setView('grid')
       else if (k === 's') setView('single')
+      else if (view === 'single' && (e.key === '+' || e.key === '=')) { e.preventDefault(); zoomIn() }
+      else if (view === 'single' && (e.key === '-' || e.key === '_')) { e.preventDefault(); zoomOut() }
+      else if (view === 'single' && e.key === '0') { e.preventDefault(); resetZoom() }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [images, selectedIdx, pickerOpen])
+  }, [images, selectedIdx, pickerOpen, view, zoomIn, zoomOut, resetZoom])
 
   // --- favorites (per-image) ---
 
@@ -305,7 +400,6 @@ export function ImageBrowserPage() {
   // --- render ---
 
   const wrapperStyle: any = { '--kpic-sidebar': `${sidebarWidth}px` }
-  if (isDesktopApp()) wrapperStyle['--ib-bottom'] = '0px'
 
   return (
     <div class={styles.wrapper} style={wrapperStyle} data-testid="image-browser-page">
@@ -446,7 +540,8 @@ export function ImageBrowserPage() {
             <span class={styles.kbd}>←</span><span class={styles.kbd}>→</span> nav &nbsp;·&nbsp;
             <span class={styles.kbd}>F</span> fav &nbsp;·&nbsp;
             <span class={styles.kbd}>M</span> meta &nbsp;·&nbsp;
-            <span class={styles.kbd}>G</span>/<span class={styles.kbd}>S</span> view
+            <span class={styles.kbd}>G</span>/<span class={styles.kbd}>S</span> view &nbsp;·&nbsp;
+            <span class={styles.kbd}>+</span><span class={styles.kbd}>−</span><span class={styles.kbd}>0</span> zoom
           </span>
         </div>
 
@@ -488,17 +583,47 @@ export function ImageBrowserPage() {
             </div>
           ) : (
             <div class={styles.single} data-testid="image-browser--single">
-              <div class={styles.canvas}>
+              <div
+                class={clsx(styles.canvas, zoom > 1 && styles.zoomed, panning && styles.panning)}
+                ref={canvasRef}
+                onWheel={handleWheel}
+                onMouseDown={handlePanDown}
+                onDblClick={handleCanvasDoubleClick}
+                data-testid="image-browser--canvas"
+              >
                 {images.length > 1 && (
                   <button class={clsx(styles.navArrow, styles.navPrev)} onClick={() => setSelectedIdx((i) => (i - 1 + images.length) % images.length)} title="Previous (←)">
                     <ChevronLeft size={20} />
                   </button>
                 )}
-                {current && <img src={imageBrowserFileUrl(current.path)} alt={current.name} />}
+                {current && (
+                  <img
+                    src={imageBrowserFileUrl(current.path)}
+                    alt={current.name}
+                    draggable={false}
+                    style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}
+                  />
+                )}
                 {images.length > 1 && (
                   <button class={clsx(styles.navArrow, styles.navNext)} onClick={() => setSelectedIdx((i) => (i + 1) % images.length)} title="Next (→)">
                     <ChevronRight size={20} />
                   </button>
+                )}
+                {current && (
+                  <div class={styles.zoomControls} data-testid="image-browser--zoom-controls">
+                    <button onClick={zoomOut} disabled={zoom <= ZOOM_MIN} title="Zoom out (-)" aria-label="Zoom out">
+                      <ZoomOut size={15} />
+                    </button>
+                    <button class={styles.zoomLevel} onClick={resetZoom} title="Reset zoom (0)" aria-label="Reset zoom">
+                      {Math.round(zoom * 100)}%
+                    </button>
+                    <button onClick={zoomIn} disabled={zoom >= ZOOM_MAX} title="Zoom in (+)" aria-label="Zoom in">
+                      <ZoomIn size={15} />
+                    </button>
+                    <button onClick={resetZoom} disabled={zoom === 1 && pan.x === 0 && pan.y === 0} title="Fit (0)" aria-label="Fit to screen">
+                      <Maximize size={15} />
+                    </button>
+                  </div>
                 )}
               </div>
               <div class={styles.filmstrip} ref={filmstripRef}>

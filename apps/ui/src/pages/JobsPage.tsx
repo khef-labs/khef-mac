@@ -9,6 +9,7 @@ import {
   cancelKdagJob,
   deleteKdagJob,
   bulkDeleteKdagJobs,
+  bulkDeleteKdagJobsByFilter,
 } from '../lib/api'
 import { formatRelativeTime } from '../lib/format'
 import type {
@@ -70,6 +71,10 @@ export function JobsPage() {
   // Delete confirm
   const [deleteTarget, setDeleteTarget] = useState<KdagJob | null>(null)
   const [bulkDeleteIds, setBulkDeleteIds] = useState<string[] | null>(null)
+  // When true, "Delete selected" deletes every job matching current filters
+  // (not just visible page). Set by the "Select all N matching" affordance.
+  const [allMatchingMode, setAllMatchingMode] = useState(false)
+  const [bulkDeleteAllMatching, setBulkDeleteAllMatching] = useState(false)
 
   // Selection
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
@@ -217,6 +222,30 @@ export function JobsPage() {
   }
 
   const handleBulkDelete = useCallback(async () => {
+    if (bulkDeleteAllMatching) {
+      try {
+        // Server requires at least one filter. If user hasn't picked any status
+        // pills, send the full set of selectable statuses so the endpoint
+        // resolves to "every non-active job" rather than 400ing.
+        const effectiveStatus =
+          statusFilter.length > 0
+            ? statusFilter.join(',')
+            : 'completed,failed,canceled,pending'
+        await bulkDeleteKdagJobsByFilter({
+          status: effectiveStatus,
+          definition_key: definitionFilter.length > 0 ? definitionFilter.join(',') : undefined,
+        })
+        setSelectedIds(new Set())
+        setAllMatchingMode(false)
+        fetchJobs()
+      } catch {
+        setError('Failed to delete matching jobs')
+      } finally {
+        setBulkDeleteAllMatching(false)
+        setBulkDeleteIds(null)
+      }
+      return
+    }
     if (!bulkDeleteIds || bulkDeleteIds.length === 0) return
     try {
       await bulkDeleteKdagJobs(bulkDeleteIds)
@@ -227,11 +256,12 @@ export function JobsPage() {
     } finally {
       setBulkDeleteIds(null)
     }
-  }, [bulkDeleteIds, fetchJobs])
+  }, [bulkDeleteIds, bulkDeleteAllMatching, statusFilter, definitionFilter, fetchJobs])
 
   // Clear selections on filter/page change
   useEffect(() => {
     setSelectedIds(new Set())
+    setAllMatchingMode(false)
   }, [statusFilter, definitionFilter, jobSort, page])
 
   const selectableJobs = jobs.filter((j) => {
@@ -242,6 +272,7 @@ export function JobsPage() {
   const selectedCount = selectedIds.size
 
   const toggleSelection = (jobId: string) => {
+    if (allMatchingMode) setAllMatchingMode(false)
     setSelectedIds((prev) => {
       const next = new Set(prev)
       if (next.has(jobId)) next.delete(jobId)
@@ -251,6 +282,7 @@ export function JobsPage() {
   }
 
   const toggleSelectAll = () => {
+    if (allMatchingMode) setAllMatchingMode(false)
     setSelectedIds((prev) => {
       const next = new Set(prev)
       if (allSelectableSelected) {
@@ -382,13 +414,49 @@ export function JobsPage() {
 
       {error && <div class={styles.error}>{error}</div>}
 
-      {selectedCount > 0 && (
+      {(selectedCount > 0 || allMatchingMode) && (
         <div class={styles.selectionBar}>
-          <span>{selectedCount} selected</span>
+          <div class={styles.selectionBarLeft}>
+            {allMatchingMode ? (
+              <>
+                <span>All {totalCount} job{totalCount === 1 ? '' : 's'} matching filters selected.</span>
+                <button
+                  type="button"
+                  class={styles.selectionLink}
+                  onClick={() => {
+                    setAllMatchingMode(false)
+                    setSelectedIds(new Set())
+                  }}
+                >
+                  Clear selection
+                </button>
+              </>
+            ) : (
+              <>
+                <span>{selectedCount} selected.</span>
+                {allSelectableSelected && totalCount > selectableJobs.length && (
+                  <button
+                    type="button"
+                    class={styles.selectionLink}
+                    onClick={() => setAllMatchingMode(true)}
+                  >
+                    Select all {totalCount} jobs matching filters
+                  </button>
+                )}
+              </>
+            )}
+          </div>
           <button
             type="button"
             class={styles.selectionDeleteBtn}
-            onClick={() => setBulkDeleteIds(Array.from(selectedIds))}
+            onClick={() => {
+              if (allMatchingMode) {
+                setBulkDeleteAllMatching(true)
+                setBulkDeleteIds([])
+              } else {
+                setBulkDeleteIds(Array.from(selectedIds))
+              }
+            }}
           >
             <Trash2 size={14} />
             Delete selected
@@ -575,11 +643,18 @@ export function JobsPage() {
       )}
       {bulkDeleteIds && (
         <ConfirmModal
-          title="Delete selected jobs"
-          message={`Delete ${bulkDeleteIds.length} selected job${bulkDeleteIds.length === 1 ? '' : 's'}? This will remove all runs, inputs, and outputs. Jobs with active runs will be skipped.`}
-          confirmLabel="Delete Selected"
+          title={bulkDeleteAllMatching ? 'Delete all matching jobs' : 'Delete selected jobs'}
+          message={
+            bulkDeleteAllMatching
+              ? `Delete all ${totalCount} job${totalCount === 1 ? '' : 's'} matching the current filters? This will remove all runs, inputs, and outputs. Jobs with active runs will be skipped.`
+              : `Delete ${bulkDeleteIds.length} selected job${bulkDeleteIds.length === 1 ? '' : 's'}? This will remove all runs, inputs, and outputs. Jobs with active runs will be skipped.`
+          }
+          confirmLabel={bulkDeleteAllMatching ? 'Delete Matching' : 'Delete Selected'}
           onConfirm={handleBulkDelete}
-          onCancel={() => setBulkDeleteIds(null)}
+          onCancel={() => {
+            setBulkDeleteIds(null)
+            setBulkDeleteAllMatching(false)
+          }}
         />
       )}
     </div>

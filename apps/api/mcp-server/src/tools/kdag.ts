@@ -3,8 +3,48 @@ import type { KhefClient } from "../clients/khef-client.js";
 import type { DbClient } from "../clients/db-client.js";
 import type { ToolResult } from "../types.js";
 import { formatJobDefinitions, formatJobDefinition, formatJobList, formatJob, formatStep, formatDefinitionSnapshots, formatDefinitionSnapshot, formatInputTypes } from "../formatters/kdag.js";
+import { resolveCurrentSession } from "../lib/current-session.js";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Resolve a notify_session_id arg from create_kdag_job / run_kdag_job into
+ * the file UUID that kdag.jobs.notify_live_session_id stores.
+ *
+ *   'me'      → resolveCurrentSession(client).session.session_id (file UUID).
+ *               Returns null and logs a warning if resolution fails so the
+ *               job create/run is not blocked by a self-resolve miss.
+ *   <uuid>    → assumed to be the file UUID. Returns as-is.
+ *   undefined → returns undefined (caller leaves the field untouched).
+ */
+async function resolveNotifySessionIdArg(
+  raw: unknown,
+  client: KhefClient,
+): Promise<string | null | undefined> {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'string') return undefined;
+  const s = raw.trim();
+  if (!s) return undefined;
+  if (s === 'me') {
+    try {
+      const { session } = await resolveCurrentSession(client);
+      const fileUuid = session?.session_id ?? null;
+      if (!fileUuid) {
+        console.warn('[create_kdag_job/run_kdag_job] notify_session_id="me" resolved a session with no session_id field');
+        return null;
+      }
+      return fileUuid;
+    } catch (err: any) {
+      console.warn('[create_kdag_job/run_kdag_job] notify_session_id="me" resolve failed:', err?.message ?? String(err));
+      return null;
+    }
+  }
+  if (UUID_RE.test(s)) return s;
+  console.warn(`[create_kdag_job/run_kdag_job] notify_session_id is not "me" and not a valid UUID: ${s}`);
+  return null;
+}
 
 function parseMaybeJsonArray(value: unknown, fieldName: string): unknown {
   if (typeof value !== "string") {
@@ -223,7 +263,7 @@ export const tools: Tool[] = [
   {
   name: "create_kdag_job",
   description:
-    "Create a new kdag job for a pipeline definition. Provide the definition key, optional assistant handle, and input values (map of input_type to content). Does not start execution — call run_kdag_job to begin.",
+    "Create a new kdag job for a pipeline definition. Provide the definition key, optional assistant handle, and input values (map of input_type to content). Does not start execution — call run_kdag_job to begin. Set notify_session_id: 'me' to receive a live message in your inbox when this job completes; set notify_os_banner: true to also request a native OS banner.",
   inputSchema: {
     type: "object",
     properties: {
@@ -243,6 +283,14 @@ export const tools: Tool[] = [
       project_id: {
         type: "string",
         description: "Optional project handle, name, or UUID to associate the job with",
+      },
+      notify_session_id: {
+        type: "string",
+        description: "When set, send a live message to this session's inbox on completion. Accepts 'me' (resolves to the calling session) or a literal session file UUID (the value shown in list_active_sessions — NOT the DB UUID). Skip the param to leave the job silent.",
+      },
+      notify_os_banner: {
+        type: "boolean",
+        description: "When true, post a server-side native OS banner when the job completes or fails. Also requires the global notifications.desktop.os_banner setting.",
       },
     },
     required: ["definition_key"],
@@ -283,6 +331,14 @@ export const tools: Tool[] = [
       queue: {
         type: "boolean",
         description: "If true (default), queue the job when another is running. If false, return an error instead.",
+      },
+      notify_session_id: {
+        type: "string",
+        description: "When set, (re)set the live-message target on this job before running. Accepts 'me' (resolves to the calling session) or a literal session file UUID. The job's previous notify target is overwritten. Rejected with 409 if the job's latest run is already completed.",
+      },
+      notify_os_banner: {
+        type: "boolean",
+        description: "When set, (re)set whether this job posts a server-side native OS banner on completion/failure before running.",
       },
     },
     required: ["job_id"],
@@ -618,11 +674,14 @@ export async function handleTool(
     }
 
     case "create_kdag_job": {
+      const notifyLiveSessionId = await resolveNotifySessionIdArg(args.notify_session_id, client);
       const result = await client.createKdagJob({
         definition_key: args.definition_key as string,
         assistant_handle: args.assistant_handle as string | undefined,
         inputs: args.inputs as Record<string, string> | undefined,
         project_id: args.project_id as string | undefined,
+        ...(notifyLiveSessionId !== undefined && { notify_live_session_id: notifyLiveSessionId }),
+        ...(args.notify_os_banner !== undefined && { notify_os_banner: args.notify_os_banner as boolean }),
       });
       return {
         content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
@@ -630,6 +689,7 @@ export async function handleTool(
     }
 
     case "run_kdag_job": {
+      const notifyLiveSessionId = await resolveNotifySessionIdArg(args.notify_session_id, client);
       const result = await client.runKdagJob(
         args.job_id as string,
         {
@@ -639,6 +699,8 @@ export async function handleTool(
           step_timeout_ms: args.step_timeout_ms as number | undefined,
           batch_delay_ms: args.batch_delay_ms as number | undefined,
           queue: args.queue as boolean | undefined,
+          ...(notifyLiveSessionId !== undefined && { notify_live_session_id: notifyLiveSessionId }),
+          ...(args.notify_os_banner !== undefined && { notify_os_banner: args.notify_os_banner as boolean }),
         },
       );
       return {

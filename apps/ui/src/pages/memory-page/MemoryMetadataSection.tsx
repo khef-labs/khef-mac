@@ -1,14 +1,12 @@
-import { Pencil, Copy, Check, Trash2, ChevronDown, RotateCcw, ExternalLink, RefreshCw, History, Unlink, Repeat, Layers } from 'lucide-preact'
-import { useState } from 'preact/hooks'
+import { Pencil, Copy, Check, Trash2, ChevronDown, RotateCcw, ExternalLink, RefreshCw, History, Unlink, Repeat, Layers, Upload } from 'lucide-preact'
+import { useState, useMemo } from 'preact/hooks'
 import clsx from 'clsx'
-import { TypeBadge, StatusBadge, TagBadge, TagInput } from '../../components/ui'
+import { TypeBadge, StatusBadge, TagBadge, TagInput, ConfirmModal } from '../../components/ui'
 import { TOP_LEVEL_TYPES, getTypeLabel } from '../../lib/memoryTypes'
 import {
-  getDiagramTheme,
   getDiagramScale,
   getImageQuality,
   getDisplaySize,
-  type DiagramTheme,
   type DiagramScale,
   type ImageQuality,
 } from '../../lib/exportPreferences'
@@ -16,7 +14,7 @@ import { getSettings } from '../../lib/settings'
 import { setEditorDeepLink } from '../../lib/editorDeepLink'
 import { formatDate, getExternalSource, isGoogleDocType, STATUS_FALLBACK } from './lib'
 
-const SYNC_TO_DISK_TYPES = new Set<string>(['assistant-rule', 'commands', 'context', 'pattern'])
+const SYNC_ELIGIBLE_TYPES = new Set<string>(['assistant-rule', 'commands', 'context', 'pattern'])
 import type { useMemoryMetadataEditor } from './useMemoryMetadataEditor'
 import type { useMemoryContentEditor } from './useMemoryContentEditor'
 import type { Memory, MemoryType, Project } from '../../types'
@@ -63,6 +61,14 @@ export function MemoryMetadataSection({
   onOpenManageSnapshots,
 }: Props) {
   const [copiedSeedPath, setCopiedSeedPath] = useState(false)
+  const [showPushConfirm, setShowPushConfirm] = useState(false)
+  const projectLabel = (p: Project) => p.display_name || p.name || p.handle
+  const sortedProjects = useMemo(
+    () => [...projects].sort((a, b) =>
+      projectLabel(a).localeCompare(projectLabel(b), undefined, { sensitivity: 'base' })
+    ),
+    [projects]
+  )
   const seedPath = memory.metadata?.['seed-path'] || null
   const seedRoot = projects.find((p) => p.handle === 'khef')?.path || undefined
   const isSeeded = seedPath !== null
@@ -88,6 +94,7 @@ export function MemoryMetadataSection({
   }
 
   return (
+    <>
     <div class={styles.sectionWrapper} data-testid="memory-page--metadata-section">
       <div class={styles.sectionHeader}>
         {meta.isEditingMetadata ? (
@@ -232,14 +239,24 @@ export function MemoryMetadataSection({
                     : getExternalSource(memory.metadata)!.id || getExternalSource(memory.metadata)!.type || 'External'}
                 </a>
                 {isGoogleDocType(memory) && (
-                  <button
-                    class={styles.syncButtonInline}
-                    onClick={() => meta.handleSyncExternal('snapshot')}
-                    disabled={meta.isSyncingExternal || isViewingHistoricalSnapshot}
-                    title="Snapshot and sync from source"
-                  >
-                    <RefreshCw size={12} class={meta.isSyncingExternal ? styles.spinning : ''} />
-                  </button>
+                  <>
+                    <button
+                      class={styles.syncButtonInline}
+                      onClick={() => meta.handleSyncExternal('snapshot')}
+                      disabled={meta.isSyncingExternal || isViewingHistoricalSnapshot}
+                      title="Pull: snapshot and sync from Google Doc"
+                    >
+                      <RefreshCw size={12} class={meta.isSyncingExternal ? styles.spinning : ''} />
+                    </button>
+                    <button
+                      class={styles.syncButtonInline}
+                      onClick={() => setShowPushConfirm(true)}
+                      disabled={meta.isPushingExternal || isViewingHistoricalSnapshot}
+                      title="Push: overwrite Google Doc with memory content"
+                    >
+                      <Upload size={12} class={meta.isPushingExternal ? styles.spinning : ''} />
+                    </button>
+                  </>
                 )}
               </span>
             </div>
@@ -285,8 +302,8 @@ export function MemoryMetadataSection({
                   {projects.length === 0 && memory?.project_id && (
                     <option value={memory.project_id}>{meta.resolveProjectLabel(memory.project_id)}</option>
                   )}
-                  {projects.map((item) => (
-                    <option key={item.id} value={item.id}>{item.display_name || item.name || item.handle}</option>
+                  {sortedProjects.map((item) => (
+                    <option key={item.id} value={item.id}>{projectLabel(item)}</option>
                   ))}
                 </select>
               ) : meta.resolveProjectLabel(memory.project_id)}
@@ -386,28 +403,74 @@ export function MemoryMetadataSection({
               ) : <StatusBadge status={memory.status} />}
             </div>
           </div>
-          {SYNC_TO_DISK_TYPES.has(meta.effectiveEditType) && (
-            <div class={styles.metaTableRow}>
-              <div class={styles.metaTableLabel}>Sync to Disk</div>
-              <div class={styles.metaTableValue}>
-                {meta.isEditingMetadata ? (
-                  <label class={styles.metaCheckboxLabel}>
-                    <input
-                      type="checkbox"
-                      checked={meta.editSyncToDisk}
-                      onChange={(e) => meta.setEditSyncToDisk((e.target as HTMLInputElement).checked)}
-                    />
-                    <span class={styles.metaCheckboxHint}>
-                      {meta.editSyncToDisk
-                        ? 'Auto-imported into CLAUDE.md on sync'
-                        : 'Excluded from CLAUDE.md (still searchable)'}
-                    </span>
-                  </label>
-                ) : (
-                  <>{memory.metadata?.['sync_to_disk'] === 'false' ? 'Excluded' : 'Auto-imported'}</>
-                )}
+          {SYNC_ELIGIBLE_TYPES.has(meta.effectiveEditType) && (
+            <>
+              <div class={styles.metaTableRow}>
+                <div class={styles.metaTableLabel}>Sync to Claude</div>
+                <div class={styles.metaTableValue}>
+                  {meta.isEditingMetadata ? (
+                    <label class={styles.metaCheckboxLabel}>
+                      <input
+                        type="checkbox"
+                        checked={meta.editSyncToClaude}
+                        onChange={(e) => meta.setEditSyncToClaude((e.target as HTMLInputElement).checked)}
+                      />
+                      <span class={styles.metaCheckboxHint}>
+                        {meta.editSyncToClaude
+                          ? 'Auto-imported into CLAUDE.md on sync'
+                          : 'Excluded from CLAUDE.md (still searchable)'}
+                      </span>
+                    </label>
+                  ) : (
+                    <>{memory.metadata?.['sync_to_claude'] === 'false' ? 'Excluded' : 'Auto-imported'}</>
+                  )}
+                </div>
               </div>
-            </div>
+              <div class={styles.metaTableRow}>
+                <div class={styles.metaTableLabel}>Sync to Codex</div>
+                <div class={styles.metaTableValue}>
+                  {meta.isEditingMetadata ? (
+                    <label class={styles.metaCheckboxLabel}>
+                      <input
+                        type="checkbox"
+                        checked={meta.editSyncToCodex}
+                        onChange={(e) => meta.setEditSyncToCodex((e.target as HTMLInputElement).checked)}
+                      />
+                      <span class={styles.metaCheckboxHint}>
+                        {meta.editSyncToCodex
+                          ? 'Inlined into AGENTS.md on sync'
+                          : 'Not inlined into AGENTS.md'}
+                      </span>
+                    </label>
+                  ) : (
+                    <>{memory.metadata?.['sync_to_codex'] === 'true' ? 'Inlined' : 'Not inlined'}</>
+                  )}
+                </div>
+              </div>
+              <div class={styles.metaTableRow}>
+                <div class={styles.metaTableLabel}>Visibility</div>
+                <div class={styles.metaTableValue}>
+                  {meta.isEditingMetadata ? (
+                    <label class={styles.metaCheckboxLabel}>
+                      <select
+                        value={meta.editVisibility}
+                        onChange={(e) => meta.setEditVisibility((e.target as HTMLSelectElement).value as 'public' | 'private')}
+                      >
+                        <option value="private">Private</option>
+                        <option value="public">Public</option>
+                      </select>
+                      <span class={styles.metaCheckboxHint}>
+                        {meta.editVisibility === 'public'
+                          ? 'Shipped to public repos (e.g. khef-mac)'
+                          : 'Personal-only; excluded from public publish'}
+                      </span>
+                    </label>
+                  ) : (
+                    <>{memory.metadata?.['visibility'] === 'public' ? 'Public' : 'Private'}</>
+                  )}
+                </div>
+              </div>
+            </>
           )}
           {(meta.isEditingMetadata || (memory.tags && memory.tags.length > 0)) && (
             <div class={styles.metaTableRow}>
@@ -435,24 +498,6 @@ export function MemoryMetadataSection({
                   onChange={(e) => meta.setEditMaxWidth((e.target as HTMLInputElement).value)}
                   placeholder={String(getSettings().diagram.defaultMaxWidth)} min="100" max="4000" step="50" style={{ width: '100px' }} />
               ) : <>{memory.metadata?.['svg-max-width'] ? `${memory.metadata['svg-max-width']}px` : `${getSettings().diagram.defaultMaxWidth}px`}</>}
-            </div>
-          </div>
-          <div class={styles.metaTableRow}>
-            <div class={styles.metaTableLabel}>Theme</div>
-            <div class={styles.metaTableValue}>
-              {meta.isEditingMetadata ? (
-                <select class={styles.metaTableSelect} value={meta.editDiagramTheme}
-                  onChange={(e) => meta.setEditDiagramTheme((e.target as HTMLSelectElement).value as DiagramTheme | '')}>
-                  <option value="">Use global setting</option>
-                  <option value="neutral">Neutral</option>
-                  <option value="light">Light</option>
-                  <option value="dark">Dark</option>
-                  <option value="forest">Forest</option>
-                  <option value="ocean">Ocean</option>
-                </select>
-              ) : <>{memory.metadata?.['export-image-theme']
-                ? memory.metadata['export-image-theme'].charAt(0).toUpperCase() + memory.metadata['export-image-theme'].slice(1)
-                : getDiagramTheme().charAt(0).toUpperCase() + getDiagramTheme().slice(1)}</>}
             </div>
           </div>
           <div class={styles.metaTableRow}>
@@ -611,11 +656,15 @@ export function MemoryMetadataSection({
                     {isGoogleDocType(memory) && (
                       <>
                         <button class={styles.syncButton} onClick={() => meta.handleSyncExternal('update')}
-                          disabled={meta.isSyncingExternal || isViewingHistoricalSnapshot} title="Refresh from external source">
+                          disabled={meta.isSyncingExternal || isViewingHistoricalSnapshot} title="Pull: refresh from Google Doc">
                           <RefreshCw size={14} class={meta.isSyncingExternal ? styles.spinning : ''} />
                         </button>
                         <button class={styles.syncSnapshotButton} onClick={() => meta.handleSyncExternal('snapshot')}
-                          disabled={meta.isSyncingExternal || isViewingHistoricalSnapshot} title="Snapshot before syncing"><History size={14} /></button>
+                          disabled={meta.isSyncingExternal || isViewingHistoricalSnapshot} title="Pull: snapshot before syncing"><History size={14} /></button>
+                        <button class={styles.syncButton} onClick={() => setShowPushConfirm(true)}
+                          disabled={meta.isPushingExternal || isViewingHistoricalSnapshot} title="Push: overwrite Google Doc with memory content">
+                          <Upload size={14} class={meta.isPushingExternal ? styles.spinning : ''} />
+                        </button>
                         <button class={styles.unlinkButton} onClick={meta.handleUnlinkExternal}
                           disabled={meta.isSyncingExternal || isViewingHistoricalSnapshot} title="Unlink from external source"><Unlink size={14} /></button>
                         <button class={styles.cloneButton} onClick={meta.handleCloneMemory}
@@ -666,5 +715,19 @@ export function MemoryMetadataSection({
         </div>
       )}
     </div>
+    {showPushConfirm && (
+      <ConfirmModal
+        title="Push to Google Doc?"
+        message={`This will overwrite the linked Google Doc with the current memory content. Any edits made in Google Docs since the last pull will be lost.`}
+        confirmLabel={meta.isPushingExternal ? 'Pushing...' : 'Push'}
+        variant="danger"
+        onConfirm={() => {
+          setShowPushConfirm(false)
+          meta.handlePushToExternal()
+        }}
+        onCancel={() => setShowPushConfirm(false)}
+      />
+    )}
+    </>
   )
 }

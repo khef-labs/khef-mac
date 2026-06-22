@@ -50,6 +50,7 @@ import * as googleTools from "./tools/google.js";
 import * as logTools from "./tools/logs.js";
 import * as sessionTeamTools from "./tools/session-teams.js";
 import * as notificationTools from "./tools/notifications.js";
+import * as taskRunnerTools from "./tools/task-runner.js";
 
 // Environment configuration
 const API_URL = process.env.KHEF_API_URL || "http://localhost:3201";
@@ -128,6 +129,7 @@ const toolModules = [
   logTools,
   sessionTeamTools,
   notificationTools,
+  taskRunnerTools,
 ];
 
 function collectAllTools() {

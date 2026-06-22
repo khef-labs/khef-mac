@@ -73,7 +73,7 @@ export default async function agentQuestionRoutes(fastify: FastifyInstance) {
     reply: FastifyReply,
   ) => {
     const result = await getQuestionWithAnswer(request.params.id);
-    if (!result) return reply.status(404).send({ error: 'question not found or expired' });
+    if (!result) return reply.status(404).send({ error: 'question not found' });
     return result;
   });
 
@@ -86,7 +86,7 @@ export default async function agentQuestionRoutes(fastify: FastifyInstance) {
       return reply.status(201).send({ answer });
     } catch (err) {
       if (err instanceof ValidationError) {
-        const status = err.message === 'question not found or expired' ? 404 : 400;
+        const status = err.message === 'question not found' ? 404 : 400;
         return reply.status(status).send({ error: err.message });
       }
       throw err;
@@ -100,7 +100,7 @@ export default async function agentQuestionRoutes(fastify: FastifyInstance) {
     const ok = await cancelQuestion(request.params.id);
     if (!ok) {
       const existing = await getQuestion(request.params.id);
-      if (!existing) return reply.status(404).send({ error: 'question not found or expired' });
+      if (!existing) return reply.status(404).send({ error: 'question not found' });
       return reply.status(409).send({ error: `question is already ${existing.status}` });
     }
     return { canceled: true };

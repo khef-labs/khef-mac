@@ -148,13 +148,19 @@ export const tools: Tool[] = [
   {
   name: "get_session_summary",
   description:
-    "Get the AI-generated summary for a session. Accepts a session database row ID, original session file UUID, or snapshot UUID. Returns summary content, snapshot metadata, and latest job run status.",
+    "Get the latest archived summary snapshot for a session — the same content shown under the 'Archived' tab on /sessions/:id/summaries (top, current snapshot). Returns the full snapshot content, snapshot metadata, and latest job run status. " +
+    "When called with no args, resolves the calling session automatically (same resolution as get_nickname / get_current_session). " +
+    "Accepts: nickname (most-recent session with that nickname), id (session DB row ID or snapshot UUID), or session_uuid (file UUID from the JSONL filename).",
   inputSchema: {
     type: "object",
     properties: {
+      nickname: {
+        type: "string",
+        description: "Session nickname (e.g., 'lotti'). Resolves to the most-recent session with that nickname.",
+      },
       id: {
         type: "string",
-        description: "Session database row ID, or snapshot UUID — the endpoint resolves all three",
+        description: "Session database row ID or snapshot UUID — the endpoint resolves both",
       },
       session_uuid: {
         type: "string",
@@ -222,15 +228,16 @@ export async function handleTool(
     case "get_session_summary": {
       const sessionUuid = args.session_uuid as string | undefined;
       const sessionId = args.id as string | undefined;
-      if (!sessionUuid && !sessionId) {
-        return {
-          content: [{ type: "text", text: JSON.stringify({ error: "Either 'id' or 'session_uuid' must be provided" }) }],
-          isError: true,
-        };
-      }
-      // Resolve session_uuid to DB id if needed
+      const nickname = args.nickname as string | undefined;
+
+      // Resolve to a DB row id. Tiers:
+      //   1. Explicit `id`  → use directly (endpoint accepts session DB id or snapshot UUID).
+      //   2. Explicit `session_uuid`  → look up synced session by file UUID, take .id.
+      //   3. Explicit `nickname`      → look up most-recent session by nickname, take .id.
+      //   4. None of the above        → resolve the calling session via resolveCurrentSession().
       let dbId = sessionId;
-      if (sessionUuid && !sessionId) {
+
+      if (!dbId && sessionUuid) {
         const session = await client.getSyncedSessionByUuid(sessionUuid);
         if (session?.session?.id) {
           dbId = session.session.id;
@@ -241,6 +248,46 @@ export async function handleTool(
           };
         }
       }
+
+      if (!dbId && nickname) {
+        try {
+          const result = await client.getSessionByNickname(nickname);
+          if (result?.session?.id) {
+            dbId = result.session.id;
+          } else {
+            return {
+              content: [{ type: "text", text: JSON.stringify({ error: `No session found for nickname: ${nickname}` }) }],
+              isError: true,
+            };
+          }
+        } catch (err: any) {
+          return {
+            content: [{ type: "text", text: JSON.stringify({ error: `Failed to resolve nickname '${nickname}': ${err?.message || err}` }) }],
+            isError: true,
+          };
+        }
+      }
+
+      if (!dbId) {
+        // No explicit identifier — resolve the calling session.
+        try {
+          const { resolveCurrentSession } = await import("../lib/current-session.js");
+          const resolved = await resolveCurrentSession(client);
+          if (!resolved?.session?.id) {
+            return {
+              content: [{ type: "text", text: JSON.stringify({ error: "Could not resolve the current session. Pass nickname, id, or session_uuid." }) }],
+              isError: true,
+            };
+          }
+          dbId = resolved.session.id;
+        } catch (err: any) {
+          return {
+            content: [{ type: "text", text: JSON.stringify({ error: `Could not resolve the current session: ${err?.message || err}` }) }],
+            isError: true,
+          };
+        }
+      }
+
       const fmt = (args.format as string) || "text";
       try {
         const result = await client.getSessionSummary(dbId!);

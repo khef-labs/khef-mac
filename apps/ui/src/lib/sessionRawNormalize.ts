@@ -15,6 +15,25 @@ function blocksFromCodexMessageContent(content: any[]): SessionContentBlock[] {
   if (!Array.isArray(content)) return []
   const out: SessionContentBlock[] = []
   for (const c of content) {
+    if (c?.type === 'compaction') {
+      const summary = typeof c.text === 'string'
+        ? c.text
+        : typeof c.summary === 'string'
+          ? c.summary
+          : typeof c.content === 'string'
+            ? c.content
+            : ''
+      const encrypted = typeof c.encrypted_content === 'string' && c.encrypted_content.length > 0
+      out.push({
+        type: 'compaction',
+        text: summary.trim() || (encrypted
+          ? 'Codex stored this compaction summary as encrypted_content; Khef cannot decrypt it.'
+          : 'Codex compacted prior context.'),
+        encrypted,
+      })
+      continue
+    }
+
     const text = c?.text ?? ''
     if (typeof text === 'string' && text.length > 0) {
       out.push({ type: 'text', text })
@@ -41,6 +60,20 @@ function reasoningTextFromCodex(payload: any): string {
 }
 
 function normalizeCodexEntry(entry: CodexEntry): SessionEntry | null {
+  if (entry.type === 'event_msg' && entry.payload?.type === 'context_compacted') {
+    return {
+      type: 'assistant',
+      timestamp: entry.timestamp,
+      message: {
+        role: 'assistant',
+        content: [{
+          type: 'compaction',
+          text: 'Codex reported that context compaction completed.',
+        }],
+      },
+    }
+  }
+
   if (entry.type !== 'response_item' || !entry.payload) return null
   const p = entry.payload
 

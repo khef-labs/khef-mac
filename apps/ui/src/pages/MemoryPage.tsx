@@ -190,6 +190,7 @@ export function MemoryPage({ id }: Props) {
 
   const renderer = useMemoryContentRenderer({
     memory,
+    projectMetadata: project?.metadata,
     isEditingContent,
     editContent,
     contentMode,
@@ -640,6 +641,8 @@ export function MemoryPage({ id }: Props) {
         isSubmittingInline={isSubmittingInline}
         handleInlineSubmit={handleInlineSubmit}
         setShowDiscardContentConfirm={setShowDiscardContentConfirm}
+        onMemoryChange={setMemory}
+        projectMetadata={project?.metadata}
       />
 
       <MemoryRelationsSection

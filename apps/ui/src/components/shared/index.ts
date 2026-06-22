@@ -1,4 +1,5 @@
 export { MemoryCard } from './MemoryCard'
+export { ProjectResultCard, CollectionResultCard, SessionResultCard, type CollectionResultCardData } from './EntityResultCard'
 export { MemoryContextMenu } from './MemoryContextMenu'
 export { AddToCollectionModal } from './AddToCollectionModal'
 export { NotificationsToasts } from './NotificationsToasts'

@@ -1,0 +1,97 @@
+.root {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.savingBadge {
+  align-self: flex-end;
+  font-size: var(--text-xs);
+  color: var(--muted);
+  font-style: italic;
+}
+
+.row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.rowHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.rowLabel {
+  font-size: 11px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.rowHint {
+  margin-left: 6px;
+  color: color-mix(in srgb, var(--muted) 70%, transparent);
+  font-weight: 400;
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.cycleBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--muted);
+  cursor: pointer;
+  transition: all var(--transition-fast);
+
+  &:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+}
+
+.pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.pill {
+  background: var(--surface-2, var(--surface));
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-full);
+  padding: 3px 10px;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all var(--transition-fast);
+  font-family: inherit;
+
+  &:hover {
+    color: var(--fg);
+    border-color: color-mix(in srgb, var(--accent) 50%, var(--border));
+  }
+}
+
+.pillActive {
+  background: var(--accent-subtle, color-mix(in srgb, var(--accent) 15%, transparent));
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.error {
+  font-size: var(--text-xs);
+  color: var(--error, #ef4444);
+  padding: var(--space-1) var(--space-2);
+  background: color-mix(in srgb, var(--error, #ef4444) 8%, transparent);
+  border-radius: var(--radius-sm);
+}

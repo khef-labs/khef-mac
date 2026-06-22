@@ -10,9 +10,17 @@ export function NotificationsToasts() {
   return (
     <div class={styles.toastStack} aria-live="polite">
       {toasts.map(({ notif }) => (
+        // Key includes revision so a resurfaced notification (same id, bumped
+        // revision — e.g. failed → completed retry) is treated as a distinct
+        // entry. Otherwise the stale failed-toast could still be mounted
+        // alongside the new success-toast and Preact may swap the wrong one.
         <div
-          key={notif.id}
-          class={clsx(styles.toast, notif.severity === 'error' && styles.toastSeverityError)}
+          key={`${notif.id}:${notif.revision ?? 0}`}
+          class={clsx(
+            styles.toast,
+            notif.severity === 'success' && styles.toastSeveritySuccess,
+            notif.severity === 'error' && styles.toastSeverityError,
+          )}
           data-testid={`notification-toast--${notif.id}`}
         >
           <div class={styles.toastBody}>

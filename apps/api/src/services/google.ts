@@ -7,7 +7,13 @@ import * as fs from 'fs'
 import * as path from 'path'
 import { isGcloudInstalled, getGcloudAccount, getGcloudAccessToken } from './gcloud'
 import { getGeminiSettings } from './gemini'
+import { renderDiagramToPng, parsePngDimensions, type DiagramType } from './diagram'
 import { query } from '../db/client'
+
+const DIAGRAM_TYPES = new Set<DiagramType>(['mermaid', 'd2', 'plantuml', 'graphviz'])
+
+// Cap diagram width when pushing to Google Docs so big diagrams don't get clipped at page boundaries.
+const GOOGLE_DOC_MAX_DIAGRAM_WIDTH = 900
 
 // Google API base URLs
 export const GOOGLE_DRIVE_API_URL = 'https://www.googleapis.com/drive/v3'
@@ -646,16 +652,58 @@ export async function deleteMemoryFiles(memoryId: string): Promise<number> {
  * Convert simple markdown to HTML for Google Docs upload.
  * Handles headings, bold, italic, links, lists, code blocks, and paragraphs.
  */
-function markdownToSimpleHtml(markdown: string): string {
+async function markdownToSimpleHtml(markdown: string): Promise<string> {
   // Strip markdown escape characters (e.g., \# \-- \_) left by Google Docs export
   let cleaned = markdown.replace(/\\([#\-_*`\[\](){}|>~])/g, '$1')
 
-  // Extract code blocks first, replacing with placeholders
+  // Extract code blocks first, replacing with placeholders.
+  // Diagram fences (mermaid/d2/plantuml/graphviz) are rendered to inline base64 PNG
+  // so the doc shows the diagram instead of the raw source.
   const codeBlocks: string[] = []
-  cleaned = cleaned.replace(/```(\w*)\n?([\s\S]*?)```/g, (_match, lang, code) => {
+  const fenceRegex = /```(\w*)\n?([\s\S]*?)```/g
+  const matches: Array<{ full: string; lang: string; code: string; index: number }> = []
+  let m: RegExpExecArray | null
+  while ((m = fenceRegex.exec(cleaned)) !== null) {
+    matches.push({ full: m[0], lang: m[1] || '', code: m[2], index: m.index })
+  }
+
+  // Pre-render diagram fences in parallel
+  const renderedDiagrams = new Map<number, string>()
+  await Promise.all(
+    matches.map(async (match, i) => {
+      const lang = match.lang.toLowerCase() as DiagramType
+      if (!DIAGRAM_TYPES.has(lang)) return
+      try {
+        const pngBuffer = await renderDiagramToPng(lang, match.code, 'light')
+        const dims = parsePngDimensions(pngBuffer)
+        const scale = dims.width > GOOGLE_DOC_MAX_DIAGRAM_WIDTH
+          ? GOOGLE_DOC_MAX_DIAGRAM_WIDTH / dims.width
+          : 1
+        const width = Math.round(dims.width * scale)
+        const height = Math.round(dims.height * scale)
+        const b64 = pngBuffer.toString('base64')
+        renderedDiagrams.set(
+          i,
+          `<p><img src="data:image/png;base64,${b64}" alt="${lang} diagram" width="${width}" height="${height}" /></p>`
+        )
+      } catch (err) {
+        console.warn(`[google.push] Failed to render ${lang} diagram, falling back to raw fence:`, (err as Error).message)
+      }
+    })
+  )
+
+  // Replace fences with placeholders (diagram → inline image, other → <pre>)
+  let matchIdx = 0
+  cleaned = cleaned.replace(/```(\w*)\n?([\s\S]*?)```/g, (_match, _lang, code) => {
     const idx = codeBlocks.length
-    const escaped = code.replace(/</g, '&lt;').replace(/>/g, '&gt;').trimEnd()
-    codeBlocks.push(`<pre style="font-family:'Courier New',monospace;background-color:#f8f9fa;color:#333;padding:12px 16px;border-radius:4px;white-space:pre-wrap;line-height:1.45;font-size:10pt;">${escaped}</pre>`)
+    const i = matchIdx++
+    const rendered = renderedDiagrams.get(i)
+    if (rendered) {
+      codeBlocks.push(rendered)
+    } else {
+      const escaped = code.replace(/</g, '&lt;').replace(/>/g, '&gt;').trimEnd()
+      codeBlocks.push(`<pre style="font-family:'Courier New',monospace;background-color:#f8f9fa;color:#333;padding:12px 16px;border-radius:4px;white-space:pre-wrap;line-height:1.45;font-size:10pt;">${escaped}</pre>`)
+    }
     return `%%CODEBLOCK_${idx}%%`
   })
 
@@ -746,8 +794,8 @@ export async function pushToGoogleDoc(docId: string, content: string, title?: st
 
   const metadata = await metadataRes.json() as { id: string; name: string; webViewLink: string }
 
-  // Convert markdown to HTML and upload via Drive API media update
-  const html = markdownToSimpleHtml(content)
+  // Convert markdown to HTML (rendering diagram fences to inline PNGs) and upload via Drive API media update
+  const html = await markdownToSimpleHtml(content)
 
   const uploadRes = await driveApiFetch(
     `https://www.googleapis.com/upload/drive/v3/files/${docId}?uploadType=media`,

@@ -43,6 +43,18 @@
   flex-shrink: 0;
 }
 
+.activeSortGroup {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+  margin-right: var(--space-2);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 2px;
+}
+
 .activeGroup {
   display: flex;
   align-items: center;

@@ -7,6 +7,7 @@ import { Client } from 'pg';
 import { seedMemoriesForProject, listSeedProjects } from './memories';
 import { seedPrompts } from './prompts';
 import { seedDefinitions } from './definitions';
+import { seedTriggers } from './triggers';
 import { seedConfigNotes } from './config-notes';
 
 const CHUNK_SIZE = 2000;
@@ -46,7 +47,7 @@ async function runSqlSeeds(client: Client): Promise<void> {
     'seeds/kdag_input_types.sql',
     'seeds/kdag_input_types_local.sql',
     'seeds/dbx_saved_queries.sql',
-    'seeds/kapi_requests.sql',
+    'seeds/kapi_collection_khef.sql',
   ];
 
   for (const file of seedFiles) {
@@ -101,6 +102,9 @@ async function seed(projectHandle?: string) {
 
     // Seed kdag definitions (must run before memories that might reference them)
     await seedDefinitions(client);
+
+    // Seed built-in task-runner triggers (resolve definition_key — run after definitions).
+    await seedTriggers(client);
 
     // Seed memories (markdown-based).
     // If a project handle is provided, seed only that project; otherwise seed all projects present in seeds.

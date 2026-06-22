@@ -113,6 +113,8 @@ const projectMemoryRoutes: FastifyPluginAsync = async (fastify) => {
     const filterHandle: string | undefined = rq.handle;
     const filterName: string | undefined = rq.name;
     const pinnedFilter: string | undefined = rq.pinned;
+    const syncedClaudeFilter: string | undefined = rq.synced_claude;
+    const syncedCodexFilter: string | undefined = rq.synced_codex;
     const mode: SearchMode = search_mode || 'all';
 
     // Parse pagination parameters
@@ -225,6 +227,14 @@ const projectMemoryRoutes: FastifyPluginAsync = async (fastify) => {
         searchConditions.push(`EXISTS (SELECT 1 FROM memory_metadata mm_pin JOIN metadata md_pin ON mm_pin.metadata_id = md_pin.id WHERE mm_pin.memory_id = m.id AND md_pin.field = 'is-pinned' AND mm_pin.value = 'true')`);
       } else if (pinnedFilter === 'false') {
         searchConditions.push(`NOT EXISTS (SELECT 1 FROM memory_metadata mm_pin JOIN metadata md_pin ON mm_pin.metadata_id = md_pin.id WHERE mm_pin.memory_id = m.id AND md_pin.field = 'is-pinned' AND mm_pin.value = 'true')`);
+      }
+
+      // Sync filters (search path): Codex = opt-in flag set; Claude = syncable type not opted out.
+      if (syncedCodexFilter === 'true') {
+        searchConditions.push(`EXISTS (SELECT 1 FROM memory_metadata mm_cx JOIN metadata md_cx ON mm_cx.metadata_id = md_cx.id WHERE mm_cx.memory_id = m.id AND md_cx.field = 'sync_to_codex' AND mm_cx.value = 'true')`);
+      }
+      if (syncedClaudeFilter === 'true') {
+        searchConditions.push(`m.memory_type_id IN (SELECT id FROM memory_types WHERE name IN ('assistant-rule', 'commands', 'context', 'pattern')) AND NOT EXISTS (SELECT 1 FROM memory_metadata mm_cl JOIN metadata md_cl ON mm_cl.metadata_id = md_cl.id WHERE mm_cl.memory_id = m.id AND md_cl.field = 'sync_to_claude' AND mm_cl.value = 'false')`);
       }
 
       const searchWhereClause = searchConditions.join(' AND ');
@@ -444,6 +454,14 @@ const projectMemoryRoutes: FastifyPluginAsync = async (fastify) => {
         conditions.push(`EXISTS (SELECT 1 FROM memory_metadata mm_pin JOIN metadata md_pin ON mm_pin.metadata_id = md_pin.id WHERE mm_pin.memory_id = m.id AND md_pin.field = 'is-pinned' AND mm_pin.value = 'true')`);
       } else if (pinnedFilter === 'false') {
         conditions.push(`NOT EXISTS (SELECT 1 FROM memory_metadata mm_pin JOIN metadata md_pin ON mm_pin.metadata_id = md_pin.id WHERE mm_pin.memory_id = m.id AND md_pin.field = 'is-pinned' AND mm_pin.value = 'true')`);
+      }
+
+      // Sync filters (non-search path): Codex = opt-in flag set; Claude = syncable type not opted out.
+      if (syncedCodexFilter === 'true') {
+        conditions.push(`EXISTS (SELECT 1 FROM memory_metadata mm_cx JOIN metadata md_cx ON mm_cx.metadata_id = md_cx.id WHERE mm_cx.memory_id = m.id AND md_cx.field = 'sync_to_codex' AND mm_cx.value = 'true')`);
+      }
+      if (syncedClaudeFilter === 'true') {
+        conditions.push(`m.memory_type_id IN (SELECT id FROM memory_types WHERE name IN ('assistant-rule', 'commands', 'context', 'pattern')) AND NOT EXISTS (SELECT 1 FROM memory_metadata mm_cl JOIN metadata md_cl ON mm_cl.metadata_id = md_cl.id WHERE mm_cl.memory_id = m.id AND md_cl.field = 'sync_to_claude' AND mm_cl.value = 'false')`);
       }
 
       const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';

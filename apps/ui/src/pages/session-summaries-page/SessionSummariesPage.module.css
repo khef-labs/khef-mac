@@ -1,0 +1,666 @@
+.wrap {
+  max-width: var(--page-max-width, 900px);
+  margin: 0 auto;
+  padding: 22px 24px 80px;
+}
+
+/* ── Breadcrumb ── */
+.crumbs {
+  color: var(--muted);
+  font-size: 12.5px;
+  margin-bottom: 14px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.crumbLink {
+  color: var(--muted);
+  text-decoration: none;
+  transition: color 0.12s;
+}
+.crumbLink:hover {
+  color: var(--text-primary, var(--fg));
+}
+.crumbSep {
+  color: var(--border-muted, var(--border));
+}
+.crumbHere {
+  color: var(--text-primary, var(--fg));
+}
+
+/* ── Title ── */
+.titleRow {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 4px;
+}
+.title {
+  font-size: 20px;
+  font-weight: 650;
+  letter-spacing: 0.2px;
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--success, #22c55e);
+}
+.statusDot {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--muted-2, var(--muted));
+  flex-shrink: 0;
+}
+.statusDotActive {
+  background: var(--success, #22c55e);
+}
+.hint {
+  color: var(--muted-2, var(--muted));
+  font-size: 12.5px;
+  margin: 2px 0 16px;
+}
+
+/* ── Search ── */
+.searchBar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--surface-2, var(--surface));
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm, 7px);
+  padding: 8px 12px;
+  margin-bottom: 14px;
+  transition: border-color 0.12s;
+}
+.searchBar:focus-within,
+.searchBarActive {
+  border-color: var(--accent, var(--success, #3fb950));
+}
+.searchIcon {
+  flex-shrink: 0;
+  color: var(--muted);
+}
+.searchInput {
+  flex: 1;
+  background: none;
+  border: none;
+  outline: none;
+  color: var(--text-primary, var(--fg));
+  font-size: 13.5px;
+}
+.searchInput::placeholder {
+  color: var(--muted-2, var(--muted));
+}
+.searchClear {
+  background: none;
+  border: none;
+  color: var(--muted);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  padding: 0;
+  border-radius: 4px;
+}
+.searchClear:hover {
+  color: var(--text-primary, var(--fg));
+}
+
+/* ── Tabs ── */
+.tabs {
+  display: flex;
+  gap: 2px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 18px;
+}
+.tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 14px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: none;
+  color: var(--muted);
+  font-size: 13.5px;
+  cursor: pointer;
+  transition: color 0.12s;
+  margin-bottom: -1px;
+}
+.tab:hover {
+  color: var(--text-primary, var(--fg));
+}
+.tabActive {
+  color: var(--text-primary, var(--fg));
+  border-bottom-color: var(--accent, var(--success, #3fb950));
+}
+.tabCount {
+  font-size: 11.5px;
+  color: var(--muted-2, var(--muted));
+  background: var(--surface-2, var(--surface));
+  border-radius: 999px;
+  padding: 1px 7px;
+}
+.tabCountActive {
+  color: var(--accent, var(--success, #3fb950));
+  background: rgba(63, 185, 80, 0.18);
+}
+.soon {
+  font-size: 11px;
+  color: var(--warning, #d29922);
+  border: 1px solid rgba(210, 153, 34, 0.3);
+  background: rgba(210, 153, 34, 0.1);
+  border-radius: 999px;
+  padding: 1px 8px;
+}
+
+/* ── Pane hint ── */
+.paneHint {
+  color: var(--muted-2, var(--muted));
+  font-size: 12.5px;
+  line-height: 1.55;
+  margin: 0 0 14px;
+}
+
+/* ── Pane toolbar (above the cards) ── */
+.paneToolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 12px;
+}
+.toolbarBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--surface-2, var(--surface));
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 10px;
+  font-size: 12.5px;
+  color: var(--fg);
+  cursor: pointer;
+}
+.toolbarBtn:hover:not(:disabled) {
+  background: var(--surface-3, var(--surface-2));
+  border-color: var(--border-strong, var(--border));
+}
+.toolbarBtn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+/* Accent variant for primary actions (Consolidate all). Matches the prototype
+   `.toolbarBtn.primary` shape. */
+.toolbarBtnPrimary {
+  background: var(--accent-bg, rgba(6, 182, 212, 0.12));
+  border-color: var(--accent-border, rgba(6, 182, 212, 0.32));
+  color: var(--accent, #06b6d4);
+}
+.toolbarBtnPrimary:hover:not(:disabled) {
+  background: rgba(6, 182, 212, 0.18);
+}
+
+/* ── Selective consolidate: combined toolbar row ──
+   Single row above the Summaries list carrying: header checkbox +
+   Consolidate all + inline selection context + Consolidate selected (N).
+   The row reshapes as selection changes; layout never moves. */
+.combinedRow {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  margin: 0 0 6px;
+  font-size: 13px;
+}
+.checkboxCol {
+  width: 18px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.checkboxCol input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent, #06b6d4);
+  cursor: pointer;
+  margin: 0;
+}
+.selectionInfo {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--fg);
+  font-size: 13px;
+}
+.selectionLink {
+  background: none;
+  border: none;
+  color: var(--accent, #06b6d4);
+  text-decoration: underline;
+  cursor: pointer;
+  font-size: 13px;
+  padding: 0;
+  font-family: inherit;
+}
+.selectionLink:hover {
+  color: var(--accent-strong, var(--accent, #06b6d4));
+}
+.rowSpacer {
+  flex: 1;
+}
+.selectionBarBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--accent, #06b6d4);
+  color: var(--bg, #0f0f0f);
+  border: none;
+  border-radius: 5px;
+  padding: 5px 12px;
+  font-size: 12.5px;
+  cursor: pointer;
+  font-family: inherit;
+  font-weight: 500;
+}
+.selectionBarBtn:hover:not(:disabled) {
+  background: #08c8d8;
+}
+.selectionBarBtn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+/* Card selected accent — subtle border + background tint that doesn't compete
+   with the opened-state background. */
+.cardSelected {
+  border-color: var(--accent-border, rgba(6, 182, 212, 0.32));
+  background: rgba(6, 182, 212, 0.04);
+}
+
+/* ── Consolidated-from badge ── */
+.consolidatedBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--accent, #06b6d4);
+  background: color-mix(in srgb, var(--accent, #06b6d4) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent, #06b6d4) 30%, transparent);
+  border-radius: 999px;
+  padding: 1px 8px;
+  white-space: nowrap;
+}
+.inlineIconWrap {
+  white-space: nowrap;
+}
+.inlineIcon {
+  display: inline-block;
+  vertical-align: -2px;
+}
+
+/* ── Empty / stub ── */
+.empty {
+  color: var(--muted);
+  font-size: 13px;
+  background: var(--surface-2, var(--surface));
+  border: 1px dashed var(--border);
+  border-radius: var(--radius, 10px);
+  padding: 18px 16px;
+}
+.emptyLead {
+  color: var(--text-primary, var(--fg));
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+.btnGhost {
+  margin-top: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: var(--radius-sm, 7px);
+  border: 1px solid var(--border);
+  background: var(--surface-2, var(--surface));
+  color: var(--muted);
+  font-size: 13px;
+  cursor: not-allowed;
+}
+
+/* ── No results ── */
+.noResults {
+  color: var(--muted);
+  font-size: 13px;
+  padding: 16px 4px;
+}
+
+/* ── Card ── */
+.card {
+  background: var(--surface, var(--bg-surface));
+  border: 1px solid var(--border);
+  border-radius: var(--radius, 10px);
+  margin-bottom: 10px;
+  /* No overflow:hidden — the copy hover menu drops below the header and must not
+     be clipped. The header inherits the radius so its hover bg keeps the corners. */
+}
+.cardHead {
+  border-radius: inherit;
+}
+/* When expanded, the body owns the bottom edge, so square off the header there. */
+.cardOpen .cardHead {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.cardEditing {
+  border-color: var(--accent, var(--success, #3fb950));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent, var(--success, #3fb950)) 20%, transparent);
+}
+
+.cardHead {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 11px 13px;
+  cursor: pointer;
+  user-select: none;
+}
+.cardHead:hover {
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.cardIdx {
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  font-size: 12.5px;
+  min-width: 22px;
+  flex-shrink: 0;
+}
+
+.badge {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-weight: 600;
+  letter-spacing: 0.2px;
+  flex-shrink: 0;
+}
+.badgeCont {
+  color: var(--blue, #58a6ff);
+  background: rgba(88, 166, 255, 0.14);
+}
+.badgeCtx {
+  color: var(--warning, #d29922);
+  background: rgba(210, 153, 34, 0.14);
+}
+.badgeCur {
+  color: var(--accent, var(--success, #3fb950));
+  background: rgba(63, 185, 80, 0.14);
+}
+
+.cardMeta {
+  color: var(--muted-2, var(--muted));
+  font-size: 12px;
+}
+.cardMetaRight {
+  color: var(--muted-2, var(--muted));
+  font-size: 12px;
+  flex-shrink: 0;
+}
+.cardSpacer {
+  flex: 1;
+}
+
+/* ── Icon buttons ── */
+.iconBtn {
+  background: none;
+  border: 1px solid transparent;
+  color: var(--muted);
+  border-radius: 6px;
+  padding: 4px 7px;
+  font-size: 13px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+.iconBtn:hover {
+  color: var(--text-primary, var(--fg));
+  border-color: var(--border);
+}
+.iconBtn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.dangerIconBtn:hover:not(:disabled) {
+  color: var(--error, #f85149);
+  border-color: rgba(248, 81, 73, 0.45);
+}
+
+/* ── Chevron ── */
+.cardChev {
+  color: var(--muted-2, var(--muted));
+  flex-shrink: 0;
+  transition: transform 0.15s;
+}
+.cardChevOpen {
+  transform: rotate(90deg);
+}
+
+/* ── Copy menu ── */
+/* The copy icon is a one-click default copy (content); the extra options reveal
+   on hover, mirroring the memory page export control — no chevron. */
+.copyWrap {
+  position: relative;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+}
+.copyMenu {
+  position: absolute;
+  right: 0;
+  /* top:100% with no gap keeps a continuous hover bridge from icon to menu. */
+  top: 100%;
+  margin-top: 2px;
+  min-width: 168px;
+  background: var(--surface-2, var(--surface));
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm, 7px);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  padding: 4px;
+  z-index: 50;
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(-4px);
+  transition: opacity 0.12s, transform 0.12s, visibility 0.12s;
+}
+.copyWrap:hover .copyMenu,
+.copyMenu:hover {
+  opacity: 1;
+  visibility: visible;
+  transform: translateY(0);
+}
+.copyMenu button {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 8px;
+  background: none;
+  border: none;
+  color: var(--text-primary, var(--fg));
+  font-size: 12.5px;
+  text-align: left;
+  padding: 7px 9px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+.copyMenu button:hover {
+  background: rgba(63, 185, 80, 0.12);
+  color: var(--accent, var(--success, #3fb950));
+}
+
+/* ── Card body ── */
+.cardBody {
+  border-top: 1px solid var(--border-soft, var(--border));
+}
+
+.scrollBox {
+  position: relative;
+  max-height: 320px;
+  overflow-y: auto;
+  padding: 12px 14px;
+}
+.scrollBoxDump {
+  /* compactions are long — give them plenty of room to read */
+  max-height: 70vh;
+}
+.scrollBoxProse {
+  max-height: 520px;
+}
+.dumpPre {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--muted, #cfcfcf);
+}
+
+.prose {
+  color: var(--text-secondary, var(--fg-muted, #d6d6d6));
+  font-size: 13.5px;
+  line-height: 1.6;
+}
+.prose h1,
+.prose h2,
+.prose h3 {
+  font-size: 14px;
+  margin: 2px 0 8px;
+  color: var(--text-primary, var(--fg));
+}
+.prose h4,
+.prose h5,
+.prose h6 {
+  font-size: 12.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: var(--muted);
+  margin: 14px 0 6px;
+}
+.prose code {
+  background: var(--surface-2, var(--code-bg, #202020));
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 12px;
+}
+.prose ul,
+.prose ol {
+  margin: 6px 0;
+  padding-left: 18px;
+}
+.prose li {
+  margin: 3px 0;
+}
+.prose p {
+  margin: 6px 0;
+}
+
+/* ── Inline editor ── */
+.editSurface {
+  display: flex;
+  flex-direction: column;
+  height: min(560px, calc(100vh - 220px));
+  min-height: 300px;
+  padding: var(--space-5, 20px);
+  background: var(--surface, var(--bg-surface));
+}
+
+.editor {
+  width: 100%;
+  flex: 1;
+  min-height: 0;
+  resize: none;
+  overflow-y: auto;
+  background: transparent;
+  color: var(--fg, var(--text-primary));
+  border: none;
+  padding: 0;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: var(--text-sm, 13px);
+  line-height: 1.7;
+}
+.editorProse {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+}
+.editor:focus {
+  outline: none;
+}
+
+.editBar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2, 8px);
+  padding-top: var(--space-3, 12px);
+  margin-top: 0;
+}
+.btnSave {
+  background: var(--accent, var(--success, #3fb950));
+  color: var(--accent-fg, #fff);
+  border: 1px solid var(--accent, var(--success, #3fb950));
+  border-radius: var(--radius-sm, 7px);
+  padding: var(--space-2, 8px) var(--space-4, 16px);
+  font-size: 13px;
+  cursor: pointer;
+  font-weight: 600;
+  transition: opacity 0.12s, filter 0.12s;
+}
+.btnSave:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+.btnSave:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.btnCancel {
+  background: var(--surface, var(--bg-surface));
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm, 7px);
+  padding: var(--space-2, 8px) var(--space-4, 16px);
+  font-size: 13px;
+  cursor: pointer;
+  transition: border-color 0.12s, color 0.12s;
+}
+.btnCancel:hover:not(:disabled) {
+  color: var(--text-primary, var(--fg));
+  border-color: var(--border-hover, #3a3a3a);
+}
+.btnCancel:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.editKbd {
+  color: var(--muted-2, var(--muted));
+  font-size: 11.5px;
+  margin-right: auto;
+}
+
+/* ── Misc ── */
+.muted {
+  color: var(--muted);
+  font-size: 13px;
+}
+.errorMsg {
+  color: var(--error, #f85149);
+  font-size: 13.5px;
+  padding: 16px 0;
+}
+
+/* ── Spinner ── */
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+.spinning {
+  animation: spin 0.8s linear infinite;
+}

@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'preact/hooks'
 import { useLocation } from 'wouter-preact'
-import { Loader, Play, Shield, CheckCircle, XCircle, Clock, List, Layers, Copy, ExternalLink, RotateCcw, Trash2 } from 'lucide-preact'
+import { Loader, Play, Shield, CheckCircle, XCircle, Clock, List, Layers, Copy, ExternalLink, RotateCcw, Trash2, Zap } from 'lucide-preact'
 import { PageHeader } from '../components/layout'
 import type { HeaderAction } from '../components/layout'
 import clsx from 'clsx'
@@ -186,6 +186,8 @@ export function KdagPage() {
         actions={[
           { key: 'jobs', href: '/kdag/jobs', icon: List, label: 'Jobs' },
           { key: 'definitions', href: '/kdag/definitions', icon: Layers, label: 'Definitions' },
+          { key: 'schedules', href: '/kdag/schedules', icon: Clock, label: 'Schedules' },
+          { key: 'triggers', href: '/kdag/triggers', icon: Zap, label: 'Triggers' },
         ] satisfies HeaderAction[]}
       >
         {activeJobs > 0 && (

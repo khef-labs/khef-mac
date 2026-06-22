@@ -21,7 +21,7 @@ export function formatQuestionCreated(data: any): string {
   const lines: string[] = [];
   lines.push(`Posted question ${q.id}`);
   lines.push(`Title: ${q.title}`);
-  lines.push(`Expires: ${formatDate(q.expires_at)} (status: ${q.status})`);
+  lines.push(`Expires: ${q.expires_at ? formatDate(q.expires_at) : 'never'} (status: ${q.status})`);
   if (q.fields?.length) {
     lines.push('Fields:');
     for (const f of q.fields) lines.push(`  ${summarizeField(f)}`);
@@ -75,7 +75,7 @@ export function formatPendingList(data: any): string {
     const nick = q.agent?.nickname ? ` [${q.agent.nickname}]` : '';
     lines.push(`${i + 1}. ${q.id}${nick}`);
     lines.push(`   ${q.title}`);
-    lines.push(`   Expires: ${formatDate(q.expires_at)} | Fields: ${q.fields?.length ?? 0}`);
+    lines.push(`   Expires: ${q.expires_at ? formatDate(q.expires_at) : 'never'} | Fields: ${q.fields?.length ?? 0}`);
     if (i < questions.length - 1) lines.push('');
   }
   return lines.join('\n').trimEnd();

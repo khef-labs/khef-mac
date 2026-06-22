@@ -8,6 +8,7 @@ import {
   setMemoryMetadataField,
   deleteMemoryMetadataField,
   syncExternalSource,
+  pushToGoogleDoc,
   createMemory,
   createRelation,
 } from '../../lib/api'
@@ -18,7 +19,6 @@ import {
   uniqueTypeList,
 } from '../../lib/memoryTypes'
 import {
-  type DiagramTheme,
   type DiagramScale,
   type ImageQuality,
 } from '../../lib/exportPreferences'
@@ -66,14 +66,15 @@ export function useMemoryMetadataEditor({
   const [editProjectId, setEditProjectId] = useState('')
   const [editTags, setEditTags] = useState<string[]>([])
   const [editMaxWidth, setEditMaxWidth] = useState('')
-  const [editDiagramTheme, setEditDiagramTheme] = useState<DiagramTheme | ''>('')
   const [editDiagramScale, setEditDiagramScale] = useState<DiagramScale | ''>('')
   const [editImageQuality, setEditImageQuality] = useState<ImageQuality | ''>('')
   const [editDisplaySize, setEditDisplaySize] = useState<number | ''>('')
   const [editExternalUrl, setEditExternalUrl] = useState('')
   const [editSlideOrder, setEditSlideOrder] = useState('')
   const [editDriveExportFolder, setEditDriveExportFolder] = useState('')
-  const [editSyncToDisk, setEditSyncToDisk] = useState(true)
+  const [editSyncToClaude, setEditSyncToClaude] = useState(true)
+  const [editSyncToCodex, setEditSyncToCodex] = useState(false)
+  const [editVisibility, setEditVisibility] = useState<'public' | 'private'>('private')
 
   // The actual memory type: subtype if set, otherwise primary type
   const effectiveEditType = (editSubtype || editType) as MemoryType
@@ -89,6 +90,7 @@ export function useMemoryMetadataEditor({
 
   // External sync
   const [isSyncingExternal, setIsSyncingExternal] = useState(false)
+  const [isPushingExternal, setIsPushingExternal] = useState(false)
 
   const resolveEditTypeValues = useCallback(
     (mem: Memory) => {
@@ -198,7 +200,6 @@ export function useMemoryMetadataEditor({
       setEditTitle(memory.title)
       setEditTags(memory.tags?.map((t) => t.name) || [])
       setEditMaxWidth(memory.metadata?.['svg-max-width'] || String(getSettings().diagram.defaultMaxWidth))
-      setEditDiagramTheme((memory.metadata?.['export-image-theme'] as DiagramTheme) || '')
       const scaleVal = memory.metadata?.['export-diagram-scale']
       setEditDiagramScale(scaleVal ? (Number(scaleVal) as DiagramScale) : '')
       const qualityVal = memory.metadata?.['export-png-render-scale']
@@ -208,7 +209,9 @@ export function useMemoryMetadataEditor({
       setEditExternalUrl(memory.metadata?.['external-source-url'] || '')
       setEditSlideOrder(memory.metadata?.['slide-order'] || '')
       setEditDriveExportFolder(memory.metadata?.['drive-export-folder'] || '')
-      setEditSyncToDisk(memory.metadata?.['sync_to_disk'] !== 'false')
+      setEditSyncToClaude(memory.metadata?.['sync_to_claude'] !== 'false')
+      setEditSyncToCodex(memory.metadata?.['sync_to_codex'] === 'true')
+      setEditVisibility(memory.metadata?.['visibility'] === 'public' ? 'public' : 'private')
       setIsEditingMetadata(true)
     }
   }, [memory, resolveEditTypeValues])
@@ -240,7 +243,9 @@ export function useMemoryMetadataEditor({
       setEditExternalUrl(memory.metadata?.['external-source-url'] || '')
       setEditSlideOrder(memory.metadata?.['slide-order'] || '')
       setEditDriveExportFolder(memory.metadata?.['drive-export-folder'] || '')
-      setEditSyncToDisk(memory.metadata?.['sync_to_disk'] !== 'false')
+      setEditSyncToClaude(memory.metadata?.['sync_to_claude'] !== 'false')
+      setEditSyncToCodex(memory.metadata?.['sync_to_codex'] === 'true')
+      setEditVisibility(memory.metadata?.['visibility'] === 'public' ? 'public' : 'private')
     }
     setIsEditingMetadata(false)
   }, [memory, resolveEditTypeValues])
@@ -321,9 +326,6 @@ export function useMemoryMetadataEditor({
       const currentSlideOrder = memory.metadata?.['slide-order'] || ''
       const slideOrderChanged = editSlideOrder !== currentSlideOrder
 
-      const currentDiagramTheme = memory.metadata?.['export-image-theme'] || ''
-      const diagramThemeChanged = editDiagramTheme !== currentDiagramTheme
-
       const currentDiagramScale = memory.metadata?.['export-diagram-scale'] || ''
       const diagramScaleChanged = String(editDiagramScale) !== currentDiagramScale
 
@@ -356,13 +358,6 @@ export function useMemoryMetadataEditor({
       }
 
       // Update metadata via dedicated endpoints
-      if (diagramThemeChanged) {
-        if (editDiagramTheme) {
-          await setMemoryMetadataField(memory.id, 'export-image-theme', editDiagramTheme)
-        } else {
-          await deleteMemoryMetadataField(memory.id, 'export-image-theme')
-        }
-      }
       if (diagramScaleChanged) {
         if (editDiagramScale) {
           await setMemoryMetadataField(memory.id, 'export-diagram-scale', String(editDiagramScale))
@@ -385,12 +380,32 @@ export function useMemoryMetadataEditor({
         }
       }
 
-      const currentSyncToDisk = memory.metadata?.['sync_to_disk'] !== 'false'
-      if (editSyncToDisk !== currentSyncToDisk) {
-        if (editSyncToDisk) {
-          await deleteMemoryMetadataField(memory.id, 'sync_to_disk')
+      const currentSyncToClaude = memory.metadata?.['sync_to_claude'] !== 'false'
+      if (editSyncToClaude !== currentSyncToClaude) {
+        if (editSyncToClaude) {
+          await deleteMemoryMetadataField(memory.id, 'sync_to_claude')
         } else {
-          await setMemoryMetadataField(memory.id, 'sync_to_disk', 'false')
+          await setMemoryMetadataField(memory.id, 'sync_to_claude', 'false')
+        }
+      }
+
+      // sync_to_codex is opt-in (default false): store 'true' when on, clear when off.
+      const currentSyncToCodex = memory.metadata?.['sync_to_codex'] === 'true'
+      if (editSyncToCodex !== currentSyncToCodex) {
+        if (editSyncToCodex) {
+          await setMemoryMetadataField(memory.id, 'sync_to_codex', 'true')
+        } else {
+          await deleteMemoryMetadataField(memory.id, 'sync_to_codex')
+        }
+      }
+
+      // visibility is default 'private': store 'public' when public, clear when private.
+      const currentVisibility = memory.metadata?.['visibility'] === 'public' ? 'public' : 'private'
+      if (editVisibility !== currentVisibility) {
+        if (editVisibility === 'public') {
+          await setMemoryMetadataField(memory.id, 'visibility', 'public')
+        } else {
+          await deleteMemoryMetadataField(memory.id, 'visibility')
         }
       }
 
@@ -432,7 +447,6 @@ export function useMemoryMetadataEditor({
       setMemory(updated)
       setEditTags(updated.tags?.map((t) => t.name) || [])
       setEditMaxWidth(updated.metadata?.['svg-max-width'] || '')
-      setEditDiagramTheme((updated.metadata?.['export-image-theme'] as DiagramTheme) || '')
       const updatedScale = updated.metadata?.['export-diagram-scale']
       setEditDiagramScale(updatedScale ? (Number(updatedScale) as DiagramScale) : '')
       const updatedQuality = updated.metadata?.['export-png-render-scale']
@@ -442,7 +456,9 @@ export function useMemoryMetadataEditor({
       setEditExternalUrl(updated.metadata?.['external-source-url'] || '')
       setEditSlideOrder(updated.metadata?.['slide-order'] || '')
       setEditDriveExportFolder(updated.metadata?.['drive-export-folder'] || '')
-      setEditSyncToDisk(updated.metadata?.['sync_to_disk'] !== 'false')
+      setEditSyncToClaude(updated.metadata?.['sync_to_claude'] !== 'false')
+      setEditSyncToCodex(updated.metadata?.['sync_to_codex'] === 'true')
+      setEditVisibility(updated.metadata?.['visibility'] === 'public' ? 'public' : 'private')
       if (updated.project_id && updated.project_id !== project?.id) {
         const nextProject = await getProject(updated.project_id).catch(() => null)
         setProject(nextProject)
@@ -455,9 +471,9 @@ export function useMemoryMetadataEditor({
     }
   }, [
     memory, project, editTitle, editHandle, editType, editSubtype, effectiveEditType,
-    editStatus, editProjectId, editTags, editMaxWidth, editDiagramTheme, editDiagramScale,
+    editStatus, editProjectId, editTags, editMaxWidth, editDiagramScale,
     editImageQuality, editDisplaySize, editExternalUrl, editSlideOrder, editDriveExportFolder,
-    editSyncToDisk,
+    editSyncToClaude, editSyncToCodex, editVisibility,
     statusOptions, statusOptionsType, setError, setMemory, setProject,
   ])
 
@@ -479,6 +495,27 @@ export function useMemoryMetadataEditor({
       setIsSyncingExternal(false)
     }
   }, [memory, project, isSyncingExternal, setMemory, refreshSnapshots, showToast])
+
+  // Push memory content to linked Google Doc (overwrites doc body)
+  const handlePushToExternal = useCallback(async () => {
+    if (!memory || !project || isPushingExternal) return
+    const docId = memory.metadata?.['external-source-id']
+    if (!docId) {
+      showToast('No linked Google Doc to push to')
+      return
+    }
+    setIsPushingExternal(true)
+    try {
+      await pushToGoogleDoc(docId, memory.id)
+      const updated = await getMemory(memory.id, project.id)
+      setMemory(updated)
+      showToast('Pushed to Google Doc')
+    } catch (err: any) {
+      showToast(err.message || 'Push failed')
+    } finally {
+      setIsPushingExternal(false)
+    }
+  }, [memory, project, isPushingExternal, setMemory, showToast])
 
   // Unlink from external source
   const handleUnlinkExternal = useCallback(async () => {
@@ -571,14 +608,15 @@ export function useMemoryMetadataEditor({
     editProjectId, setEditProjectId,
     editTags, setEditTags,
     editMaxWidth, setEditMaxWidth,
-    editDiagramTheme, setEditDiagramTheme,
     editDiagramScale, setEditDiagramScale,
     editImageQuality, setEditImageQuality,
     editDisplaySize, setEditDisplaySize,
     editExternalUrl, setEditExternalUrl,
     editSlideOrder, setEditSlideOrder,
     editDriveExportFolder, setEditDriveExportFolder,
-    editSyncToDisk, setEditSyncToDisk,
+    editSyncToClaude, setEditSyncToClaude,
+    editSyncToCodex, setEditSyncToCodex,
+    editVisibility, setEditVisibility,
     effectiveEditType,
 
     // Type/status options
@@ -605,6 +643,8 @@ export function useMemoryMetadataEditor({
     // External source
     isSyncingExternal,
     handleSyncExternal,
+    isPushingExternal,
+    handlePushToExternal,
     handleUnlinkExternal,
     handleCloneMemory,
   }

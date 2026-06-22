@@ -266,6 +266,8 @@ export async function searchMemories(params: SearchParams): Promise<SearchRespon
   if (params.created_before) searchParams.set('created_before', params.created_before)
   if (params.tz) searchParams.set('tz', params.tz)
   if (params.pinned) searchParams.set('pinned', 'true')
+  if (params.syncedClaude) searchParams.set('synced_claude', 'true')
+  if (params.syncedCodex) searchParams.set('synced_codex', 'true')
 
   return client.get('memories', { searchParams }).json()
 }
@@ -357,6 +359,23 @@ export async function deleteMemoryMetadataField(
   field: string
 ): Promise<void> {
   await client.delete(`memories/${memoryId}/metadata/${field}`)
+}
+
+export async function setProjectMetadataField(
+  projectId: string,
+  field: string,
+  value: string
+): Promise<{ field: string; value: string; value_type: string }> {
+  return client
+    .put(`projects/${projectId}/metadata/${field}`, { json: { value } })
+    .json()
+}
+
+export async function deleteProjectMetadataField(
+  projectId: string,
+  field: string
+): Promise<void> {
+  await client.delete(`projects/${projectId}/metadata/${field}`)
 }
 
 export async function deleteMemory(projectId: string, id: string): Promise<void> {
@@ -887,6 +906,7 @@ export interface SyncRulesResponse {
   status: 'success'
   project: string
   rulesCount: number
+  codexRulesCount?: number
   results: SyncRulesResult[]
 }
 
@@ -896,6 +916,28 @@ export async function syncProjectRules(
 ): Promise<SyncRulesResponse> {
   const body = location ? { location } : {}
   return client.post(`rules/sync/project/${projectHandle}`, { json: body }).json<SyncRulesResponse>()
+}
+
+export interface SyncMemoryRuleResponse {
+  status: 'success'
+  memory_id: string
+  handle: string
+  project: string
+  sync_to_claude: boolean
+  sync_to_codex: boolean
+  rule_action: 'created' | 'updated' | 'unchanged' | 'removed'
+  manifest_action: 'created' | 'updated' | 'unchanged' | 'removed'
+  claude_action: 'created' | 'updated' | 'unchanged' | 'removed'
+  codex_action: 'created' | 'updated' | 'unchanged' | 'removed'
+  results: SyncRulesResult[]
+}
+
+export async function syncMemoryRule(
+  memoryId: string,
+  location?: string,
+): Promise<SyncMemoryRuleResponse> {
+  const body = location ? { location } : {}
+  return client.post(`rules/sync/memory/${memoryId}`, { json: body }).json<SyncMemoryRuleResponse>()
 }
 
 // Knowledge sync
@@ -916,6 +958,30 @@ export async function syncProjectKnowledge(
 ): Promise<SyncKnowledgeResponse> {
   const body = location ? { location } : {}
   return client.post(`projects/${projectId}/knowledge/sync`, { json: body }).json<SyncKnowledgeResponse>()
+}
+
+export interface SyncMemoryKnowledgeResponse {
+  status: 'success'
+  memory_id: string
+  handle: string
+  project: string
+  subtype: 'commands' | 'context' | 'pattern'
+  sync_to_claude: boolean
+  memory_action: 'created' | 'updated' | 'unchanged' | 'removed'
+  subtype_manifest_action: 'created' | 'updated' | 'unchanged' | 'removed'
+  root_manifest_action: 'created' | 'updated' | 'unchanged' | 'removed'
+  results: SyncKnowledgeResult[]
+}
+
+export async function syncMemoryKnowledge(
+  projectId: string,
+  memoryId: string,
+  location?: string,
+): Promise<SyncMemoryKnowledgeResponse> {
+  const body = location ? { location } : {}
+  return client.post(`projects/${projectId}/knowledge/sync/memory/${memoryId}`, {
+    json: body,
+  }).json<SyncMemoryKnowledgeResponse>()
 }
 
 // MCP Servers
@@ -962,7 +1028,7 @@ export async function getMcpServersHealth(): Promise<McpServersHealthResponse> {
 }
 
 // Notifications
-export type NotificationSeverity = 'info' | 'warning' | 'error'
+export type NotificationSeverity = 'info' | 'success' | 'warning' | 'error'
 
 export interface Notification {
   id: string
@@ -974,7 +1040,21 @@ export interface Notification {
   created_at: string
   updated_at: string
   dismissed: boolean
+  /** Monotonic counter from the API. Bumped on resurface (e.g. failed → completed
+   *  for the same stable id). Used by NotificationsContext to key its toast-seen
+   *  cache on `${id}:${revision}` so resurfaced notifications re-toast. */
+  revision: number
   meta?: Record<string, unknown>
+}
+
+/** SSE delta payload for the 'notifications' room. */
+export type NotificationChangeReason = 'raised' | 'resurfaced' | 'cleared' | 'dismissed'
+
+export interface NotificationChangeDelta {
+  type: 'notifications.changed'
+  reason: NotificationChangeReason
+  id: string
+  revision?: number
 }
 
 export async function getNotifications(): Promise<{ notifications: Notification[] }> {
@@ -1296,19 +1376,6 @@ export async function triggerSessionSync(opts?: { force?: boolean }): Promise<un
   const searchParams = new URLSearchParams()
   if (opts?.force) searchParams.set('force', 'true')
   return client.post('sessions/sync', { searchParams }).json()
-}
-
-export interface SessionLineageTokenCount {
-  nickname: string
-  total_bytes: number
-  estimated_tokens: number
-  session_count: number
-  summary_count: number
-  compaction_count: number
-}
-
-export async function getSessionLineageTokenCount(nickname: string): Promise<SessionLineageTokenCount> {
-  return client.get(`sessions/by-nickname/${encodeURIComponent(nickname)}/token-count`).json()
 }
 
 // Session Teams
@@ -2349,6 +2416,18 @@ export async function syncExternalSource(
     .json()
 }
 
+export async function pushToGoogleDoc(
+  docId: string,
+  memoryId: string,
+  mode?: 'html' | 'workspace'
+): Promise<{ success: boolean; doc: { docId: string; title: string; url: string }; synced_at: string }> {
+  return client
+    .post(`google/docs/${encodeURIComponent(docId)}/push`, {
+      json: { memory_id: memoryId, ...(mode ? { mode } : {}) },
+    })
+    .json()
+}
+
 // ============ Prompts API ============
 
 export async function getPrompts(
@@ -2534,13 +2613,19 @@ export async function createKdagJob(body: {
   system_prompt_text?: string
   model?: string
   cli_flags?: Record<string, unknown>
-  mode?: 'full' | 'incremental' | 'consolidate' | 'v2'
+  mode?: 'full' | 'incremental' | 'consolidate'
+  /**
+   * Explicit snapshot selection for `mode: 'consolidate'`. When set, the API
+   * gathers only these snapshots and excludes compactions; ≥2 ids required.
+   */
+  snapshot_ids?: string[]
   inputs?: Record<string, string>
+  notify_os_banner?: boolean
 }): Promise<{ job: { id: string; job_type: string; definition_key?: string; created_at: string } }> {
   return client.post('kdag/job', { json: body }).json()
 }
 
-export async function runKdagJob(jobId: string, opts?: { assistant_handle?: string; model?: string; step_timeout_ms?: number }): Promise<{ status: string; job_id: string }> {
+export async function runKdagJob(jobId: string, opts?: { assistant_handle?: string; model?: string; step_timeout_ms?: number; notify_os_banner?: boolean }): Promise<{ status: string; job_id: string }> {
   return client.post(`kdag/job/${jobId}/run`, { json: opts || {} }).json()
 }
 
@@ -2586,6 +2671,15 @@ export async function deleteKdagJob(jobId: string): Promise<void> {
 
 export async function bulkDeleteKdagJobs(jobIds: string[]): Promise<{ deleted: number; skipped: number }> {
   return client.post('kdag/jobs/bulk-delete', { json: { job_ids: jobIds } }).json()
+}
+
+export async function bulkDeleteKdagJobsByFilter(filters: {
+  status?: string
+  project?: string
+  job_type?: string
+  definition_key?: string
+}): Promise<{ deleted: number; skipped: number; total_matched: number }> {
+  return client.post('kdag/jobs/bulk-delete-by-filter', { json: filters }).json()
 }
 
 export async function cancelKdagJob(jobId: string): Promise<{ canceled: boolean; run_id: string }> {
@@ -2653,6 +2747,96 @@ export async function listKdagInputTypes(): Promise<{ input_types: import('../ty
   return client.get('kdag/input-types').json()
 }
 
+// ============ Task Runner: Schedules ============
+
+export async function listSchedules(params?: {
+  enabled?: boolean
+  limit?: number
+  offset?: number
+}): Promise<import('../types').ScheduleListResponse> {
+  const searchParams = new URLSearchParams()
+  if (params?.enabled != null) searchParams.set('enabled', String(params.enabled))
+  if (params?.limit != null) searchParams.set('limit', String(params.limit))
+  if (params?.offset != null) searchParams.set('offset', String(params.offset))
+  return client.get('task-runner/schedules', { searchParams }).json()
+}
+
+export async function getSchedule(id: string): Promise<{ schedule: import('../types').Schedule }> {
+  return client.get(`task-runner/schedules/${id}`).json()
+}
+
+export async function createSchedule(
+  body: import('../types').CreateScheduleBody
+): Promise<{ schedule: import('../types').Schedule }> {
+  return client.post('task-runner/schedules', { json: body }).json()
+}
+
+export async function updateSchedule(
+  id: string,
+  body: import('../types').UpdateScheduleBody
+): Promise<{ schedule: import('../types').Schedule }> {
+  return client.patch(`task-runner/schedules/${id}`, { json: body }).json()
+}
+
+export async function deleteSchedule(id: string): Promise<void> {
+  await client.delete(`task-runner/schedules/${id}`)
+}
+
+export async function runScheduleNow(id: string): Promise<import('../types').RunNowResponse> {
+  return client.post(`task-runner/schedules/${id}/run-now`).json()
+}
+
+export async function getStuckClaims(): Promise<{ stuck_claims: import('../types').StuckClaim[] }> {
+  return client.get('task-runner/stuck-claims').json()
+}
+
+export async function getTaskRunnerStatus(): Promise<import('../types').TaskRunnerStatus> {
+  return client.get('task-runner/status').json()
+}
+
+// ============ Task Runner: Triggers ============
+
+export async function listTriggers(params?: {
+  enabled?: boolean
+  limit?: number
+  offset?: number
+}): Promise<import('../types').TriggerListResponse> {
+  const searchParams = new URLSearchParams()
+  if (params?.enabled != null) searchParams.set('enabled', String(params.enabled))
+  if (params?.limit != null) searchParams.set('limit', String(params.limit))
+  if (params?.offset != null) searchParams.set('offset', String(params.offset))
+  return client.get('task-runner/triggers', { searchParams }).json()
+}
+
+export async function getTrigger(id: string): Promise<{ trigger: import('../types').Trigger }> {
+  return client.get(`task-runner/triggers/${id}`).json()
+}
+
+export async function createTrigger(
+  body: import('../types').CreateTriggerBody
+): Promise<{ trigger: import('../types').Trigger }> {
+  return client.post('task-runner/triggers', { json: body }).json()
+}
+
+export async function updateTrigger(
+  id: string,
+  body: import('../types').UpdateTriggerBody
+): Promise<{ trigger: import('../types').Trigger }> {
+  return client.patch(`task-runner/triggers/${id}`, { json: body }).json()
+}
+
+export async function deleteTrigger(id: string): Promise<void> {
+  await client.delete(`task-runner/triggers/${id}`)
+}
+
+export async function evaluateTrigger(id: string): Promise<import('../types').EvaluateTriggerResponse> {
+  return client.post(`task-runner/triggers/${id}/evaluate`).json()
+}
+
+export async function listConditionTypes(): Promise<{ condition_types: import('../types').ConditionType[] }> {
+  return client.get('task-runner/condition-types').json()
+}
+
 export async function getSessionSummary(sessionId: string): Promise<import('../types').SessionSummaryResponse> {
   return client.get(`sessions/${encodeURIComponent(sessionId)}/summary`).json()
 }
@@ -2675,6 +2859,16 @@ export async function updateSessionSummary(sessionId: string, content: string): 
   return client.patch(`sessions/${encodeURIComponent(sessionId)}/summary`, { json: { content } }).json()
 }
 
+export async function updateSessionSummarySnapshot(
+  sessionId: string,
+  snapshotId: string,
+  content: string
+): Promise<{ snapshot: { id: string; content: string; updated_at: string | null } }> {
+  return client
+    .patch(`sessions/${encodeURIComponent(sessionId)}/summary/snapshots/${encodeURIComponent(snapshotId)}`, { json: { content } })
+    .json()
+}
+
 export async function exportSessionSummary(sessionId: string, format: 'markdown' | 'slack', scope: 'current' | 'all' = 'current'): Promise<{ text: string }> {
   return client.get(`sessions/${encodeURIComponent(sessionId)}/summary/export`, { searchParams: { format, scope } }).json()
 }
@@ -2692,6 +2886,30 @@ export async function deleteSessionSummarySnapshot(sessionId: string, snapshotId
 
 export async function deleteSessionSummary(sessionId: string): Promise<void> {
   await client.delete(`sessions/${encodeURIComponent(sessionId)}/summary`)
+}
+
+export async function getSessionSummaryTrash(sessionId: string): Promise<import('../types').SessionSummaryTrashResponse> {
+  return client.get(`sessions/${encodeURIComponent(sessionId)}/summary/trash`).json()
+}
+
+export async function restoreSessionSummarySnapshot(sessionId: string, snapshotId: string): Promise<{ restored: boolean; snapshot_id: string }> {
+  return client.post(`sessions/${encodeURIComponent(sessionId)}/summary/snapshots/${encodeURIComponent(snapshotId)}/restore`).json()
+}
+
+export async function permanentlyDeleteSessionSummarySnapshot(sessionId: string, snapshotId: string): Promise<void> {
+  await client.delete(`sessions/${encodeURIComponent(sessionId)}/summary/snapshots/${encodeURIComponent(snapshotId)}/permanent`)
+}
+
+export async function emptySessionSummaryTrash(sessionId: string): Promise<{ deleted_count: number }> {
+  return client.delete(`sessions/${encodeURIComponent(sessionId)}/summary/trash`).json()
+}
+
+export async function getSessionCompactions(sessionId: string): Promise<import('../types').SessionCompactionsResponse> {
+  return client.get(`sessions/${encodeURIComponent(sessionId)}/compactions`).json()
+}
+
+export async function deleteSessionCompaction(sessionId: string, compactionId: string): Promise<void> {
+  await client.delete(`sessions/${encodeURIComponent(sessionId)}/compactions/${encodeURIComponent(compactionId)}`)
 }
 
 // ============ kvec (Vector Collections) API ============
@@ -3113,13 +3331,23 @@ export async function deleteAllChats(): Promise<void> {
 
 // ============ Collections ============
 
-export async function getAllCollections(): Promise<{
-  collections: Array<{
-    id: string; handle: string; name: string; description: string | null
-    project_id: string; project_handle: string; project_name: string; memory_count: number
-  }>
-}> {
+export interface GlobalCollection {
+  id: string; handle: string; name: string; description: string | null
+  project_id: string; project_handle: string; project_name: string; memory_count: number
+}
+
+export async function getAllCollections(): Promise<{ collections: GlobalCollection[] }> {
   return client.get('collections').json()
+}
+
+// Global collection lookup by UUID (no project scope). Returns null on 404.
+export async function getCollectionById(id: string): Promise<GlobalCollection | null> {
+  try {
+    const res = await client.get(`collections/${id}`).json<{ collection: GlobalCollection }>()
+    return res.collection
+  } catch {
+    return null
+  }
 }
 
 export async function getProjectCollections(
@@ -3287,6 +3515,18 @@ export async function fsDelete(
   return client.delete('fs/delete', { json: { path: fsPath } }).json()
 }
 
+export interface FsRenameResponse {
+  from: string
+  to: string
+  type: 'file' | 'directory'
+  size: number
+  modified: string
+}
+
+export async function fsRename(from: string, to: string): Promise<FsRenameResponse> {
+  return client.post('fs/rename', { json: { from, to } }).json()
+}
+
 export async function fsCompletions(
   prefix: string
 ): Promise<import('../types').FsCompletionsResponse> {
@@ -3412,8 +3652,8 @@ export interface AgentQuestion {
   description?: string
   fields: AgentQuestionField[]
   created_at: string
-  /** ISO timestamp when the question auto-expires. Internal plumbing — not surfaced in the panel. */
-  expires_at: string
+  /** ISO timestamp when the question auto-expires, or null when it persists indefinitely (the default). Not surfaced in the panel. */
+  expires_at: string | null
   status: 'pending' | 'answered' | 'canceled' | 'expired'
 }
 

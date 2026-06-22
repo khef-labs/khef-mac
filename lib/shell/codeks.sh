@@ -52,7 +52,7 @@ if ! command -v codex &>/dev/null; then
   exit 1
 fi
 
-# --- Nickname resolution for `codeks resume <name>` ---
+# --- Nickname/session resolution for `codeks resume <name>` ---
 # Codex's own `resume` subcommand only knows session UUIDs. Translate khef
 # nicknames here so `codeks resume erica` works the same way `cr briny` does
 # for claude. Bare UUIDs and the no-arg interactive form pass straight through.
@@ -75,10 +75,12 @@ except Exception:
 " 2>/dev/null
 }
 
+RESUME_SESSION_ID=""
+
 if [[ "${1:-}" == "resume" && -n "${2:-}" ]]; then
   # Pass through full UUIDs and any 8+ hex-char prefix unchanged.
   if [[ "$2" =~ ^[0-9a-f-]{8,}$ ]]; then
-    : # codex resume handles it directly
+    RESUME_SESSION_ID="$2"
   else
     nick="$2"
     resolved=$(resolve_codex_nickname "$nick")
@@ -86,6 +88,7 @@ if [[ "${1:-}" == "resume" && -n "${2:-}" ]]; then
       printf "\033[0;90mResuming codex session: \033[1;36m%s\033[0m (%s)\n" "$nick" "$resolved"
       # Rewrite the args so the rest of the script + codex see the UUID.
       set -- "resume" "$resolved" "${@:3}"
+      RESUME_SESSION_ID="$resolved"
     else
       printf "\033[1;31mERROR: No codex session found for nickname '%s'.\033[0m\n" "$nick" >&2
       printf "\033[0;90mTip: run \033[1mcodeks resume\033[0;90m with no name for the interactive picker.\033[0m\n" >&2
@@ -134,15 +137,97 @@ update_iterm_session_vars() {
   local session_id="$1"
   local nickname="$2"
   local short_session_id="${session_id%%-*}"
+  local badge=""
+
+  if [ -n "$nickname" ]; then
+    badge="$nickname ($short_session_id)"
+  fi
+
+  set_iterm_user_var "khef_session" "$session_id"
+  set_iterm_user_var "khef_session_short" "$short_session_id"
+  set_iterm_user_var "khef_nickname" "$nickname"
+  set_iterm_user_var "khef_badge" "$badge"
 
   # Existing iTerm profiles interpolate these historical Claude variable names.
   set_iterm_user_var "claude_session" "$session_id"
   set_iterm_user_var "claude_session_short" "$short_session_id"
   set_iterm_user_var "claude_nickname" "$nickname"
+  set_iterm_user_var "claude_badge" "$badge"
 
   set_iterm_user_var "codex_session" "$session_id"
   set_iterm_user_var "codex_session_short" "$short_session_id"
   set_iterm_user_var "codex_nickname" "$nickname"
+  set_iterm_user_var "codex_badge" "$badge"
+}
+
+find_codex_session_file_by_id() {
+  local wanted="$1"
+  [ -z "$wanted" ] && return 0
+  [ -d "$CODEX_SESSIONS_ROOT" ] || return 0
+
+  find "$CODEX_SESSIONS_ROOT" -type f -name '*.jsonl' -print0 2>/dev/null | python3 -c '
+import json
+import sys
+
+wanted = sys.argv[1].lower()
+paths = [p.decode() for p in sys.stdin.buffer.read().split(b"\0") if p]
+prefix_matches = []
+
+for path in paths:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            first = fh.readline()
+        session_id = str(json.loads(first).get("payload", {}).get("id", "")).lower()
+    except Exception:
+        continue
+    if session_id == wanted:
+        print(path)
+        raise SystemExit(0)
+    if session_id.startswith(wanted):
+        prefix_matches.append(path)
+
+if len(prefix_matches) == 1:
+    print(prefix_matches[0])
+' "$wanted"
+}
+
+register_session_file() {
+  local match="$1"
+  [ -f "$match" ] || return 1
+
+  local body
+  body=$(printf '{"file_path":"%s","pid":%d' "$match" "$$")
+  if [ -n "$TERM_SID" ]; then
+    body="${body},\"terminal_session_id\":\"${TERM_SID}\""
+  fi
+  body="${body}}"
+
+  local response
+  response=$(curl -sf -X POST "$API/api/active-sessions/register-codex" \
+    -H "Content-Type: application/json" \
+    -d "$body" 2>/dev/null) || return 1
+
+  local session_id nickname
+  session_id=$(printf '%s' "$response" | json_field "session_id")
+  nickname=$(printf '%s' "$response" | json_field "nickname")
+  [ -n "$session_id" ] || return 1
+
+  heartbeat_loop "$session_id" "$match" "$HEARTBEAT_INTERVAL_S" &
+  local heartbeat_pid=$!
+
+  {
+    echo "KHEF_SESSION_ID=$session_id"
+    echo "KHEF_NICKNAME=$nickname"
+    echo "KHEF_SESSION_FILE=$match"
+    echo "KHEF_HEARTBEAT_PID=$heartbeat_pid"
+  } > "$STATUS_FILE"
+
+  export KHEF_SESSION_ID="$session_id"
+  export KHEF_NICKNAME="$nickname"
+  export KHEF_SESSION_FILE="$match"
+
+  update_iterm_session_vars "$session_id" "$nickname"
+  return 0
 }
 
 # --- Background heartbeat: keep the session marked active in khef ---
@@ -198,33 +283,7 @@ discover_session() {
 
     [ -z "$match" ] && continue
 
-    local body
-    body=$(printf '{"file_path":"%s","pid":%d' "$match" "$$")
-    if [ -n "$TERM_SID" ]; then
-      body="${body},\"terminal_session_id\":\"${TERM_SID}\""
-    fi
-    body="${body}}"
-
-    local response
-    response=$(curl -sf -X POST "$API/api/active-sessions/register-codex" \
-      -H "Content-Type: application/json" \
-      -d "$body" 2>/dev/null) || return 0
-
-    local session_id nickname
-    session_id=$(printf '%s' "$response" | json_field "session_id")
-    nickname=$(printf '%s' "$response" | json_field "nickname")
-
-    heartbeat_loop "$session_id" "$match" "$HEARTBEAT_INTERVAL_S" &
-    local heartbeat_pid=$!
-
-    {
-      echo "KHEF_SESSION_ID=$session_id"
-      echo "KHEF_NICKNAME=$nickname"
-      echo "KHEF_SESSION_FILE=$match"
-      echo "KHEF_HEARTBEAT_PID=$heartbeat_pid"
-    } > "$STATUS_FILE"
-
-    update_iterm_session_vars "$session_id" "$nickname"
+    register_session_file "$match"
     return 0
   done
 }
@@ -262,8 +321,18 @@ trap 'cleanup; exit 143' TERM
 
 # --- Main ---
 if curl -sf "$API/health" > /dev/null 2>&1; then
-  discover_session "$CWD" &
-  DISCOVERY_PID=$!
+  if [ -n "$RESUME_SESSION_ID" ]; then
+    resume_file=$(find_codex_session_file_by_id "$RESUME_SESSION_ID")
+    if [ -n "$resume_file" ]; then
+      register_session_file "$resume_file" || true
+    else
+      discover_session "$CWD" &
+      DISCOVERY_PID=$!
+    fi
+  else
+    discover_session "$CWD" &
+    DISCOVERY_PID=$!
+  fi
 else
   printf "\033[1;33mWarning: khef API not reachable at %s — Codex session won't be registered.\033[0m\n" "$API"
 fi

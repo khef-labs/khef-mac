@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'preact/hooks'
-import { File, FileCode, FileText, Folder, FolderOpen, ChevronRight, FilePlus, FolderPlus, Trash2, Copy, Undo2 } from 'lucide-preact'
+import { File, FileCode, FileText, Folder, FolderOpen, ChevronRight, FilePlus, FolderPlus, Trash2, Copy, Undo2, SquarePen } from 'lucide-preact'
 import clsx from 'clsx'
-import { fsTree, fsNew, fsDelete } from '../../lib/api'
+import { fsTree, fsNew, fsDelete, fsRename } from '../../lib/api'
 import { formatBytes } from '../../lib/format'
 import type { FsEntry } from '../../types/api'
 import styles from './FileTree.module.css'
@@ -12,6 +12,8 @@ interface FileTreeProps {
   onDirectorySelect?: (path: string) => void
   onFileCreated?: (path: string) => void
   onFileDeleted?: (path: string) => void
+  onFileRenamed?: (fromPath: string, toPath: string) => void
+  onDirectoryRenamed?: (fromPath: string, toPath: string) => void
   selectedPath?: string
   selectedDirectoryPath?: string
   modifiedPaths?: Set<string>
@@ -63,9 +65,11 @@ interface TreeNodeProps {
   refreshDirRequest: { path: string; nonce: number } | null
   revealPath?: string | null
   showHidden?: boolean
+  renameTargetPath?: string
+  renderRenameInput: () => preact.JSX.Element | null
 }
 
-function TreeNode({ entry, depth, selectedPath, selectedDirectoryPath, modifiedPaths, onFileSelect, onContextMenu, inlineInput, renderInlineInput, refreshDirRequest, onDirectorySelect, revealPath, showHidden }: TreeNodeProps) {
+function TreeNode({ entry, depth, selectedPath, selectedDirectoryPath, modifiedPaths, onFileSelect, onContextMenu, inlineInput, renderInlineInput, refreshDirRequest, onDirectorySelect, revealPath, showHidden, renameTargetPath, renderRenameInput }: TreeNodeProps) {
   const [expanded, setExpanded] = useState(false)
   const [children, setChildren] = useState<FsEntry[] | null>(entry.children || null)
   const nodeRef = useRef<HTMLDivElement>(null)
@@ -186,7 +190,11 @@ function TreeNode({ entry, depth, selectedPath, selectedDirectoryPath, modifiedP
             <FileIcon name={entry.name} />
           </>
         )}
-        <span class={styles.name}>{entry.name}</span>
+        {renameTargetPath === entry.path ? (
+          renderRenameInput()
+        ) : (
+          <span class={styles.name}>{entry.name}</span>
+        )}
       </div>
       {isDir && expanded && children && children.map((child) => (
         <TreeNode
@@ -204,6 +212,8 @@ function TreeNode({ entry, depth, selectedPath, selectedDirectoryPath, modifiedP
           onDirectorySelect={onDirectorySelect}
           revealPath={revealPath}
           showHidden={showHidden}
+          renameTargetPath={renameTargetPath}
+          renderRenameInput={renderRenameInput}
         />
       ))}
       {isInlineTarget && renderInlineInput(depth + 1)}
@@ -211,7 +221,7 @@ function TreeNode({ entry, depth, selectedPath, selectedDirectoryPath, modifiedP
   )
 }
 
-export function FileTree({ rootPath, onFileSelect, onDirectorySelect, onFileCreated, onFileDeleted, selectedPath, selectedDirectoryPath, modifiedPaths, createRootRequest, revealPath, showHidden, onRevertFile, refreshNonce }: FileTreeProps) {
+export function FileTree({ rootPath, onFileSelect, onDirectorySelect, onFileCreated, onFileDeleted, onFileRenamed, onDirectoryRenamed, selectedPath, selectedDirectoryPath, modifiedPaths, createRootRequest, revealPath, showHidden, onRevertFile, refreshNonce }: FileTreeProps) {
   const [entries, setEntries] = useState<FsEntry[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -221,10 +231,15 @@ export function FileTree({ rootPath, onFileSelect, onDirectorySelect, onFileCrea
   const [inlineError, setInlineError] = useState<string | null>(null)
   const [pendingDeleteEntry, setPendingDeleteEntry] = useState<FsEntry | null>(null)
   const [refreshDirRequest, setRefreshDirRequest] = useState<{ path: string; nonce: number } | null>(null)
+  const [renameTarget, setRenameTarget] = useState<FsEntry | null>(null)
+  const [renameValue, setRenameValue] = useState('')
+  const [renameError, setRenameError] = useState<string | null>(null)
   const submittingRef = useRef(false)
+  const renameSubmittingRef = useRef(false)
   const refreshNonceRef = useRef(0)
   const treeRef = useRef<HTMLDivElement>(null)
   const inlineFieldRef = useRef<HTMLInputElement>(null)
+  const renameFieldRef = useRef<HTMLInputElement>(null)
   const deleteModalRef = useRef<HTMLDivElement>(null)
 
   const refreshRoot = useCallback(() => {
@@ -398,6 +413,126 @@ export function FileTree({ rootPath, onFileSelect, onDirectorySelect, onFileCrea
     }
   }, [contextMenu, rootPath])
 
+  const startRename = useCallback(() => {
+    const entry = contextMenu?.entry
+    if (!entry) return
+    setContextMenu(null)
+    setRenameTarget(entry)
+    setRenameValue(entry.name)
+    setRenameError(null)
+  }, [contextMenu])
+
+  const cancelRename = useCallback(() => {
+    setRenameTarget(null)
+    setRenameValue('')
+    setRenameError(null)
+  }, [])
+
+  const handleRenameSubmit = useCallback(async () => {
+    if (renameSubmittingRef.current) return
+    if (!renameTarget) return
+    const trimmed = renameValue.trim()
+    if (!trimmed) {
+      cancelRename()
+      return
+    }
+    if (trimmed === renameTarget.name) {
+      cancelRename()
+      return
+    }
+    if (trimmed.includes('/')) {
+      setRenameError('Name cannot contain "/"')
+      return
+    }
+    renameSubmittingRef.current = true
+    const parentPath = renameTarget.path.substring(0, renameTarget.path.lastIndexOf('/'))
+    const toPath = `${parentPath}/${trimmed}`
+    const fromPath = renameTarget.path
+    const wasDir = renameTarget.type === 'directory'
+    try {
+      await fsRename(fromPath, toPath)
+      // Refresh listings so the new name appears
+      if (parentPath === rootPath || !parentPath) {
+        refreshRoot()
+      } else {
+        requestDirRefresh(parentPath)
+        refreshRoot()
+      }
+      if (wasDir) {
+        onDirectoryRenamed?.(fromPath, toPath)
+      } else {
+        onFileRenamed?.(fromPath, toPath)
+      }
+      setRenameTarget(null)
+      setRenameValue('')
+      setRenameError(null)
+    } catch (err: any) {
+      setRenameError(err?.message || 'Failed to rename')
+    } finally {
+      renameSubmittingRef.current = false
+    }
+  }, [renameTarget, renameValue, cancelRename, refreshRoot, requestDirRefresh, rootPath, onFileRenamed, onDirectoryRenamed])
+
+  // Focus the inline rename input when it appears
+  useEffect(() => {
+    if (!renameTarget) return
+    let frame = 0
+    let attempts = 0
+    const focusField = () => {
+      const field = renameFieldRef.current
+      if (field) {
+        field.focus()
+        // Select the basename without the extension if there is one
+        const dotIdx = field.value.lastIndexOf('.')
+        if (dotIdx > 0) {
+          field.setSelectionRange(0, dotIdx)
+        } else {
+          field.select()
+        }
+        return
+      }
+      if (attempts < 4) {
+        attempts += 1
+        frame = requestAnimationFrame(focusField)
+      }
+    }
+    frame = requestAnimationFrame(focusField)
+    return () => {
+      if (frame) cancelAnimationFrame(frame)
+    }
+  }, [renameTarget?.path])
+
+  const renderRenameInput = useCallback(() => {
+    if (!renameTarget) return null
+    return (
+      <span class={styles.renameWrap}>
+        <input
+          ref={renameFieldRef}
+          class={clsx(styles.renameField, renameError && styles.renameFieldError)}
+          type="text"
+          value={renameValue}
+          onClick={(e: Event) => e.stopPropagation()}
+          onInput={(e) => {
+            setRenameValue((e.target as HTMLInputElement).value)
+            setRenameError(null)
+          }}
+          onKeyDown={(e: KeyboardEvent) => {
+            if (e.key === 'Enter') {
+              e.preventDefault()
+              void handleRenameSubmit()
+            } else if (e.key === 'Escape') {
+              e.preventDefault()
+              cancelRename()
+            }
+          }}
+          onBlur={() => { void handleRenameSubmit() }}
+          spellcheck={false}
+        />
+        {renameError && <span class={styles.renameErrorMsg}>{renameError}</span>}
+      </span>
+    )
+  }, [renameTarget, renameValue, renameError, handleRenameSubmit, cancelRename])
+
   useEffect(() => {
     if (!pendingDeleteEntry) return
     requestAnimationFrame(() => deleteModalRef.current?.querySelector<HTMLButtonElement>('button[autofocus]')?.focus())
@@ -470,6 +605,8 @@ export function FileTree({ rootPath, onFileSelect, onDirectorySelect, onFileCrea
           onDirectorySelect={onDirectorySelect}
           revealPath={revealPath}
           showHidden={showHidden}
+          renameTargetPath={renameTarget?.path}
+          renderRenameInput={renderRenameInput}
         />
       ))}
 
@@ -487,6 +624,11 @@ export function FileTree({ rootPath, onFileSelect, onDirectorySelect, onFileCrea
           <button class={styles.contextMenuItem} onClick={handleCopyPath}>
             <Copy size={14} /> Copy Path
           </button>
+          {contextMenu.entry && (
+            <button class={styles.contextMenuItem} onClick={startRename}>
+              <SquarePen size={14} /> Rename
+            </button>
+          )}
           {contextMenu.entry && contextMenu.entry.type !== 'directory' && modifiedPaths?.has(contextMenu.entry.path) && onRevertFile && (
             <button class={styles.contextMenuItem} onClick={() => {
               const path = contextMenu.entry!.path

@@ -20,7 +20,7 @@ function formatCollectionSummary(col: {
   return lines.join("\n");
 }
 
-function formatDefinitionSummary(def: {
+function formatFolderSummary(def: {
   id: string;
   handle: string;
   name: string;
@@ -193,7 +193,7 @@ export const tools: Tool[] = [
   {
     name: "list_kapi_collections",
     description:
-      "List all kapi collections. Each collection groups definitions, environments, and scripts independently of any khef project.",
+      "List all kapi collections. Each collection groups folders, environments, and scripts independently of any khef project.",
     inputSchema: {
       type: "object",
       properties: {},
@@ -202,7 +202,7 @@ export const tools: Tool[] = [
   {
     name: "create_kapi_collection",
     description:
-      "Create a new kapi collection — the top-level grouping for definitions, environments, and scripts.",
+      "Create a new kapi collection — the top-level grouping for folders, environments, and scripts.",
     inputSchema: {
       type: "object",
       properties: {
@@ -230,7 +230,7 @@ export const tools: Tool[] = [
   {
     name: "delete_kapi_collection",
     description:
-      "Delete a kapi collection and all its definitions, requests, environments, scripts, and runs (cascade).",
+      "Delete a kapi collection and all its folders, requests, environments, scripts, and runs (cascade).",
     inputSchema: {
       type: "object",
       properties: { id: { type: "string" } },
@@ -238,9 +238,9 @@ export const tools: Tool[] = [
     },
   },
   {
-    name: "list_kapi_definitions",
+    name: "list_kapi_folders",
     description:
-      "List kapi API definitions (request groups) for a collection. Each row returns id, handle, name, base_url, and timestamps.",
+      "List kapi folders (request groups) for a collection. Each row returns id, handle, name, base_url, and timestamps.",
     inputSchema: {
       type: "object",
       properties: {
@@ -253,9 +253,9 @@ export const tools: Tool[] = [
     },
   },
   {
-    name: "create_kapi_definition",
+    name: "create_kapi_folder",
     description:
-      "Create a new kapi definition — a group of HTTP requests against a given base URL. Add individual requests via add_kapi_request.",
+      "Create a new kapi folder — a group of HTTP requests against a given base URL. Add individual requests via add_kapi_request.",
     inputSchema: {
       type: "object",
       properties: {
@@ -263,7 +263,7 @@ export const tools: Tool[] = [
           type: "string",
           description: "Collection handle or UUID",
         },
-        handle: { type: "string", description: "Unique kebab-case handle for this definition" },
+        handle: { type: "string", description: "Unique kebab-case handle for this folder" },
         name: { type: "string", description: "Human-readable name" },
         description: { type: "string" },
         base_url: {
@@ -272,15 +272,15 @@ export const tools: Tool[] = [
         },
         default_auth: {
           type: "object",
-          description: "Default auth config applied to requests in this definition",
+          description: "Default auth config applied to requests in this folder",
         },
       },
       required: ["collection_id", "handle", "name"],
     },
   },
   {
-    name: "update_kapi_definition",
-    description: "Update a kapi definition by id. Only provided fields are changed.",
+    name: "update_kapi_folder",
+    description: "Update a kapi folder by id. Only provided fields are changed.",
     inputSchema: {
       type: "object",
       properties: {
@@ -295,8 +295,8 @@ export const tools: Tool[] = [
     },
   },
   {
-    name: "delete_kapi_definition",
-    description: "Delete a kapi definition and all its requests (cascade).",
+    name: "delete_kapi_folder",
+    description: "Delete a kapi folder and all its requests (cascade).",
     inputSchema: {
       type: "object",
       properties: { id: { type: "string" } },
@@ -305,29 +305,29 @@ export const tools: Tool[] = [
   },
   {
     name: "list_kapi_requests",
-    description: "List requests inside a kapi definition, ordered by order_index.",
+    description: "List requests inside a kapi folder, ordered by order_index.",
     inputSchema: {
       type: "object",
       properties: {
-        definition_id: { type: "string" },
+        folder_id: { type: "string" },
       },
-      required: ["definition_id"],
+      required: ["folder_id"],
     },
   },
   {
     name: "add_kapi_request",
     description:
-      "Add a request to a kapi definition. Headers and query_params are arrays of {key, value, enabled} objects.",
+      "Add a request to a kapi folder. Headers and query_params are arrays of {key, value, enabled} objects.",
     inputSchema: {
       type: "object",
       properties: {
-        definition_id: { type: "string" },
+        folder_id: { type: "string" },
         name: { type: "string" },
         method: {
           type: "string",
           enum: ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         },
-        path: { type: "string", description: "Path appended to the definition's base_url" },
+        path: { type: "string", description: "Path appended to the folder's base_url" },
         headers: {
           type: "array",
           items: {
@@ -362,7 +362,7 @@ export const tools: Tool[] = [
           enum: ["json", "xml", "text", "graphql", "html", "yaml"],
         },
       },
-      required: ["definition_id", "name", "method"],
+      required: ["folder_id", "name", "method"],
     },
   },
   {
@@ -423,7 +423,7 @@ export const tools: Tool[] = [
   {
     name: "run_kapi_ad_hoc",
     description:
-      "Execute an unsaved request inside a collection. Useful for quick probes without creating a definition/request first.",
+      "Execute an unsaved request inside a collection. Useful for quick probes without creating a folder/request first.",
     inputSchema: {
       type: "object",
       properties: {
@@ -700,11 +700,11 @@ export async function handleTool(
       return { content: [{ type: "text", text: fmt(result) }] };
     }
 
-    case "list_kapi_definitions": {
-      const result = (await client.listKapiDefinitions(
+    case "list_kapi_folders": {
+      const result = (await client.listKapiFolders(
         args.collection_id as string
       )) as {
-        definitions: Array<{
+        folders: Array<{
           id: string;
           handle: string;
           name: string;
@@ -712,15 +712,15 @@ export async function handleTool(
           updated_at: string;
         }>;
       };
-      if (result.definitions.length === 0) {
-        return { content: [{ type: "text", text: "No kapi definitions in this collection." }] };
+      if (result.folders.length === 0) {
+        return { content: [{ type: "text", text: "No kapi folders in this collection." }] };
       }
-      const text = result.definitions.map(formatDefinitionSummary).join("\n\n");
+      const text = result.folders.map(formatFolderSummary).join("\n\n");
       return { content: [{ type: "text", text }] };
     }
 
-    case "create_kapi_definition": {
-      const result = await client.createKapiDefinition(args.collection_id as string, {
+    case "create_kapi_folder": {
+      const result = await client.createKapiFolder(args.collection_id as string, {
         handle: args.handle as string,
         name: args.name as string,
         description: args.description as string | undefined,
@@ -730,23 +730,23 @@ export async function handleTool(
       return { content: [{ type: "text", text: fmt(result) }] };
     }
 
-    case "update_kapi_definition": {
+    case "update_kapi_folder": {
       const { id, ...rest } = args as { id: string; [k: string]: unknown };
-      const result = await client.updateKapiDefinition(id, rest);
+      const result = await client.updateKapiFolder(id, rest);
       return { content: [{ type: "text", text: fmt(result) }] };
     }
 
-    case "delete_kapi_definition": {
-      const result = await client.deleteKapiDefinition(args.id as string);
+    case "delete_kapi_folder": {
+      const result = await client.deleteKapiFolder(args.id as string);
       return { content: [{ type: "text", text: fmt(result) }] };
     }
 
     case "list_kapi_requests": {
-      const result = (await client.listKapiRequests(args.definition_id as string)) as {
+      const result = (await client.listKapiRequests(args.folder_id as string)) as {
         requests: Array<{ id: string; name: string; method: string; path: string }>;
       };
       if (result.requests.length === 0) {
-        return { content: [{ type: "text", text: "No requests in this definition." }] };
+        return { content: [{ type: "text", text: "No requests in this folder." }] };
       }
       const text = result.requests
         .map((r) => `${r.method.padEnd(6)} ${r.name}\n  path: ${r.path}\n  id: ${r.id}`)
@@ -755,8 +755,8 @@ export async function handleTool(
     }
 
     case "add_kapi_request": {
-      const { definition_id, ...rest } = args as { definition_id: string; [k: string]: unknown };
-      const result = await client.addKapiRequest(definition_id, rest as never);
+      const { folder_id, ...rest } = args as { folder_id: string; [k: string]: unknown };
+      const result = await client.addKapiRequest(folder_id, rest as never);
       return { content: [{ type: "text", text: fmt(result) }] };
     }
 

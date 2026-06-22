@@ -179,11 +179,25 @@ export function formatCommitSearchResults(data: any, args: Record<string, unknow
 
 export function formatSessionSummary(data: any): string {
   const lines: string[] = [];
+  const session = data.session || null;
   const summary = data.summary || null;
   const snapshots = Array.isArray(data.snapshots) ? data.snapshots : [];
   const job = data.job || null;
 
   lines.push('# Session Summary');
+
+  // Session identity block — echoed back so callers (e.g. /rem-summary,
+  // session-historian) can capture session_id, nickname, project, and the
+  // DB row id without an extra round trip. Especially important on the
+  // nickname-resolution path where the caller doesn't know which session
+  // the API picked.
+  if (session) {
+    if (session.nickname) lines.push(`Nickname: ${session.nickname}`);
+    if (session.session_id) lines.push(`Session ID: ${session.session_id}`);
+    if (session.id) lines.push(`Session DB ID: ${session.id}`);
+    if (session.project_handle) lines.push(`Project: ${session.project_handle}`);
+    if (session.assistant_handle) lines.push(`Assistant: ${session.assistant_handle}`);
+  }
 
   if (!summary) {
     lines.push('');
@@ -194,9 +208,11 @@ export function formatSessionSummary(data: any): string {
     return lines.join('\n').trimEnd();
   }
 
+  if (session) lines.push('');
   lines.push(`Snapshot: ${summary.id}`);
-  if (summary.assistant_handle) {
-    lines.push(`Assistant: ${summary.assistant_handle}`);
+  if (summary.assistant_handle && (!session || summary.assistant_handle !== session.assistant_handle)) {
+    // Only print when it adds info beyond the session-level assistant.
+    lines.push(`Snapshot assistant: ${summary.assistant_handle}`);
   }
   if (summary.created_at) {
     lines.push(`Generated: ${summary.created_at.substring(0, 10)}`);

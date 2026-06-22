@@ -1,12 +1,12 @@
 import { Link, useLocation } from 'wouter-preact'
-import { useEffect, useMemo } from 'preact/hooks'
+import { useEffect, useMemo, useState } from 'preact/hooks'
 import { Search, FolderKanban, Bot, ChartBarBig, Settings, Sparkles, MessageSquare, Database, Zap, FileCode, HardDrive, ScrollText, Users, Send, Image as ImageIcon, Bell } from 'lucide-preact'
 import clsx from 'clsx'
 import type { ComponentChildren } from 'preact'
 import { useFetch } from '../../hooks'
 import { getMcpServersHealth } from '../../lib/api'
 import { getDismissedServers } from '../../lib/mcpDismissed'
-import { isDesktopApp } from '../../lib/settings'
+import { getSettings, isPageMetaFooterVisible, subscribeSettings } from '../../lib/settings'
 import { saveSession } from '../../lib/store'
 import { PageMetaFooter } from './PageMetaFooter'
 import { NotificationsProvider, useNotifications } from '../shared/NotificationsContext'
@@ -29,6 +29,7 @@ export function AppShell({ children }: Props) {
 function AppShellInner({ children }: Props) {
   const [location] = useLocation()
   const { total: notificationCount, topSeverity } = useNotifications()
+  const [settings, setSettings] = useState(getSettings)
 
   // Fetch MCP server health for nav badge
   const { data: mcpHealth } = useFetch(
@@ -57,6 +58,8 @@ function AppShellInner({ children }: Props) {
     if (typeof window === 'undefined') return
     saveSession({ lastLocation: location })
   }, [location])
+
+  useEffect(() => subscribeSettings(setSettings), [])
 
   return (
     <div class={styles.shell}>
@@ -231,19 +234,15 @@ function AppShellInner({ children }: Props) {
             )}
             data-testid="nav--alerts"
           >
-            <Bell size={18} />
+            <Bell
+              size={18}
+              class={clsx(
+                notificationCount > 0 && styles.bellActive,
+                notificationCount > 0 && topSeverity === 'error' && styles.bellError,
+                notificationCount > 0 && topSeverity === 'info' && styles.bellInfo
+              )}
+            />
             Alerts
-            {notificationCount > 0 && (
-              <span
-                class={clsx(
-                  styles.badge,
-                  topSeverity === 'error' && styles.badgeError,
-                  topSeverity === 'info' && styles.badgeInfo
-                )}
-              >
-                {notificationCount > 99 ? '99+' : notificationCount}
-              </span>
-            )}
           </Link>
           <Link
             href="/settings"
@@ -261,7 +260,7 @@ function AppShellInner({ children }: Props) {
       </aside>
       <main class={styles.main}>
         <div class={styles.content}>{children}</div>
-        {!isDesktopApp() && <PageMetaFooter />}
+        {isPageMetaFooterVisible(settings) && <PageMetaFooter />}
       </main>
       <NotificationsToasts />
       <QuestionHost />

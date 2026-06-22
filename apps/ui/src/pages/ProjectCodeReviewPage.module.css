@@ -1,10 +1,10 @@
 /* Fixed two-panel layout (mirrors ChatPage) — left sidebar doesn't move at all;
    the entire right column scrolls as one unit, header included. Positioned
-   over the AppShell sidebar (240px) and above the PageMetaFooter (36px). */
+   over the AppShell sidebar (240px) and above the PageMetaFooter. */
 .page {
   position: fixed;
   top: 0;
-  bottom: 36px;
+  bottom: var(--page-meta-footer-height, 36px);
   left: 240px;
   right: 0;
   z-index: 4;

@@ -28,7 +28,7 @@ export interface KapiCollection {
   updated_at: string;
 }
 
-export interface KapiDefinition {
+export interface KapiFolder {
   id: string;
   collection_id: string;
   handle: string;
@@ -45,8 +45,8 @@ export type KapiScriptLanguage = 'javascript' | 'shell';
 
 export interface KapiRequest {
   id: string;
-  definition_id: string;
-  folder_id: string | null;
+  folder_id: string;
+  subfolder_id: string | null;
   name: string;
   method: KapiHttpMethod;
   path: string;
@@ -91,7 +91,7 @@ export interface KapiRun {
   id: string;
   collection_id: string;
   request_id: string | null;
-  definition_id: string | null;
+  folder_id: string | null;
   environment_id: string | null;
   resolved_method: KapiHttpMethod;
   resolved_url: string;

@@ -13,7 +13,7 @@ Named after `/rem` — same hygiene philosophy, applied to session summary conte
 
 `$ARGUMENTS` is one of:
 
-- A **session nickname** (e.g., `daveen`) — the common case. A nickname maps to a lineage of one or more sessions.
+- A **session nickname** (e.g., `daveen`) — the common case. The most-recent session holding that nickname is resolved (live sessions win over ended ones). If you need to curate an older session that shares the nickname, pass that session's file UUID directly instead.
 - A **session file UUID** (from the JSONL filename) or a **database row ID** — targets one session directly.
 
 If omitted, ask which session to revise.
@@ -41,7 +41,6 @@ Call the Task tool with `subagent_type: session-historian` and a prompt that inc
 
 - **`STATUS: NO_SUMMARY`** → tell the user there is no summary to curate. Stop.
 - **`STATUS: NO_MCP`** → the agent had no khef MCP tools in this project's context. Tell the user to add `mcp__khef__*` to this project's `.claude/settings.local.json` allow list, then re-run `/rem-summary`. Stop.
-- **`STATUS: AMBIGUOUS`** → the nickname maps to multiple summarized sessions. Show the user the candidate list and ask which one. Re-invoke the agent (step 1) with the chosen session's file UUID. Do not guess.
 - **`STATUS: OK`** → continue to step 3. Capture from the report: `session_id`, `session_db_id`, `snapshot_id`, `archive_path`, `draft_path`, and `review_markers` (with any marker questions listed beneath the count). The agent does not report char counts — step 3 measures those from disk.
 
 ### 3. Present the draft to the user

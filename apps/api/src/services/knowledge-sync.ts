@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, writeFileSync, unlinkSync, readdirSync, mkdirSync } from 'fs';
+import { existsSync, readFileSync, writeFileSync, unlinkSync, readdirSync, mkdirSync, rmdirSync } from 'fs';
 import { homedir } from 'os';
 import { join } from 'path';
 
@@ -275,57 +275,15 @@ function ensureImportInFile(filePath: string, importLine: string): boolean {
 }
 
 /**
- * Sync project knowledge to disk:
- * 1. Write KF-PROJECT-KNOWLEDGE.md (and overflow files if needed)
- * 2. Clean up stale overflow files
- * 3. Ensure CLAUDE.local.md imports the root file
+ * Sync project knowledge to disk using the v2 per-memory layout.
+ * Delegates to applyProjectKnowledgeV2 — see that function for the on-disk shape.
  */
 export function syncProjectKnowledge(
   knowledge: KnowledgeData,
   location: string,
-  projectHandle: string
+  projectHandle: string,
 ): KnowledgeSyncResultItem[] {
-  const results: KnowledgeSyncResultItem[] = [];
-  const localMdPath = join(location, 'CLAUDE.local.md');
-
-  const files = buildKnowledgeFiles(knowledge, projectHandle);
-
-  // Write each file
-  for (const file of files) {
-    const filePath = join(location, file.filename);
-
-    if (existsSync(filePath)) {
-      const current = readFileSync(filePath, 'utf8');
-      if (normalizeContent(current) === normalizeContent(file.content)) {
-        results.push({ target: filePath, action: 'unchanged' });
-      } else {
-        writeFileSync(filePath, file.content, 'utf8');
-        results.push({ target: filePath, action: 'updated' });
-      }
-    } else {
-      writeFileSync(filePath, file.content, 'utf8');
-      results.push({ target: filePath, action: 'created' });
-    }
-  }
-
-  // Clean up stale overflow files
-  const currentFilenames = new Set(files.map(f => f.filename));
-  const removed = cleanupOverflowFiles(location, KNOWLEDGE_BASE, currentFilenames);
-  for (const removedPath of removed) {
-    results.push({ target: removedPath, action: 'removed' });
-  }
-
-  // Ensure CLAUDE.local.md has import (only root file — chaining handles the rest)
-  const localMdExisted = existsSync(localMdPath);
-  const importChanged = ensureImportInFile(localMdPath, IMPORT_LINE);
-  if (importChanged) {
-    results.push({
-      target: localMdPath,
-      action: localMdExisted ? 'updated' : 'created',
-    });
-  }
-
-  return results;
+  return applyProjectKnowledgeV2(knowledge, location, projectHandle);
 }
 
 // ── User-level knowledge sync ────────────────────────────────────────
@@ -378,57 +336,11 @@ export function buildUserKnowledgeFiles(knowledge: KnowledgeData): FileChunk[] {
 }
 
 /**
- * Sync user knowledge to ~/.claude/:
- * 1. Write KF-USER-KNOWLEDGE.md (and overflow files if needed)
- * 2. Clean up stale overflow files
- * 3. Ensure ~/.claude/CLAUDE.md imports the root file
+ * Sync user knowledge to ~/.claude/ using the v2 per-memory layout.
+ * Delegates to applyUserKnowledgeV2 — see that function for the on-disk shape.
  */
 export function syncUserKnowledge(knowledge: KnowledgeData): KnowledgeSyncResultItem[] {
-  const home = homedir();
-  const claudeDir = join(home, '.claude');
-  const claudeMain = join(claudeDir, 'CLAUDE.md');
-  const results: KnowledgeSyncResultItem[] = [];
-
-  if (!existsSync(claudeDir)) return results;
-
-  const files = buildUserKnowledgeFiles(knowledge);
-
-  // Write each file
-  for (const file of files) {
-    const filePath = join(claudeDir, file.filename);
-
-    if (existsSync(filePath)) {
-      const current = readFileSync(filePath, 'utf8');
-      if (normalizeContent(current) === normalizeContent(file.content)) {
-        results.push({ target: filePath, action: 'unchanged' });
-      } else {
-        writeFileSync(filePath, file.content, 'utf8');
-        results.push({ target: filePath, action: 'updated' });
-      }
-    } else {
-      writeFileSync(filePath, file.content, 'utf8');
-      results.push({ target: filePath, action: 'created' });
-    }
-  }
-
-  // Clean up stale overflow files
-  const currentFilenames = new Set(files.map(f => f.filename));
-  const removed = cleanupOverflowFiles(claudeDir, USER_KNOWLEDGE_BASE, currentFilenames);
-  for (const removedPath of removed) {
-    results.push({ target: removedPath, action: 'removed' });
-  }
-
-  // Ensure CLAUDE.md imports KF-USER-KNOWLEDGE.md
-  const claudeMainExisted = existsSync(claudeMain);
-  const importChanged = ensureImportInFile(claudeMain, USER_KNOWLEDGE_IMPORT);
-  if (importChanged) {
-    results.push({
-      target: claudeMain,
-      action: claudeMainExisted ? 'updated' : 'created',
-    });
-  }
-
-  return results;
+  return applyUserKnowledgeV2(knowledge);
 }
 
 // ── Glossary sync ─────────────────────────────────────────────────────
@@ -512,4 +424,465 @@ export function syncProjectGlossary(location: string): KnowledgeSyncResultItem[]
   }
 
   return results;
+}
+
+// ── v2 knowledge sync: per-memory files, subtype directories ─────────
+//
+// New layout (mirrors per-memory rules sync from earlier work):
+//
+//   <root>/
+//   ├── _index.md                     # root manifest, imports the 3 subtype manifests
+//   ├── commands/
+//   │   ├── _index.md
+//   │   └── project-commands.md
+//   ├── context/
+//   │   ├── _index.md
+//   │   ├── ctx-foo.md
+//   │   └── ctx-bar.md
+//   └── patterns/
+//       ├── _index.md
+//       └── pattern-baz.md
+//
+// Each generated file has <!-- KHEF-KNOWLEDGE-GENERATED --> on line 1 so orphan
+// cleanup can distinguish khef-owned files from hand-authored siblings.
+//
+// CLAUDE.md / CLAUDE.local.md imports the single root manifest path. Legacy
+// KF-PROJECT-KNOWLEDGE.md (and -N.md chain) gets cleaned up on first v2 sync,
+// preserving any hypothetical KF-PROJECT-KNOWLEDGE-MANUAL.md via exact regex.
+
+const V2_KNOWLEDGE_MARKER = '<!-- KHEF-KNOWLEDGE-GENERATED -->';
+
+const LEGACY_PROJECT_KNOWLEDGE_RE = /^KF-PROJECT-KNOWLEDGE(-\d+)?\.md$/;
+const LEGACY_USER_KNOWLEDGE_RE = /^KF-USER-KNOWLEDGE(-\d+)?\.md$/;
+const LEGACY_PROJECT_IMPORT_LINE = '@./KF-PROJECT-KNOWLEDGE.md';
+const LEGACY_USER_IMPORT_LINE = '@~/.claude/KF-USER-KNOWLEDGE.md';
+
+const V2_PROJECT_KNOWLEDGE_DIR = '.khef-knowledge';
+const V2_USER_KNOWLEDGE_DIR = 'knowledge';
+const V2_MANIFEST_FILENAME = '_index.md';
+const V2_PROJECT_IMPORT_LINE = '@./.khef-knowledge/_index.md';
+const V2_USER_IMPORT_LINE = '@~/.claude/knowledge/_index.md';
+
+type KnowledgeSubtype = 'commands' | 'context' | 'patterns';
+
+const SUBTYPE_DIRS: Record<KnowledgeSubtype, string> = {
+  commands: 'commands',
+  context: 'context',
+  patterns: 'patterns',
+};
+
+const SUBTYPE_LABELS: Record<KnowledgeSubtype, string> = {
+  commands: 'Commands',
+  context: 'Context',
+  patterns: 'Patterns',
+};
+
+function escapeRegexLocal(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function sanitizeHandleLocal(handle: string): string {
+  return (handle || '')
+    .replace(/[^a-z0-9-]/gi, '-')
+    .replace(/^-+|-+$/g, '')
+    .toLowerCase();
+}
+
+function writeFileIfChangedV2(
+  filePath: string,
+  content: string,
+): 'created' | 'updated' | 'unchanged' {
+  if (!existsSync(filePath)) {
+    writeFileSync(filePath, content, 'utf8');
+    return 'created';
+  }
+  const original = readFileSync(filePath, 'utf8');
+  if (normalizeContent(original) !== normalizeContent(content)) {
+    writeFileSync(filePath, content, 'utf8');
+    return 'updated';
+  }
+  return 'unchanged';
+}
+
+/**
+ * Render one knowledge memory as a per-file v2 document, or null if the body
+ * is empty. Line 1 is the marker, frontmatter holds the handle, H1 is the title.
+ */
+export function buildKnowledgeFile(memory: KnowledgeMemory): string | null {
+  const body = (memory.content || '').trim();
+  if (!body) return null;
+  const handle = sanitizeHandleLocal(memory.handle);
+  const frontmatter = `---\nhandle: ${handle}\n---\n`;
+  return `${V2_KNOWLEDGE_MARKER}\n${frontmatter}\n# ${memory.title}\n\n${body}\n`;
+}
+
+/**
+ * Render a subtype manifest (commands/_index.md, context/_index.md, etc).
+ * Entries sorted alphabetically by handle. Carries the v2 marker on line 1.
+ */
+export function buildSubtypeManifest(
+  subtype: KnowledgeSubtype,
+  memories: KnowledgeMemory[],
+  scopeLabel: string,
+): string {
+  const sorted = [...memories].sort((a, b) =>
+    a.handle.toLowerCase().localeCompare(b.handle.toLowerCase()),
+  );
+  const label = SUBTYPE_LABELS[subtype];
+  const intro =
+    `# ${label}\n\n` +
+    `${label} memories from the khef ${scopeLabel}. ` +
+    `Auto-generated — do not edit. Each memory lives in its own file alongside this manifest.\n`;
+  const imports = sorted.map((m) => `@./${sanitizeHandleLocal(m.handle)}.md`).join('\n');
+  return `${V2_KNOWLEDGE_MARKER}\n\n${intro}\n${imports}\n`;
+}
+
+/**
+ * Render the root manifest at <root>/_index.md. Imports each subtype's
+ * _index.md when that subtype has at least one memory.
+ */
+export function buildKnowledgeRootManifest(
+  has: Record<KnowledgeSubtype, boolean>,
+  scopeLabel: string,
+): string {
+  const intro =
+    `# Project Knowledge\n\n` +
+    `Knowledge memories from the khef ${scopeLabel}. ` +
+    `Auto-generated — do not edit. Memories live one-per-file under the subtype directories.\n`;
+  const imports: string[] = [];
+  if (has.commands) imports.push(`@./${SUBTYPE_DIRS.commands}/_index.md`);
+  if (has.context) imports.push(`@./${SUBTYPE_DIRS.context}/_index.md`);
+  if (has.patterns) imports.push(`@./${SUBTYPE_DIRS.patterns}/_index.md`);
+  return `${V2_KNOWLEDGE_MARKER}\n\n${intro}\n${imports.join('\n')}\n`;
+}
+
+/**
+ * Delete legacy chained KF-PROJECT-KNOWLEDGE files. Exact regex so a
+ * hypothetical KF-PROJECT-KNOWLEDGE-MANUAL.md is never deleted.
+ */
+export function cleanupLegacyKnowledgeChainFiles(
+  dir: string,
+  pattern: RegExp = LEGACY_PROJECT_KNOWLEDGE_RE,
+): string[] {
+  if (!existsSync(dir)) return [];
+  const removed: string[] = [];
+  try {
+    for (const entry of readdirSync(dir)) {
+      if (pattern.test(entry)) {
+        const fullPath = join(dir, entry);
+        try {
+          unlinkSync(fullPath);
+          removed.push(fullPath);
+        } catch {}
+      }
+    }
+  } catch {}
+  return removed;
+}
+
+/**
+ * Delete khef-owned memory files in `subtypeDir` whose handles aren't in
+ * the current eligible set. Only deletes files starting with the v2 marker —
+ * hand-authored siblings are safe.
+ */
+export function cleanupOrphanedKnowledgeFiles(
+  subtypeDir: string,
+  validHandles: Set<string>,
+): string[] {
+  if (!existsSync(subtypeDir)) return [];
+  const removed: string[] = [];
+  try {
+    for (const entry of readdirSync(subtypeDir)) {
+      if (!entry.endsWith('.md')) continue;
+      if (entry === V2_MANIFEST_FILENAME) continue;
+      const handle = entry.slice(0, -3);
+      if (validHandles.has(handle)) continue;
+      const fullPath = join(subtypeDir, entry);
+      try {
+        const head = readFileSync(fullPath, 'utf8').split('\n', 1)[0] || '';
+        if (head.trim() !== V2_KNOWLEDGE_MARKER) continue; // hand-authored, leave alone
+        unlinkSync(fullPath);
+        removed.push(fullPath);
+      } catch {}
+    }
+  } catch {}
+  return removed;
+}
+
+function ensureImportLineV2(
+  filePath: string,
+  newImportLine: string,
+  legacyImportLine: string,
+): 'created' | 'updated' | 'unchanged' {
+  const existed = existsSync(filePath);
+  const original = existed ? readFileSync(filePath, 'utf8') : '';
+  let content = original;
+
+  // Strip legacy import line if present.
+  content = content.replace(
+    new RegExp(`^[ \\t]*${escapeRegexLocal(legacyImportLine)}[ \\t]*\\n?`, 'gm'),
+    '',
+  );
+  content = content.replace(/\n{3,}/g, '\n\n');
+
+  if (!content.includes(newImportLine)) {
+    if (content && !content.endsWith('\n')) content += '\n';
+    if (content && !/\n\n$/.test(content)) content += '\n';
+    content += `${newImportLine}\n`;
+  }
+
+  if (!existed) {
+    writeFileSync(filePath, content, 'utf8');
+    return 'created';
+  }
+  if (content !== original) {
+    writeFileSync(filePath, content, 'utf8');
+    return 'updated';
+  }
+  return 'unchanged';
+}
+
+function removeImportLineV2(filePath: string, importLine: string): boolean {
+  if (!existsSync(filePath)) return false;
+  const original = readFileSync(filePath, 'utf8');
+  const content = original
+    .replace(new RegExp(`^[ \\t]*${escapeRegexLocal(importLine)}[ \\t]*\\n?`, 'gm'), '')
+    .replace(/\n{3,}/g, '\n\n');
+  if (content !== original) {
+    writeFileSync(filePath, content, 'utf8');
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Apply v2 knowledge sync to a directory (project or user scope). Writes
+ * per-memory files under subtype dirs + manifests at every level + import
+ * line reconciliation. Legacy cleanup runs last (after success) so a
+ * mid-flight failure leaves the legacy chain intact.
+ */
+function applyKnowledgeV2(opts: {
+  knowledge: KnowledgeData;
+  rootDir: string;
+  legacyDir: string;
+  legacyChainRe: RegExp;
+  importTargetFile: string;
+  newImportLine: string;
+  legacyImportLine: string;
+  scopeLabel: string;
+}): KnowledgeSyncResultItem[] {
+  const {
+    knowledge,
+    rootDir,
+    legacyDir,
+    legacyChainRe,
+    importTargetFile,
+    newImportLine,
+    legacyImportLine,
+    scopeLabel,
+  } = opts;
+
+  const results: KnowledgeSyncResultItem[] = [];
+  const subtypeDirs: Record<KnowledgeSubtype, string> = {
+    commands: join(rootDir, SUBTYPE_DIRS.commands),
+    context: join(rootDir, SUBTYPE_DIRS.context),
+    patterns: join(rootDir, SUBTYPE_DIRS.patterns),
+  };
+  const rootManifest = join(rootDir, V2_MANIFEST_FILENAME);
+
+  const buckets: Record<KnowledgeSubtype, KnowledgeMemory[]> = {
+    commands: knowledge.commands,
+    context: knowledge.context,
+    patterns: knowledge.patterns,
+  };
+
+  // Pre-compute eligible memories (non-empty body, valid handle) per subtype.
+  const eligible: Record<KnowledgeSubtype, Array<KnowledgeMemory & { handle: string }>> = {
+    commands: [],
+    context: [],
+    patterns: [],
+  };
+  for (const subtype of ['commands', 'context', 'patterns'] as KnowledgeSubtype[]) {
+    for (const memory of buckets[subtype]) {
+      const handle = sanitizeHandleLocal(memory.handle);
+      if (!handle) continue;
+      if (buildKnowledgeFile({ ...memory, handle }) === null) continue;
+      eligible[subtype].push({ ...memory, handle });
+    }
+  }
+
+  const hasAny = {
+    commands: eligible.commands.length > 0,
+    context: eligible.context.length > 0,
+    patterns: eligible.patterns.length > 0,
+  };
+  const anyEligible = hasAny.commands || hasAny.context || hasAny.patterns;
+
+  if (!anyEligible) {
+    // Empty set — intentional teardown. Legacy cleanup is fine to run upfront here.
+    for (const subtype of ['commands', 'context', 'patterns'] as KnowledgeSubtype[]) {
+      const dir = subtypeDirs[subtype];
+      if (existsSync(dir)) {
+        for (const p of cleanupOrphanedKnowledgeFiles(dir, new Set())) {
+          results.push({ target: p, action: 'removed' });
+        }
+        const manifest = join(dir, V2_MANIFEST_FILENAME);
+        if (existsSync(manifest)) {
+          try {
+            unlinkSync(manifest);
+            results.push({ target: manifest, action: 'removed' });
+          } catch {}
+        }
+        try {
+          rmdirSync(dir);
+        } catch {}
+      }
+    }
+    if (existsSync(rootManifest)) {
+      try {
+        unlinkSync(rootManifest);
+        results.push({ target: rootManifest, action: 'removed' });
+      } catch {}
+    }
+    if (existsSync(rootDir)) {
+      try {
+        rmdirSync(rootDir);
+      } catch {}
+    }
+    if (removeImportLineV2(importTargetFile, newImportLine)) {
+      results.push({ target: importTargetFile, action: 'updated' });
+    }
+    if (removeImportLineV2(importTargetFile, legacyImportLine)) {
+      results.push({ target: importTargetFile, action: 'updated' });
+    }
+    for (const p of cleanupLegacyKnowledgeChainFiles(legacyDir, legacyChainRe)) {
+      results.push({ target: p, action: 'removed' });
+    }
+    return results;
+  }
+
+  // Ensure root + subtype dirs exist for subtypes that have content.
+  if (!existsSync(rootDir)) {
+    mkdirSync(rootDir, { recursive: true });
+  }
+  for (const subtype of ['commands', 'context', 'patterns'] as KnowledgeSubtype[]) {
+    if (hasAny[subtype] && !existsSync(subtypeDirs[subtype])) {
+      mkdirSync(subtypeDirs[subtype], { recursive: true });
+    }
+  }
+
+  // Per-memory file writes.
+  for (const subtype of ['commands', 'context', 'patterns'] as KnowledgeSubtype[]) {
+    for (const memory of eligible[subtype]) {
+      const filePath = join(subtypeDirs[subtype], `${memory.handle}.md`);
+      const fileContent = buildKnowledgeFile(memory);
+      if (fileContent === null) continue;
+      const action = writeFileIfChangedV2(filePath, fileContent);
+      if (action !== 'unchanged') {
+        results.push({ target: filePath, action });
+      }
+    }
+  }
+
+  // Subtype manifests + cleanup of orphans inside each subtype dir.
+  for (const subtype of ['commands', 'context', 'patterns'] as KnowledgeSubtype[]) {
+    const manifestPath = join(subtypeDirs[subtype], V2_MANIFEST_FILENAME);
+    if (hasAny[subtype]) {
+      const action = writeFileIfChangedV2(
+        manifestPath,
+        buildSubtypeManifest(subtype, eligible[subtype], scopeLabel),
+      );
+      if (action !== 'unchanged') {
+        results.push({ target: manifestPath, action });
+      }
+      const validHandles = new Set(eligible[subtype].map((m) => m.handle));
+      for (const p of cleanupOrphanedKnowledgeFiles(subtypeDirs[subtype], validHandles)) {
+        results.push({ target: p, action: 'removed' });
+      }
+    } else {
+      // Subtype became empty — drop its manifest, its orphan files, and dir.
+      if (existsSync(subtypeDirs[subtype])) {
+        for (const p of cleanupOrphanedKnowledgeFiles(subtypeDirs[subtype], new Set())) {
+          results.push({ target: p, action: 'removed' });
+        }
+        if (existsSync(manifestPath)) {
+          try {
+            unlinkSync(manifestPath);
+            results.push({ target: manifestPath, action: 'removed' });
+          } catch {}
+        }
+        try {
+          rmdirSync(subtypeDirs[subtype]);
+        } catch {}
+      }
+    }
+  }
+
+  // Root manifest.
+  const rootAction = writeFileIfChangedV2(
+    rootManifest,
+    buildKnowledgeRootManifest(hasAny, scopeLabel),
+  );
+  if (rootAction !== 'unchanged') {
+    results.push({ target: rootManifest, action: rootAction });
+  }
+
+  // Reconcile import line in CLAUDE.md / CLAUDE.local.md.
+  if (!existsSync(importTargetFile)) {
+    writeFileSync(importTargetFile, '', 'utf8');
+  }
+  const importAction = ensureImportLineV2(importTargetFile, newImportLine, legacyImportLine);
+  if (importAction !== 'unchanged') {
+    results.push({ target: importTargetFile, action: importAction });
+  }
+
+  // Legacy chain cleanup LAST — only after v2 writes + import reconciliation
+  // succeeded, so a mid-flight failure never leaves the user importless.
+  for (const p of cleanupLegacyKnowledgeChainFiles(legacyDir, legacyChainRe)) {
+    results.push({ target: p, action: 'removed' });
+  }
+
+  return results;
+}
+
+/**
+ * Sync project knowledge under <location>/.khef-knowledge/ with the v2 layout
+ * (per-memory files in subtype dirs + manifests + import line update). Migrates
+ * legacy KF-PROJECT-KNOWLEDGE chain files in the same call.
+ */
+export function applyProjectKnowledgeV2(
+  knowledge: KnowledgeData,
+  location: string,
+  projectHandle: string,
+): KnowledgeSyncResultItem[] {
+  return applyKnowledgeV2({
+    knowledge,
+    rootDir: join(location, V2_PROJECT_KNOWLEDGE_DIR),
+    legacyDir: location,
+    legacyChainRe: LEGACY_PROJECT_KNOWLEDGE_RE,
+    importTargetFile: join(location, 'CLAUDE.local.md'),
+    newImportLine: V2_PROJECT_IMPORT_LINE,
+    legacyImportLine: LEGACY_PROJECT_IMPORT_LINE,
+    scopeLabel: `"${projectHandle}" project`,
+  });
+}
+
+/**
+ * Sync user knowledge under ~/.claude/knowledge/ with the v2 layout. Migrates
+ * legacy KF-USER-KNOWLEDGE chain files in the same call.
+ */
+export function applyUserKnowledgeV2(knowledge: KnowledgeData): KnowledgeSyncResultItem[] {
+  const home = homedir();
+  const claudeDir = join(home, '.claude');
+  if (!existsSync(claudeDir)) return [];
+  return applyKnowledgeV2({
+    knowledge,
+    rootDir: join(claudeDir, V2_USER_KNOWLEDGE_DIR),
+    legacyDir: claudeDir,
+    legacyChainRe: LEGACY_USER_KNOWLEDGE_RE,
+    importTargetFile: join(claudeDir, 'CLAUDE.md'),
+    newImportLine: V2_USER_IMPORT_LINE,
+    legacyImportLine: LEGACY_USER_IMPORT_LINE,
+    scopeLabel: '"user" project',
+  });
 }

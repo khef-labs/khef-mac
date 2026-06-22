@@ -431,6 +431,18 @@
   background: color-mix(in srgb, var(--accent) 8%, transparent);
 }
 
+.filterClaude .filterDot { background: #d97757; }
+.filterClaude:not(:disabled):hover {
+  border-color: color-mix(in srgb, #d97757 40%, var(--border));
+  background: color-mix(in srgb, #d97757 8%, transparent);
+}
+
+.filterCodex .filterDot { background: #10a37f; }
+.filterCodex:not(:disabled):hover {
+  border-color: color-mix(in srgb, #10a37f 40%, var(--border));
+  background: color-mix(in srgb, #10a37f 8%, transparent);
+}
+
 .searchSection {
   margin-bottom: var(--space-4);
 }

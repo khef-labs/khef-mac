@@ -5,6 +5,7 @@ export interface Settings {
   layout: {
     pageWidth: number
     boardMaxWidth: number
+    showPageMetaFooter: boolean
   }
   diagram: {
     defaultMaxWidth: number
@@ -76,6 +77,24 @@ export interface Settings {
     watchEnabled: boolean
     tiers: Array<{ threshold: number; severity: 'info' | 'warning' | 'error' }>
   }
+  /** Notification channel toggles.
+   *  - triggered.bell: in-app bell + toast for triggered-job completion only.
+   *  - kdag.liveMessage: live-message delivery on any job with notify_live_session_id set.
+   *  - desktop.osBanner: server-side native macOS banners for opted-in advisories/jobs. */
+  notifications: {
+    triggered: {
+      bell: boolean
+    }
+    kdag: {
+      liveMessage: boolean
+    }
+    /** Server-side native OS banner (macOS) for opted-in advisory/job events.
+     *  Fires from the API independent of any browser tab. Distinct from the
+     *  browser Notification mirror (which is gated only on browser permission). */
+    desktop: {
+      osBanner: boolean
+    }
+  }
   editor: {
     scratchHome: string
     scratchDrawer: {
@@ -88,6 +107,7 @@ const DEFAULT_SETTINGS: Settings = {
   layout: {
     pageWidth: 900,
     boardMaxWidth: 1600,
+    showPageMetaFooter: true,
   },
   diagram: {
     defaultMaxWidth: 800,
@@ -187,6 +207,17 @@ const DEFAULT_SETTINGS: Settings = {
       { threshold: 0.9, severity: 'error' },
     ],
   },
+  notifications: {
+    triggered: {
+      bell: true,
+    },
+    kdag: {
+      liveMessage: true,
+    },
+    desktop: {
+      osBanner: true,
+    },
+  },
   editor: {
     scratchHome: '',
     scratchDrawer: {
@@ -197,6 +228,7 @@ const DEFAULT_SETTINGS: Settings = {
 
 let cachedSettings: Settings | null = null
 let cachedMetadata: Record<string, SettingsMetadata> | null = null
+const settingsListeners = new Set<(settings: Settings) => void>()
 
 // Parse a value based on its type
 function parseValue(value: string, valueType: string): string | number | boolean {
@@ -235,6 +267,9 @@ function flatToNested(
     layout: {
       pageWidth: getTypedValue('layout.pageWidth', DEFAULT_SETTINGS.layout.pageWidth),
       boardMaxWidth: getTypedValue('layout.boardMaxWidth', DEFAULT_SETTINGS.layout.boardMaxWidth),
+      showPageMetaFooter: flat['layout.showPageMetaFooter'] !== undefined
+        ? flat['layout.showPageMetaFooter'] === 'true'
+        : DEFAULT_SETTINGS.layout.showPageMetaFooter,
     },
     diagram: {
       defaultMaxWidth: getTypedValue('diagram.defaultMaxWidth', DEFAULT_SETTINGS.diagram.defaultMaxWidth),
@@ -379,6 +414,23 @@ function flatToNested(
         } catch { return DEFAULT_SETTINGS.sessionContext.tiers }
       })(),
     },
+    notifications: {
+      triggered: {
+        bell: flat['notifications.triggered.bell'] !== undefined
+          ? flat['notifications.triggered.bell'] === 'true'
+          : DEFAULT_SETTINGS.notifications.triggered.bell,
+      },
+      kdag: {
+        liveMessage: flat['notifications.kdag.live_message'] !== undefined
+          ? flat['notifications.kdag.live_message'] === 'true'
+          : DEFAULT_SETTINGS.notifications.kdag.liveMessage,
+      },
+      desktop: {
+        osBanner: flat['notifications.desktop.os_banner'] !== undefined
+          ? flat['notifications.desktop.os_banner'] === 'true'
+          : DEFAULT_SETTINGS.notifications.desktop.osBanner,
+      },
+    },
     editor: {
       scratchHome: getStringValue('editor.scratchHome', DEFAULT_SETTINGS.editor.scratchHome),
       scratchDrawer: {
@@ -396,6 +448,9 @@ function nestedToFlat(settings: Partial<Settings>): Record<string, string> {
   }
   if (settings.layout?.boardMaxWidth !== undefined) {
     flat['layout.boardMaxWidth'] = String(settings.layout.boardMaxWidth)
+  }
+  if (settings.layout?.showPageMetaFooter !== undefined) {
+    flat['layout.showPageMetaFooter'] = String(settings.layout.showPageMetaFooter)
   }
   if (settings.diagram?.defaultMaxWidth !== undefined) {
     flat['diagram.defaultMaxWidth'] = String(settings.diagram.defaultMaxWidth)
@@ -502,6 +557,15 @@ function nestedToFlat(settings: Partial<Settings>): Record<string, string> {
   if (settings.sessionContext?.tiers !== undefined) {
     flat['session.context.warn.tiers'] = JSON.stringify(settings.sessionContext.tiers)
   }
+  if (settings.notifications?.triggered?.bell !== undefined) {
+    flat['notifications.triggered.bell'] = String(settings.notifications.triggered.bell)
+  }
+  if (settings.notifications?.kdag?.liveMessage !== undefined) {
+    flat['notifications.kdag.live_message'] = String(settings.notifications.kdag.liveMessage)
+  }
+  if (settings.notifications?.desktop?.osBanner !== undefined) {
+    flat['notifications.desktop.os_banner'] = String(settings.notifications.desktop.osBanner)
+  }
   if (settings.editor?.scratchHome !== undefined) {
     flat['editor.scratchHome'] = settings.editor.scratchHome
   }
@@ -519,11 +583,13 @@ export async function loadSettings(): Promise<Settings> {
     cachedMetadata = response.metadata
     cachedSettings = flatToNested(response.settings, cachedMetadata)
     applyCssVariables(cachedSettings)
+    notifySettingsListeners(cachedSettings)
     return cachedSettings
   } catch (error) {
     console.warn('Error loading settings from API, using defaults:', error)
     cachedSettings = DEFAULT_SETTINGS
     applyCssVariables(cachedSettings)
+    notifySettingsListeners(cachedSettings)
     return cachedSettings
   }
 }
@@ -534,6 +600,7 @@ export async function saveSettings(settings: Partial<Settings>): Promise<Setting
   cachedMetadata = response.metadata
   cachedSettings = flatToNested(response.settings, cachedMetadata)
   applyCssVariables(cachedSettings)
+  notifySettingsListeners(cachedSettings)
   return cachedSettings
 }
 
@@ -546,6 +613,9 @@ function applyCssVariables(settings: Settings): void {
   const root = document.documentElement
   root.style.setProperty('--page-max-width', `${settings.layout.pageWidth}px`)
   root.style.setProperty('--board-max-width', `${settings.layout.boardMaxWidth}px`)
+  const footerHeight = isPageMetaFooterVisible(settings) ? 36 : 0
+  root.style.setProperty('--page-meta-footer-height', `${footerHeight}px`)
+  root.style.setProperty('--page-meta-footer-height-negative', `${-footerHeight}px`)
 }
 
 export function getSettings(): Settings {
@@ -558,4 +628,17 @@ export function getSettingsMetadata(): Record<string, SettingsMetadata> | null {
 
 export function isDesktopApp(): boolean {
   return getSettings().desktop.active
+}
+
+export function isPageMetaFooterVisible(settings = getSettings()): boolean {
+  return !settings.desktop.active && settings.layout.showPageMetaFooter
+}
+
+function notifySettingsListeners(settings: Settings): void {
+  for (const listener of settingsListeners) listener(settings)
+}
+
+export function subscribeSettings(listener: (settings: Settings) => void): () => void {
+  settingsListeners.add(listener)
+  return () => settingsListeners.delete(listener)
 }

@@ -12,7 +12,7 @@ Generate short summary labels for sessions that are missing them. Runs as a fork
 
 `$ARGUMENTS` determines scope:
 
-- **nickname** (e.g., `leann`) — summarize all sessions sharing that nickname (lineage)
+- **nickname** (e.g., `leann`) — summarize all sessions sharing that nickname
 - **session UUID** — summarize a single session
 - **project handle** (e.g., `khef`) — summarize all sessions in that project missing summaries
 - Empty — summarize all sessions missing summaries (up to 50)
@@ -25,9 +25,8 @@ Based on the argument type:
 
 **Nickname:**
 ```
-get_session_lineage(nickname: "<name>")
+query_khef(sql: "SELECT s.id, s.session_id, s.nickname, s.summary, s.message_count, s.started_at FROM sessions s WHERE s.nickname = '<name>' AND (s.summary IS NULL OR s.summary = '') ORDER BY s.started_at ASC")
 ```
-Filter to sessions where summary is null or empty.
 
 **Session UUID:**
 ```

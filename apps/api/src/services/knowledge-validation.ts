@@ -42,7 +42,7 @@ interface RuleMemoryRow {
  * Calculate the current aggregate size of knowledge memories for a project.
  * Returns the estimated total size and how many files it would span.
  * Mirrors the disk-sync filter: excludes deprecated and any memory with
- * sync_to_disk metadata = 'false'.
+ * sync_to_claude metadata = 'false'.
  */
 export async function getKnowledgeAggregateSize(projectId: string): Promise<SizeInfo> {
   const rows = await query<KnowledgeMemoryRow>(
@@ -57,7 +57,7 @@ export async function getKnowledgeAggregateSize(projectId: string): Promise<Size
        AND COALESCE(
          (SELECT mm.value FROM memory_metadata mm
           JOIN metadata md ON md.id = mm.metadata_id
-          WHERE mm.memory_id = m.id AND md.entity_type = 'memory' AND md.field = 'sync_to_disk'
+          WHERE mm.memory_id = m.id AND md.entity_type = 'memory' AND md.field = 'sync_to_claude'
           LIMIT 1),
          'true'
        ) <> 'false'`,
@@ -108,7 +108,7 @@ export async function getKnowledgeAggregateSize(projectId: string): Promise<Size
  * Calculate the current aggregate size of assistant-rule memories for a project.
  * Returns the estimated total size and how many files it would span.
  * Mirrors the disk-sync filter: excludes deprecated and any rule with
- * sync_to_disk metadata = 'false'.
+ * sync_to_claude metadata = 'false'.
  */
 export async function getRulesAggregateSize(projectId: string): Promise<SizeInfo> {
   const rows = await query<RuleMemoryRow>(
@@ -122,7 +122,7 @@ export async function getRulesAggregateSize(projectId: string): Promise<SizeInfo
        AND COALESCE(
          (SELECT mm.value FROM memory_metadata mm
           JOIN metadata md ON md.id = mm.metadata_id
-          WHERE mm.memory_id = m.id AND md.entity_type = 'memory' AND md.field = 'sync_to_disk'
+          WHERE mm.memory_id = m.id AND md.entity_type = 'memory' AND md.field = 'sync_to_claude'
           LIMIT 1),
          'true'
        ) <> 'false'`,

@@ -121,7 +121,7 @@ The MCP server (`mcp-server/`) provides 140+ tools for memory management and pip
 - `query_khef` / `query_kvec` / `query_kdag` - Direct read-only SQL
 - `export_kdag_job` - Export all job inputs/outputs to disk
 - `export_job_definition` - Export a definition + its prompts and code scripts as seed-compatible files
-- `get_session_lineage_token_count` - Estimate the token cost of rehydrating a session lineage by nickname (no file writes)
+- `get_session_summary` - Return the latest archived summary snapshot for a session (the top entry on the session Summaries page's Summaries tab). Defaults to the calling session when no args are passed; accepts `nickname`, `id`, or `session_uuid`. Primary source for the `/get-session-summary` skill — use this for the detailed catchup form.
 - `read_trace_log` - Read and format khef log files (trace, api-errors, api, workers, ui, debug) with filtering
 
 Tip: If you already know the project handle, call tools directly with it (no need for `get_project` first).

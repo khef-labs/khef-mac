@@ -1,24 +1,26 @@
 ---
 name: kapi
-description: This skill should be used when the user asks to "test an API endpoint", "create an API definition", "add a kapi request", "build a request for {service} API", "scaffold a JWT signer", "save this curl", "run a request against {host}", or wants to check an HTTP call without leaving khef. Also triggers on bare "kapi", "create a kapi def", "create a kapi collection", or requests to turn a curl/OpenAPI spec into saved requests.
+description: This skill should be used when the user asks to "test an API endpoint", "create a kapi folder", "add a kapi request", "build a request for {service} API", "scaffold a JWT signer", "save this curl", "run a request against {host}", or wants to check an HTTP call without leaving khef. Also triggers on bare "kapi", "create a kapi folder" (formerly "create a kapi def"/"definition"), "create a kapi collection", or requests to turn a curl/OpenAPI spec into saved requests.
 ---
 
 # Kapi — Built-in API Tool
 
-Kapi is khef's in-repo replacement for Postman/Insomnia/curl. It stores **Collections** (the top-level grouping), **Definitions**, **Requests**, **Environments** with secret-aware **EnvVars**, and a **Run history** in the `kapi.*` Postgres schema. Kapi collections are independent of khef projects — pick or create one before adding definitions.
+Kapi is khef's in-repo replacement for Postman/Insomnia/curl. It stores **Collections** (the top-level grouping), **Folders** (formerly "definitions" — the visual groups in the sidebar), **Requests**, **Environments** with secret-aware **EnvVars**, and a **Run history** in the `kapi.*` Postgres schema. Kapi collections are independent of khef projects — pick or create one before adding folders.
 
 Requests execute server-side through `undici` with manual redirect handling (3xx surfaces to the caller — sidesteps the known undici auth-leakage CVE class).
 
 ## Resource model
 
 ```
-collection ──▶ definition (base_url, default_auth)
+collection ──▶ folder (base_url, default_auth)
                  └── request (method, path, headers, query, body,
                               pre_script_content, test_script_content)
 collection ──▶ environment (one active at a time)
                  └── env_var (plaintext or is_secret=true, AES-256-GCM encrypted)
 collection ──▶ runs (append-only, redacted auth headers)
 ```
+
+Folders live in `kapi.folders` (renamed from `kapi.definitions` in migration 20260528125348). Nested subfolders inside a folder live in `kapi.subfolders` (renamed from `kapi.request_folders`) and are not exposed in the UI today.
 
 Pre- and test-scripts are plain text columns on the request row — no separate scripts table, no attach/detach step. Deleting a request takes its scripts with it. To reuse a script across requests, use `copy_kapi_script` or regenerate via the `generate_kapi_*_script` tools.
 
@@ -32,9 +34,9 @@ For a new API you want to test:
    ```
    create_kapi_collection(handle: "stripe", name: "Stripe API")
    ```
-2. **Create the definition** with a placeholder base URL — promote the host to an env var from the start so swapping environments doesn't require re-editing the definition.
+2. **Create the folder** with a placeholder base URL — promote the host to an env var from the start so swapping environments doesn't require re-editing the folder.
    ```
-   create_kapi_definition(
+   create_kapi_folder(
      collection_id: "<handle-or-uuid>",
      handle: "<kebab-case>",
      name: "<human name>",
@@ -44,7 +46,7 @@ For a new API you want to test:
 3. **Add requests** for each endpoint, using `{{var}}` placeholders for any path segment that varies across environments (host, account ID, project ID, etc.)
    ```
    add_kapi_request(
-     definition_id: "<uuid>",
+     folder_id: "<uuid>",
      name: "Get user",
      method: "GET",
      path: "/v2/users/{{userId}}",
@@ -73,7 +75,7 @@ Parse the curl into fields and call `add_kapi_request` once. Don't ask multiple 
 | curl flag | kapi field |
 |-----------|-----------|
 | `-X METHOD` / `--request` | `method` |
-| bare URL | split into `base_url` (definition) + `path` (request) |
+| bare URL | split into `base_url` (folder) + `path` (request) |
 | `-H "Key: Value"` / `--header` | `headers` entry |
 | `?k=v&k2=v2` | `query_params` entries |
 | `-d` / `--data` / `--data-raw` | `body_content` (set `body_type: "raw"`, `body_language: "json"` if it parses) |
@@ -82,7 +84,7 @@ Parse the curl into fields and call `add_kapi_request` once. Don't ask multiple 
 
 ## When the user pastes OpenAPI
 
-Use `import_openapi` once the tool exists (not yet wired — for now, read the spec, create a definition, and loop `add_kapi_request` per operation).
+Use `import_openapi` once the tool exists (not yet wired — for now, read the spec, create a folder, and loop `add_kapi_request` per operation).
 
 ## Auth patterns
 
@@ -103,8 +105,8 @@ To apply the same script to several requests, generate it once on one request th
 | Purpose | Tool |
 |---------|------|
 | List / create collections | `list_kapi_collections`, `create_kapi_collection`, `update_kapi_collection`, `delete_kapi_collection` |
-| List definitions in a collection | `list_kapi_definitions` |
-| Create / modify definitions | `create_kapi_definition`, `update_kapi_definition`, `delete_kapi_definition` |
+| List folders in a collection | `list_kapi_folders` |
+| Create / modify folders | `create_kapi_folder`, `update_kapi_folder`, `delete_kapi_folder` |
 | Create / modify requests | `add_kapi_request`, `update_kapi_request`, `delete_kapi_request`, `list_kapi_requests` |
 | Execute | `run_kapi_request`, `run_kapi_ad_hoc` |
 | History | `list_kapi_runs`, `get_kapi_run` |
@@ -114,7 +116,7 @@ To apply the same script to several requests, generate it once on one request th
 
 ## Important caveats
 
-- **Collection identifiers accept both UUIDs and handles.** Tools like `list_kapi_definitions` resolve `collection_id: "stripe"` to the matching collection.
+- **Collection identifiers accept both UUIDs and handles.** Tools like `list_kapi_folders` resolve `collection_id: "stripe"` to the matching collection.
 - **Path parameters**: use `{{varName}}` placeholders (Postman-compatible). Not `:param`.
 - **Path storage**: if a request's `path` is already absolute (`https://…`), the runner uses it verbatim and skips the base_url join. Normal case: store relative paths and let `base_url` prepend.
 - **Redirects are not followed**. 3xx responses surface with `Location` intact — users testing OAuth / SAML flows want to see every hop.
@@ -138,7 +140,7 @@ To apply the same script to several requests, generate it once on one request th
 ## Anti-patterns
 
 - Don't create a new collection per request — group by API or organization (e.g. one collection per service or vendor).
-- Don't create a new definition per request — group by host/API inside the collection.
+- Don't create a new folder per request — group by host/API inside the collection.
 - Don't put secrets in `headers` verbatim — reference an env var via `{{var}}`.
 - Don't call `query_kapi` (raw SQL) when a dedicated tool exists — it doesn't redact secrets on all columns as aggressively as the REST path.
 - Don't use the UI's "insecure TLS" toggle against anything outside localhost/sandbox hosts.

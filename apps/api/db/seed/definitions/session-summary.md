@@ -34,6 +34,7 @@ steps:
       single_prompt_handle: summarize-session-single
       update_prompt_handle: update-session-summary
       include_generated_at: true
+      include_session_nickname: true
       merge_template: "## Segment {{index}}\n\n{{output}}"
       synthesis_timeout_ms: 12000000
 ---

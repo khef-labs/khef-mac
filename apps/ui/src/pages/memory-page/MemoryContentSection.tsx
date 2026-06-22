@@ -1,5 +1,6 @@
 import type { RefObject } from 'preact'
 import { Pencil, Search, X, ImagePlus, ListTree, MessageSquareText, Send, Save, Volume2, Pause, Play, Square } from 'lucide-preact'
+import { ContentStyleMenu } from './ContentStyleMenu'
 import clsx from 'clsx'
 import { CodeEditor } from '../../components/editor'
 import { SpreadsheetViewer } from '../../components/csv/SpreadsheetViewer'
@@ -48,6 +49,8 @@ interface Props {
   handleInlineSubmit: () => void
   // Actions
   setShowDiscardContentConfirm: (v: boolean) => void
+  onMemoryChange?: (next: Memory) => void
+  projectMetadata?: Record<string, string> | null
 }
 
 export function MemoryContentSection({
@@ -81,6 +84,8 @@ export function MemoryContentSection({
   isSubmittingInline,
   handleInlineSubmit,
   setShowDiscardContentConfirm,
+  onMemoryChange,
+  projectMetadata,
 }: Props) {
   return (
     <div class={styles.sectionWrapper} data-testid="memory-page--content-section">
@@ -198,6 +203,14 @@ export function MemoryContentSection({
             >
               <ListTree size={14} />
             </button>
+            <ContentStyleMenu
+              memory={memory}
+              current={renderer.contentStyle}
+              projectMetadata={projectMetadata}
+              onSaved={onMemoryChange}
+              buttonClass={styles.editButton}
+            />
+
             {tts.isSupported && (
               <div class={styles.ttsMenuContainer}>
                 <button
@@ -309,7 +322,7 @@ export function MemoryContentSection({
             <div key={`${section.start}:${section.heading}`} class={styles.contentSearchSection}>
               <button
                 class={styles.contentSearchSectionHeading}
-                onClick={() => contentSearch.scrollToSearchResult(section.heading)}
+                onClick={() => contentSearch.scrollToSearchResult(section, section.hits[0])}
                 title={`Jump to "${section.heading}"`}
               >
                 {section.heading}
@@ -318,7 +331,7 @@ export function MemoryContentSection({
                 <button
                   key={i}
                   class={styles.contentSearchHit}
-                  onClick={() => contentSearch.scrollToSearchResult(section.heading)}
+                  onClick={() => contentSearch.scrollToSearchResult(section, hit)}
                   dangerouslySetInnerHTML={{
                     __html: hit.excerpt
                       .replace(/&/g, '&amp;')
@@ -409,21 +422,21 @@ export function MemoryContentSection({
             />
         ) : isEditingContent ? (
           <div
-            class={clsx(styles.contentMarkdown, styles.contentMarkdownPreview)}
+            class={clsx(styles.contentMarkdown, styles.contentMarkdownPreview, renderer.contentStyleClass)}
             dangerouslySetInnerHTML={{ __html: renderer.renderedEditContent }}
           />
           ) : memory?.type === 'csv' && memory?.content ? (
             csvViewMode === 'table' ? (
               <SpreadsheetViewer content={memory.content} readOnly />
             ) : (
-              <pre class={styles.contentMarkdown} style={{ whiteSpace: 'pre-wrap', fontFamily: 'var(--font-mono)' }}>{memory.content}</pre>
+              <pre class={clsx(styles.contentMarkdown, renderer.contentStyleClass)} style={{ whiteSpace: 'pre-wrap', fontFamily: 'var(--font-mono)' }}>{memory.content}</pre>
             )
           ) : memory?.type === 'video' && memory?.content && extractVideoUrl(memory.content) ? (
             <>
               <VideoPlayer src={extractVideoUrl(memory.content)!} />
               {renderer.renderedContent && (
                 <div
-                  class={styles.contentMarkdown}
+                  class={clsx(styles.contentMarkdown, renderer.contentStyleClass)}
                   dangerouslySetInnerHTML={{ __html: renderer.renderedContent }}
                 />
               )}
@@ -437,7 +450,7 @@ export function MemoryContentSection({
             </div>
           ) : (
             <div
-              class={styles.contentMarkdown}
+              class={clsx(styles.contentMarkdown, renderer.contentStyleClass)}
               dangerouslySetInnerHTML={{ __html: renderer.renderedContent }}
               data-testid="memory-page--content-markdown"
               onClick={(e) => {

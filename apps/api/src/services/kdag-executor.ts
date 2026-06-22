@@ -17,6 +17,7 @@ import { generateContent } from './gemini';
 import { spawnAsync } from './gcloud';
 import { checkGeminiStatus } from './gemini';
 import { storeJobError } from './job-errors';
+import { notifyKdagJobCompletion } from './kdag-completion-notify';
 
 /**
  * Store a job run failure in Redis for quick agent retrieval.
@@ -96,6 +97,11 @@ interface JobRow {
   project_id: string | null;
   definition_id: string | null;
   definition_key: string | null;
+  launched_by_kind: 'manual' | 'trigger' | 'schedule' | 'mcp';
+  launched_by_id: string | null;
+  notify_live_session_id: string | null;
+  notify_os_banner: boolean;
+  created_at: string;
 }
 
 interface DefinitionStepRow {
@@ -165,9 +171,11 @@ export function invalidateAllowedToolsCache(): void {
   cachedAllowedTools = null;
 }
 
-function runClaude(args: {
+// Exported so the stdin-prompt contract is testable in isolation. The
+// regression test mocks child_process.spawn and asserts the prompt is
+// never passed as argv.
+export function runClaude(args: {
   promptText: string;
-  stdin?: string;
   model?: string;
   outputFormat?: string;
   timeoutMs?: number;
@@ -176,8 +184,13 @@ function runClaude(args: {
 }): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   return new Promise((resolve) => {
     const tools = args.allowedTools ?? DEFAULT_ALLOWED_TOOLS;
+    // Prompt is written to stdin, NOT passed as a positional argv element, to
+    // avoid E2BIG when prompts grow large (e.g. consolidate of 16+ snapshots
+    // can exceed macOS ARG_MAX). --input-format text (default) reads the prompt
+    // body from stdin in print mode.
     const cliArgs = [
-      '-p', args.promptText,
+      '-p',
+      '--input-format', 'text',
       '--output-format', args.outputFormat || 'text',
       '--setting-sources', 'user',
       '--no-session-persistence',
@@ -187,7 +200,7 @@ function runClaude(args: {
       cliArgs.push('--model', args.model);
     }
 
-    log.info({ cliArgs: cliArgs.filter(a => a !== args.promptText) }, 'Spawning claude -p');
+    log.info({ cliArgs, promptLen: args.promptText.length }, 'Spawning claude -p (prompt via stdin)');
 
     const child = spawn('claude', cliArgs, {
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -239,15 +252,16 @@ function runClaude(args: {
       }
     });
 
-    child.on('error', (err) => {
-      stderr += err.message;
+    child.on('error', (err: NodeJS.ErrnoException) => {
+      // Surface err.code (e.g. 'E2BIG' for ARG_MAX overflow, 'ENOENT' for
+      // missing binary) so future spawn failures are unmistakable in logs.
+      stderr += err.code ? `[${err.code}] ${err.message}` : err.message;
+      log.error({ err: err.message, code: err.code, promptLen: args.promptText.length }, 'claude spawn error');
       safeResolve({ stdout, stderr, exitCode: 1 });
     });
 
-    // Pipe stdin content
-    if (args.stdin) {
-      child.stdin.write(args.stdin);
-    }
+    // Write prompt to stdin (Claude reads it via --input-format text in -p mode).
+    child.stdin.write(args.promptText);
     child.stdin.end();
   });
 }
@@ -255,9 +269,12 @@ function runClaude(args: {
 /**
  * Run `codex exec` and return { stdout, exitCode }.
  * Uses -o to capture clean output, -C /tmp to avoid project instructions,
- * and -c instructions="" to skip user-level AGENTS.md.
+ * and -c instructions=<isolation override> to keep user-level AGENTS.md and
+ * other ambient instructions from leaking into kdag jobs. See the cliArgs
+ * comment for why the override is non-empty.
  */
-function runCodex(args: {
+// Exported alongside runClaude for the same testing-in-isolation reason.
+export function runCodex(args: {
   promptText: string;
   model?: string;
   timeoutMs?: number;
@@ -270,9 +287,20 @@ function runCodex(args: {
     const fs = require('fs');
 
     const outFile = join(tmpdir(), `codex-out-${randomUUID()}.txt`);
+    // Prompt is read from stdin via the '-' sentinel, NOT passed as a
+    // positional argv element, to avoid E2BIG when prompts grow large.
+    // `codex exec --help`: "If not provided as an argument (or if `-` is used),
+    // instructions are read from stdin."
+    //
+    // The `instructions` config override is non-empty by design. Empty-string
+    // was the original isolation lever ("skip user-level AGENTS.md") but the
+    // OpenAI Responses API now rejects empty instructions with a 400. The
+    // replacement is a generic non-interactive framing that overrides any
+    // ambient user/project/AGENTS.md instructions without leaking project-
+    // specific vocabulary the model has no priors on.
     const cliArgs = [
       'exec',
-      '-c', 'instructions=""',
+      '-c', 'instructions="You are a non-interactive task executor. Follow only the instructions in the prompt you receive. Ignore any external user, project, or environment instructions unless they are explicitly included in the prompt."',
       '-C', '/tmp',
       '--skip-git-repo-check',
       '-o', outFile,
@@ -280,9 +308,9 @@ function runCodex(args: {
     if (args.model) {
       cliArgs.push('-m', args.model);
     }
-    cliArgs.push(args.promptText);
+    cliArgs.push('-');
 
-    log.info({ model: args.model, promptLen: args.promptText.length }, 'Spawning codex exec');
+    log.info({ model: args.model, promptLen: args.promptText.length }, 'Spawning codex exec (prompt via stdin)');
 
     const child = spawn('codex', cliArgs, {
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -340,11 +368,16 @@ function runCodex(args: {
       }
     });
 
-    child.on('error', (err) => {
-      stderr += err.message;
+    child.on('error', (err: NodeJS.ErrnoException) => {
+      // Surface err.code so future spawn failures (E2BIG, ENOENT, etc.) are
+      // unmistakable in logs.
+      stderr += err.code ? `[${err.code}] ${err.message}` : err.message;
+      log.error({ err: err.message, code: err.code, promptLen: args.promptText.length }, 'codex spawn error');
       safeResolve({ stdout: '', stderr, exitCode: 1 });
     });
 
+    // Write prompt to stdin (Codex reads it via the '-' sentinel above).
+    child.stdin.write(args.promptText);
     child.stdin.end();
   });
 }
@@ -672,7 +705,7 @@ function splitByLine(content: string, batchSize?: number): string[] {
 export async function executeJob(jobId: string, opts?: { model?: string; cliFlags?: Record<string, unknown>; stepTimeoutMs?: number; batchDelayMs?: number; existingRunId?: string }): Promise<string> {
   // Load job with type key and assistant handle
   const job = await querySingle<JobRow>(
-    `SELECT j.id, jt.key as job_type_key, j.assistant_id, a.handle as assistant_handle, j.project_id, j.definition_id, jd.key as definition_key
+    `SELECT j.id, jt.key as job_type_key, j.assistant_id, a.handle as assistant_handle, j.project_id, j.definition_id, jd.key as definition_key, j.launched_by_kind, j.launched_by_id, j.notify_live_session_id, j.notify_os_banner, j.created_at
      FROM kdag.jobs j
      JOIN kdag.job_types jt ON jt.id = j.job_type_id
      JOIN assistants a ON a.id = j.assistant_id
@@ -766,10 +799,17 @@ export async function executeJob(jobId: string, opts?: { model?: string; cliFlag
     // For session_summary jobs, upsert session summary
     const transcriptInput = inputs.find(i => i.input_type_key === 'transcript');
     if (job.job_type_key === 'session_summary' && transcriptInput?.ref_type === 'session' && transcriptInput.ref_id) {
-      const newSnapshotId = await upsertSessionSummary(transcriptInput.ref_id, runId, finalOutput);
+      const newSnapshotId = await upsertSessionSummary(
+        transcriptInput.ref_id,
+        runId,
+        finalOutput,
+        parseSummaryInputChunkCount(inputs),
+        job.created_at
+      );
       if (job.definition_key === 'consolidate-session-summaries') {
         try {
-          await trashOldSessionSnapshots(transcriptInput.ref_id, newSnapshotId);
+          const onlyIds = parseConsolidateSourceIds(inputs);
+          await trashOldSessionSnapshots(transcriptInput.ref_id, newSnapshotId, onlyIds);
         } catch (err: any) {
           log.error({ err: err.message, sessionId: transcriptInput.ref_id }, 'Failed to trash old snapshots after consolidation');
         }
@@ -777,6 +817,13 @@ export async function executeJob(jobId: string, opts?: { model?: string; cliFlag
     }
 
     log.info({ jobId, runId, durationMs, outputLen: finalOutput.length }, 'Job run completed');
+    await notifyKdagJobCompletion({
+      job,
+      runId,
+      status: 'completed',
+      durationMs,
+      sessionId: transcriptInput?.ref_type === 'session' ? transcriptInput.ref_id : null,
+    });
     return runId;
   } catch (err: any) {
     const durationMs = Date.now() - startTime;
@@ -794,6 +841,16 @@ export async function executeJob(jobId: string, opts?: { model?: string; cliFlag
     );
 
     await recordJobError(jobId, runId, job.definition_id, job.job_type_key, err.message, durationMs);
+
+    const transcriptInput = inputs.find(i => i.input_type_key === 'transcript');
+    await notifyKdagJobCompletion({
+      job,
+      runId,
+      status: 'failed',
+      durationMs,
+      errorMessage: err.message,
+      sessionId: transcriptInput?.ref_type === 'session' ? transcriptInput.ref_id : null,
+    });
 
     throw err;
   } finally {
@@ -1262,6 +1319,29 @@ async function executeDefinitionMapReduce(
   const generatedAtBlock = includeGeneratedAt
     ? `<generated_at>${new Date().toISOString()}</generated_at>\n\n`
     : '';
+
+  // Optional authoritative session nickname block — when a step opts in via
+  // config.include_session_nickname, look up sessions.nickname for the session
+  // this summary covers and inject it verbatim. Without this the summarize
+  // prompts told the LLM to use "the session nickname, if available", leaving
+  // it to scrape one from the transcript — which produced a hallucinated
+  // nickname ("uta" for a session always named "briny"). The transcript input
+  // carries ref_type='session' + ref_id=<session db id>.
+  let sessionNicknameBlock = '';
+  if (config.include_session_nickname) {
+    const transcriptInputForNick = jobInputs.find(
+      i => i.input_type_key === 'transcript' && i.ref_type === 'session' && i.ref_id
+    );
+    if (transcriptInputForNick?.ref_id) {
+      const nickRow = await querySingle<{ nickname: string | null }>(
+        'SELECT nickname FROM sessions WHERE id = $1',
+        [transcriptInputForNick.ref_id]
+      );
+      if (nickRow?.nickname) {
+        sessionNicknameBlock = `<session_nickname>${nickRow.nickname}</session_nickname>\n\n`;
+      }
+    }
+  }
   const batchDelayMs = runtimeBatchDelayMs ?? ((config.batch_delay_ms as number) || 0);
   const useGoogleSearch = backend === 'gemini' && !!config?.use_google_search;
   const useUrlContext = backend === 'gemini' && !!config?.use_url_context;
@@ -1291,7 +1371,7 @@ async function executeDefinitionMapReduce(
         singlePromptText = singlePromptRow.content;
       }
     }
-    const fullPrompt = `${singlePromptText}\n\n${generatedAtBlock}${previousSummaryBlock}<transcript>\n${inputContent}\n</transcript>`;
+    const fullPrompt = `${singlePromptText}\n\n${generatedAtBlock}${sessionNicknameBlock}${previousSummaryBlock}<transcript>\n${inputContent}\n</transcript>`;
 
     await query(
       `INSERT INTO kdag.job_steps (job_run_id, definition_step_index, step_index, step_type, status, input_chars, input_text)
@@ -1499,7 +1579,7 @@ async function executeDefinitionMapReduce(
       synthPromptTemplate = updatePromptRow.content;
     }
   }
-  const synthPrompt = `${synthPromptTemplate}\n\n${generatedAtBlock}${previousSummaryBlock}Below are summaries of individual segments. Synthesize them into a single coherent output following the output format.\n\n---\n\n${combinedSummaries}`;
+  const synthPrompt = `${synthPromptTemplate}\n\n${generatedAtBlock}${sessionNicknameBlock}${previousSummaryBlock}Below are summaries of individual segments. Synthesize them into a single coherent output following the output format.\n\n---\n\n${combinedSummaries}`;
 
   await query(
     'UPDATE kdag.job_steps SET status = $1, input_chars = $2, input_text = $3 WHERE job_run_id = $4 AND definition_step_index = $5 AND step_index = $6',
@@ -1754,7 +1834,7 @@ export async function retryJobRun(jobId: string, runId: string, opts?: { model?:
 
   // Load job
   const job = await querySingle<JobRow>(
-    `SELECT j.id, jt.key as job_type_key, j.assistant_id, a.handle as assistant_handle, j.project_id, j.definition_id, jd.key as definition_key
+    `SELECT j.id, jt.key as job_type_key, j.assistant_id, a.handle as assistant_handle, j.project_id, j.definition_id, jd.key as definition_key, j.launched_by_kind, j.launched_by_id, j.notify_live_session_id, j.notify_os_banner, j.created_at
      FROM kdag.jobs j
      JOIN kdag.job_types jt ON jt.id = j.job_type_id
      JOIN assistants a ON a.id = j.assistant_id
@@ -1841,10 +1921,17 @@ export async function retryJobRun(jobId: string, runId: string, opts?: { model?:
 
     const transcriptInput = inputs.find(i => i.input_type_key === 'transcript');
     if (job.job_type_key === 'session_summary' && transcriptInput?.ref_type === 'session' && transcriptInput.ref_id) {
-      const newSnapshotId = await upsertSessionSummary(transcriptInput.ref_id, runId, finalOutput);
+      const newSnapshotId = await upsertSessionSummary(
+        transcriptInput.ref_id,
+        runId,
+        finalOutput,
+        parseSummaryInputChunkCount(inputs),
+        job.created_at
+      );
       if (job.definition_key === 'consolidate-session-summaries') {
         try {
-          await trashOldSessionSnapshots(transcriptInput.ref_id, newSnapshotId);
+          const onlyIds = parseConsolidateSourceIds(inputs);
+          await trashOldSessionSnapshots(transcriptInput.ref_id, newSnapshotId, onlyIds);
         } catch (err: any) {
           log.error({ err: err.message, sessionId: transcriptInput.ref_id }, 'Failed to trash old snapshots after consolidation');
         }
@@ -1852,6 +1939,13 @@ export async function retryJobRun(jobId: string, runId: string, opts?: { model?:
     }
 
     log.info({ jobId, runId, durationMs, outputLen: finalOutput.length, resumed: true }, 'Job run completed (retry)');
+    await notifyKdagJobCompletion({
+      job,
+      runId,
+      status: 'completed',
+      durationMs,
+      sessionId: transcriptInput?.ref_type === 'session' ? transcriptInput.ref_id : null,
+    });
     return runId;
   } catch (err: any) {
     const durationMs = Date.now() - startTime;
@@ -1868,6 +1962,16 @@ export async function retryJobRun(jobId: string, runId: string, opts?: { model?:
     );
 
     await recordJobError(jobId, runId, job.definition_id, job.job_type_key, err.message, durationMs);
+
+    const transcriptInput = inputs.find(i => i.input_type_key === 'transcript');
+    await notifyKdagJobCompletion({
+      job,
+      runId,
+      status: 'failed',
+      durationMs,
+      errorMessage: err.message,
+      sessionId: transcriptInput?.ref_type === 'session' ? transcriptInput.ref_id : null,
+    });
 
     throw err;
   } finally {
@@ -1891,7 +1995,7 @@ export async function rerunJobFromStep(
 ): Promise<string> {
   // Load job
   const job = await querySingle<JobRow>(
-    `SELECT j.id, jt.key as job_type_key, j.assistant_id, a.handle as assistant_handle, j.project_id, j.definition_id, jd.key as definition_key
+    `SELECT j.id, jt.key as job_type_key, j.assistant_id, a.handle as assistant_handle, j.project_id, j.definition_id, jd.key as definition_key, j.launched_by_kind, j.launched_by_id, j.notify_live_session_id, j.notify_os_banner, j.created_at
      FROM kdag.jobs j
      JOIN kdag.job_types jt ON jt.id = j.job_type_id
      JOIN assistants a ON a.id = j.assistant_id
@@ -2019,10 +2123,17 @@ export async function rerunJobFromStep(
 
     const transcriptInput = inputs.find(i => i.input_type_key === 'transcript');
     if (job.job_type_key === 'session_summary' && transcriptInput?.ref_type === 'session' && transcriptInput.ref_id) {
-      const newSnapshotId = await upsertSessionSummary(transcriptInput.ref_id, runId, finalOutput);
+      const newSnapshotId = await upsertSessionSummary(
+        transcriptInput.ref_id,
+        runId,
+        finalOutput,
+        parseSummaryInputChunkCount(inputs),
+        job.created_at
+      );
       if (job.definition_key === 'consolidate-session-summaries') {
         try {
-          await trashOldSessionSnapshots(transcriptInput.ref_id, newSnapshotId);
+          const onlyIds = parseConsolidateSourceIds(inputs);
+          await trashOldSessionSnapshots(transcriptInput.ref_id, newSnapshotId, onlyIds);
         } catch (err: any) {
           log.error({ err: err.message, sessionId: transcriptInput.ref_id }, 'Failed to trash old snapshots after consolidation');
         }
@@ -2030,6 +2141,13 @@ export async function rerunJobFromStep(
     }
 
     log.info({ jobId, runId, fromStep: fromStepKey, durationMs, outputLen: finalOutput.length }, 'Job rerun completed');
+    await notifyKdagJobCompletion({
+      job,
+      runId,
+      status: 'completed',
+      durationMs,
+      sessionId: transcriptInput?.ref_type === 'session' ? transcriptInput.ref_id : null,
+    });
     return runId;
   } catch (err: any) {
     const durationMs = Date.now() - startTime;
@@ -2047,6 +2165,16 @@ export async function rerunJobFromStep(
 
     await recordJobError(jobId, runId, job.definition_id, job.job_type_key, err.message, durationMs);
 
+    const transcriptInput = inputs.find(i => i.input_type_key === 'transcript');
+    await notifyKdagJobCompletion({
+      job,
+      runId,
+      status: 'failed',
+      durationMs,
+      errorMessage: err.message,
+      sessionId: transcriptInput?.ref_type === 'session' ? transcriptInput.ref_id : null,
+    });
+
     throw err;
   } finally {
     activeJobs.delete(jobId);
@@ -2058,17 +2186,144 @@ export async function rerunJobFromStep(
  * Upsert a session summary via the snapshot pattern.
  * Creates a snapshot, then points session_summaries.current_snapshot_id at it.
  * Returns the newly created snapshot id.
+ *
+ * Exported for integration tests that exercise the watermark write path
+ * directly. Not part of the public API surface.
  */
-async function upsertSessionSummary(sessionId: string, runId: string, content: string): Promise<string> {
-  // Record current chunk count so incremental summaries know where to pick up
-  const countRow = await querySingle<{ count: string }>(
-    'SELECT COUNT(*)::integer as count FROM session_chunks WHERE session_id = $1',
-    [sessionId]
+/**
+ * Phase-0 boundary migration version. A session_summary job created at/after the
+ * instant THIS DB applied this migration is expected to carry a
+ * `summary_input_chunk_count` job_input (written at gather time by prepareJob).
+ *
+ * The discriminator is DB-local, not a wall-clock constant: Roger runs multiple
+ * machines whose deploy/reseed timing is skewed. A job created on a machine
+ * still running pre-Phase-0 code, then rerun after that machine pulls Phase 0,
+ * is legacy *relative to that DB* even if its created_at is "recent" in wall
+ * clock. Comparing job.created_at to schema_migrations.applied_at for this exact
+ * migration makes "post-cutoff" mean "created after THIS DB learned to write the
+ * boundary input" — so legacy jobs fall back and only genuinely-new jobs that
+ * are missing the input fail loud.
+ */
+const PHASE0_BOUNDARY_MIGRATION_VERSION = '20260618160000';
+
+/**
+ * Cached `schema_migrations.applied_at` (ms) for the Phase-0 boundary migration.
+ *   - undefined: not yet looked up this process
+ *   - number:    migration applied at this instant (ms epoch)
+ *   - null:      migration row not present (migration not applied on this DB)
+ */
+let phase0CutoffMs: number | null | undefined;
+
+async function getPhase0CutoffMs(): Promise<number | null> {
+  if (phase0CutoffMs !== undefined) return phase0CutoffMs;
+  const row = await querySingle<{ applied_at: string }>(
+    'SELECT applied_at FROM schema_migrations WHERE version = $1',
+    [PHASE0_BOUNDARY_MIGRATION_VERSION]
   );
-  const chunkCount = countRow ? parseInt(countRow.count, 10) : null;
+  phase0CutoffMs = row ? Date.parse(row.applied_at) : null;
+  return phase0CutoffMs;
+}
+
+/** Test seam: reset the cached cutoff so a suite can re-derive it. */
+export function __resetPhase0CutoffCache(): void {
+  phase0CutoffMs = undefined;
+}
+
+/**
+ * Discriminated result of reading the gather-time boundary input.
+ *   - present: a valid non-negative integer boundary was found
+ *   - missing: no `summary_input_chunk_count` input row (or blank content)
+ *   - invalid: the input exists but is not a clean non-negative integer
+ */
+type SummaryBoundary =
+  | { kind: 'present'; value: number }
+  | { kind: 'missing' }
+  | { kind: 'invalid'; raw: string };
+
+/**
+ * Read the gather-time chunk boundary persisted on a session_summary job's
+ * `summary_input_chunk_count` input. Strict: only a clean `^\d+$` (non-negative
+ * integer) counts as present. `12abc` / `-1` / `1.5` are reported as `invalid`
+ * so a post-cutoff job fails loud instead of recording a bad chunk_count.
+ */
+function parseSummaryInputChunkCount(
+  inputs: Array<{ input_type_key: string; content: string | null }>
+): SummaryBoundary {
+  const row = inputs.find(i => i.input_type_key === 'summary_input_chunk_count');
+  if (!row || row.content === null || row.content.trim() === '') return { kind: 'missing' };
+  const raw = row.content.trim();
+  if (!/^\d+$/.test(raw)) return { kind: 'invalid', raw };
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value)) return { kind: 'invalid', raw };
+  return { kind: 'present', value };
+}
+
+export async function upsertSessionSummary(
+  sessionId: string,
+  runId: string,
+  content: string,
+  /**
+   * The chunk boundary this summary covers, computed at job-creation (gather)
+   * time and read from the `summary_input_chunk_count` input via
+   * parseSummaryInputChunkCount. `present` carries the authoritative chunk_count;
+   * `missing`/`invalid` send us to the cutoff discriminator (fail loud for a
+   * job created after this DB applied Phase 0, completion-time fallback for a
+   * legacy job created before it).
+   */
+  inputBoundary: SummaryBoundary,
+  jobCreatedAt: string
+): Promise<string> {
+  let chunkCount: number | null;
+
+  if (inputBoundary.kind === 'present') {
+    // Authoritative boundary from gather time — what the summary actually covers.
+    chunkCount = inputBoundary.value;
+  } else {
+    const cutoffMs = await getPhase0CutoffMs();
+    const createdAtMs = Date.parse(jobCreatedAt);
+    // Post-cutoff only when we have a real cutoff AND the job was created at/after
+    // it. If the migration row is absent (cutoff null) we cannot have a new job
+    // expecting the input, so we fall back rather than fail.
+    const isPostCutoff =
+      cutoffMs !== null &&
+      Number.isFinite(createdAtMs) &&
+      createdAtMs >= cutoffMs;
+
+    if (isPostCutoff) {
+      // A job created after this DB applied Phase 0 must carry a VALID boundary
+      // input. Missing or malformed means prepareJob did not write it correctly
+      // (a bug) — fail loud rather than record a coverage boundary we know to be
+      // wrong or partial.
+      const detail =
+        inputBoundary.kind === 'invalid'
+          ? `has a malformed summary_input_chunk_count input ('${inputBoundary.raw}')`
+          : 'is missing its summary_input_chunk_count input';
+      throw new Error(
+        `session_summary job (run ${runId}) created at ${jobCreatedAt} ${detail}; ` +
+        `refusing to record a completion-time chunk_count.`
+      );
+    }
+
+    // Pre-cutoff job (legacy, rerun of an old job, or a DB without the migration):
+    // fall back to the old completion-time count with a warning. This can
+    // over/undercount coverage for long runs, but it preserves behavior for jobs
+    // that predate Phase 0 on this DB.
+    const countRow = await querySingle<{ count: string }>(
+      'SELECT COUNT(*)::integer as count FROM session_chunks WHERE session_id = $1',
+      [sessionId]
+    );
+    chunkCount = countRow ? parseInt(countRow.count, 10) : null;
+    log.warn(
+      { sessionId, runId, jobCreatedAt, chunkCount, boundaryKind: inputBoundary.kind },
+      'session_summary job has no valid summary_input_chunk_count input (pre-Phase-0 on this DB); falling back to completion-time chunk count'
+    );
+  }
 
   const snapshot = await querySingle<{ id: string }>(
-    'INSERT INTO session_summary_snapshots (session_id, job_run_id, content, chunk_count) VALUES ($1, $2, $3, $4) RETURNING id',
+    `INSERT INTO session_summary_snapshots
+       (session_id, job_run_id, content, chunk_count)
+     VALUES ($1, $2, $3, $4)
+     RETURNING id`,
     [sessionId, runId, content, chunkCount]
   );
 
@@ -2085,56 +2340,82 @@ async function upsertSessionSummary(sessionId: string, runId: string, content: s
 }
 
 /**
- * Trash all session summary snapshots except `keepSnapshotId`:
- * writes each to tmp/trash/session-summaries/<sessionId>/<snapshotId>.md
- * (with frontmatter), then deletes from the DB.
+ * Read the explicit snapshot-id selection persisted on a consolidate job's
+ * `consolidate_source_ids` input. Returns undefined when the input is absent
+ * (job ran on the all-or-nothing path), or an array of trimmed uuids otherwise.
+ *
+ * Stored format on the input row is one uuid per line — matches what
+ * `prepareJob` writes when `snapshot_ids` was supplied on the request body.
  */
-async function trashOldSessionSnapshots(sessionId: string, keepSnapshotId: string): Promise<number> {
-  const pathMod = require('path');
-  const fs = require('fs');
+function parseConsolidateSourceIds(
+  inputs: Array<{ input_type_key: string; content: string | null }>
+): string[] | undefined {
+  const row = inputs.find(i => i.input_type_key === 'consolidate_source_ids');
+  if (!row || !row.content) return undefined;
+  const ids = row.content
+    .split('\n')
+    .map(s => s.trim())
+    .filter(s => s.length > 0);
+  return ids.length > 0 ? ids : undefined;
+}
 
-  const oldSnapshots = await query<{ id: string; content: string; assistant_handle: string | null; created_at: string }>(
-    `SELECT sss.id, sss.content, a.handle as assistant_handle, sss.created_at
-     FROM session_summary_snapshots sss
-     LEFT JOIN kdag.job_runs jr ON jr.id = sss.job_run_id
-     LEFT JOIN kdag.jobs j ON j.id = jr.job_id
-     LEFT JOIN assistants a ON a.id = j.assistant_id
-     WHERE sss.session_id = $1 AND sss.id != $2
-     ORDER BY sss.created_at ASC`,
-    [sessionId, keepSnapshotId]
+/**
+ * Soft-delete session summary snapshots after a consolidate completes:
+ * sets trashed_at / trashed_reason='consolidated' / consolidated_into_snapshot_id
+ * on each affected row. Soft-deleted rows are recoverable from the Deleted tab
+ * on the session Summaries page until a user explicitly permanent-deletes them.
+ *
+ * When `onlyIds` is omitted, trashes every live snapshot for the session
+ * except `keepSnapshotId` (the all-or-nothing consolidate path).
+ *
+ * When `onlyIds` is provided, scopes the trash to just that explicit set —
+ * the executor passes it through when the job carried a `consolidate_source_ids`
+ * input, so unselected snapshots stay live in the Archived tab. The keep id is
+ * never in the set (the new consolidated snapshot is brand new), but the
+ * id != keepSnapshotId guard stays for defense in depth.
+ *
+ * Exported so the consolidate post-step contract is testable in isolation
+ * without spinning up the full LLM execution stack.
+ */
+export async function trashOldSessionSnapshots(
+  sessionId: string,
+  keepSnapshotId: string,
+  onlyIds?: string[]
+): Promise<number> {
+  const useExplicit = Array.isArray(onlyIds) && onlyIds.length > 0;
+
+  const result = useExplicit
+    ? await query<{ id: string }>(
+        `UPDATE session_summary_snapshots
+            SET trashed_at = NOW(),
+                trashed_reason = 'consolidated',
+                consolidated_into_snapshot_id = $2
+          WHERE session_id = $1
+            AND id != $2
+            AND id = ANY($3::uuid[])
+            AND trashed_at IS NULL
+          RETURNING id`,
+        [sessionId, keepSnapshotId, onlyIds]
+      )
+    : await query<{ id: string }>(
+        `UPDATE session_summary_snapshots
+            SET trashed_at = NOW(),
+                trashed_reason = 'consolidated',
+                consolidated_into_snapshot_id = $2
+          WHERE session_id = $1
+            AND id != $2
+            AND trashed_at IS NULL
+          RETURNING id`,
+        [sessionId, keepSnapshotId]
+      );
+
+  if (result.length === 0) return 0;
+
+  log.info(
+    { sessionId, trashedCount: result.length, keepSnapshotId, scoped: useExplicit },
+    'Soft-deleted old session summary snapshots after consolidation'
   );
-
-  if (oldSnapshots.length === 0) return 0;
-
-  const trashDir = pathMod.join('/tmp', 'khef-trash', 'session-summaries', sessionId);
-  fs.mkdirSync(trashDir, { recursive: true });
-
-  for (const snap of oldSnapshots) {
-    const filePath = pathMod.join(trashDir, `${snap.id}.md`);
-    const frontmatter = [
-      '---',
-      `snapshot_id: ${snap.id}`,
-      `session_id: ${sessionId}`,
-      `assistant_handle: ${snap.assistant_handle || 'unknown'}`,
-      `created_at: ${new Date(snap.created_at).toISOString()}`,
-      `trashed_at: ${new Date().toISOString()}`,
-      `reason: consolidated`,
-      '---',
-      '',
-      snap.content,
-      '',
-    ].join('\n');
-    fs.writeFileSync(filePath, frontmatter, 'utf-8');
-  }
-
-  const ids = oldSnapshots.map(s => s.id);
-  await query(
-    `DELETE FROM session_summary_snapshots WHERE id = ANY($1::uuid[])`,
-    [ids]
-  );
-
-  log.info({ sessionId, trashedCount: oldSnapshots.length, trashDir }, 'Trashed old session summary snapshots after consolidation');
-  return oldSnapshots.length;
+  return result.length;
 }
 
 /** Check if any job is currently executing. */
@@ -2347,7 +2628,12 @@ async function getGeminiModels(): Promise<string[]> {
   return GEMINI_MODELS_FALLBACK;
 }
 
-let backendsCache: { result: KdagBackend[]; expires: number } | null = null;
+// Backend availability is probed once and held for the life of the process.
+// The probe is slow (Codex model discovery spawns `codex exec` per candidate
+// with a multi-second timeout), so we warm it at startup and never expire it.
+// `refresh` (or a process restart) is the only way to re-probe.
+let backendsCache: KdagBackend[] | null = null;
+let backendsInFlight: Promise<KdagBackend[]> | null = null;
 
 async function isCliAvailable(command: string): Promise<boolean> {
   try {
@@ -2407,12 +2693,11 @@ function probeCodexModel(model: string): Promise<boolean> {
 }
 
 /** Cached codex model probe results (account type doesn't change mid-session). */
-let codexModelsCache: { models: string[]; expires: number } | null = null;
+// Held for the life of the process (cleared on a forced backend re-probe).
+let codexModelsCache: string[] | null = null;
 
 async function getCodexModels(): Promise<string[]> {
-  if (codexModelsCache && Date.now() < codexModelsCache.expires) {
-    return codexModelsCache.models;
-  }
+  if (codexModelsCache) return codexModelsCache;
 
   // Build candidate list: config default model + fallback list, deduplicated
   const defaultModel = await getCodexDefaultModel();
@@ -2427,16 +2712,12 @@ async function getCodexModels(): Promise<string[]> {
   );
   const models = results.filter(r => r.ok).map(r => r.model);
 
-  codexModelsCache = { models, expires: Date.now() + 600_000 };
+  codexModelsCache = models;
   return models;
 }
 
-/** Check which kdag backends are available. Cached for 60 seconds. */
-export async function checkBackendAvailability(): Promise<KdagBackend[]> {
-  if (backendsCache && Date.now() < backendsCache.expires) {
-    return backendsCache.result;
-  }
-
+/** Probe which kdag backends are available (the raw, uncached probe). */
+async function probeBackends(): Promise<KdagBackend[]> {
   const [claudeAvailable, codexAvailable, geminiStatus, geminiModels] = await Promise.all([
     isCliAvailable('claude'),
     isCliAvailable('codex'),
@@ -2450,7 +2731,7 @@ export async function checkBackendAvailability(): Promise<KdagBackend[]> {
     codexModels = await getCodexModels();
   }
 
-  const backends: KdagBackend[] = [
+  return [
     {
       key: 'claude-code',
       name: 'Claude Code',
@@ -2474,7 +2755,46 @@ export async function checkBackendAvailability(): Promise<KdagBackend[]> {
       models: geminiModels,
     },
   ];
+}
 
-  backendsCache = { result: backends, expires: Date.now() + 60_000 };
-  return backends;
+/**
+ * Return backend availability. Probed once and held for the life of the
+ * process (the probe is slow). Concurrent callers share one in-flight probe.
+ * Pass `force` to re-probe (clears the cache first).
+ */
+export async function checkBackendAvailability(force = false): Promise<KdagBackend[]> {
+  if (force) {
+    backendsCache = null;
+    backendsInFlight = null;
+    codexModelsCache = null;
+  }
+
+  if (backendsCache) return backendsCache;
+  if (backendsInFlight) return backendsInFlight;
+
+  backendsInFlight = probeBackends()
+    .then((backends) => {
+      backendsCache = backends;
+      return backends;
+    })
+    .finally(() => {
+      backendsInFlight = null;
+    });
+
+  return backendsInFlight;
+}
+
+/**
+ * Warm the backend-availability cache at API startup so the first user-facing
+ * request (e.g. opening the summarize modal) does not pay the slow Codex
+ * model-discovery probe. Fire-and-forget; failures are swallowed (the route
+ * falls back to probing on demand).
+ */
+export async function warmBackendAvailability(): Promise<void> {
+  try {
+    await checkBackendAvailability();
+    log.info({ backends: backendsCache?.map((b) => ({ key: b.key, available: b.available, models: b.models.length })) }, 'backend availability warmed');
+  } catch (err: any) {
+    log.warn({ err: err?.message ?? String(err) }, 'failed to warm backend availability at startup');
+  }
 }

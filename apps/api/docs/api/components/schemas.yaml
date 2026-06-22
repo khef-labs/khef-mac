@@ -3475,13 +3475,41 @@ CreateKdagJobBody:
       description: Model override for execution
     mode:
       type: string
-      enum: [full, incremental]
-      description: "Session summary mode: full (default) or incremental (requires existing summary)"
+      enum: [full, incremental, consolidate]
+      description: >
+        Session summary mode: full (default), incremental (requires an existing
+        summary; only new chunks are summarized), or consolidate (merge
+        every live archived snapshot plus every compaction for the session
+        into a single new snapshot — or, when snapshot_ids is set, only that
+        explicit subset).
+    snapshot_ids:
+      type: array
+      items:
+        type: string
+        format: uuid
+      description: >
+        Optional explicit selection for mode='consolidate'. When present, only
+        the listed session_summary_snapshots are merged; compactions are
+        excluded since the explicit set is treated as narrowing. The server
+        validates that every id exists, belongs to the resolved session, and
+        is live (trashed_at IS NULL); at least 2 ids are required (consolidate
+        needs ≥2 sources). Persisted on the job's consolidate_source_ids
+        input row so the post-step soft-delete only trashes the explicit set
+        — unselected live snapshots stay in Archived.
     inputs:
       type: object
       additionalProperties:
         type: string
       description: "Input values keyed by input type (e.g., { prompt: '...', transcript: '...' }). Used with definition_key."
+    notify_live_session_id:
+      type: string
+      nullable: true
+      description: >
+        Optional file UUID (sessions.session_id — what list_active_sessions returns,
+        NOT the DB UUID) of a session that should receive a live message in its
+        inbox when this job completes. Stored verbatim into
+        kdag.jobs.notify_live_session_id. Skip the field to leave the job silent.
+        See notifications.kdag.live_message in settings for the global toggle.
 
 RunKdagJobBody:
   type: object
@@ -3503,6 +3531,14 @@ RunKdagJobBody:
       type: boolean
       description: "If true (default), queue the job when another is running. If false, return 409."
       default: true
+    notify_live_session_id:
+      type: string
+      nullable: true
+      description: >
+        Optional file UUID of a session that should receive a live message in
+        its inbox when this run completes. When set, UPDATEs kdag.jobs.notify_live_session_id
+        before queueing/starting the run. Rejected with 409 if the job's latest
+        run is already completed (cannot set a notify target on a done job).
 
 RetryKdagJobBody:
   type: object

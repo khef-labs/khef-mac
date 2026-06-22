@@ -911,6 +911,44 @@ export const globalCollectionsRoute: FastifyPluginAsync = async (fastify) => {
       })),
     };
   });
+
+  // Global collection lookup by UUID (no project scope). Lets callers resolve a
+  // collection from an id alone without fetching the full list.
+  fastify.get<{ Params: { id: string } }>('/:id', async (request, reply) => {
+    const { id } = request.params;
+
+    if (!UUID_RE.test(id)) {
+      return reply.code(400).send({ error: 'id must be a UUID' });
+    }
+
+    const rows = await query<{
+      id: string;
+      handle: string;
+      name: string;
+      description: string | null;
+      project_id: string;
+      project_handle: string;
+      project_name: string;
+      memory_count: string;
+    }>(
+      `SELECT c.id, c.handle, c.name, c.description, c.project_id,
+              p.handle AS project_handle, p.name AS project_name,
+              COUNT(cm.memory_id)::text AS memory_count
+       FROM collections c
+       JOIN projects p ON c.project_id = p.id
+       LEFT JOIN collection_memories cm ON c.id = cm.collection_id
+       WHERE c.id = $1
+       GROUP BY c.id, p.handle, p.name`,
+      [id]
+    );
+
+    if (rows.length === 0) {
+      return reply.code(404).send({ error: 'Collection not found' });
+    }
+
+    const r = rows[0];
+    return { collection: { ...r, memory_count: parseInt(r.memory_count, 10) } };
+  });
 };
 
 /**

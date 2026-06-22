@@ -1,7 +1,7 @@
 .page {
   position: fixed;
   top: 0;
-  bottom: 36px; /* room for PageMetaFooter bar */
+  bottom: var(--page-meta-footer-height, 36px); /* room for PageMetaFooter bar */
   left: 240px; /* AppShell sidebar width */
   right: 0;
   z-index: 4;
@@ -16,7 +16,7 @@
   bottom: 0;
   left: 240px;
   right: 0;
-  height: 36px;
+  height: var(--page-meta-footer-height, 36px);
   background: var(--bg);
   border-top: 1px solid var(--border);
   z-index: 4;

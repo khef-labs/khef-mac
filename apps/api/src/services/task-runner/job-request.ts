@@ -1,0 +1,770 @@
+/**
+ * Shared internal entry points for creating (and optionally starting) kdag jobs
+ * from a request body. Extracted from apps/api/src/routes/kdag-jobs.ts so the
+ * task-runner background worker, future automation flows, and the existing HTTP
+ * routes all go through one set of functions with identical validation and
+ * side-effects.
+ *
+ * Three exports:
+ *
+ *   - resolveDefinitionId(body)         — derive kdag.job_definitions.id
+ *   - createKdagJobFromRequest(body)    — create kdag.jobs row + inputs
+ *   - createAndRunKdagJobFromRequest()  — create job AND start/queue a run
+ *
+ * Validation failures throw KdagJobRequestError with a numeric statusCode that
+ * mirrors the HTTP status the route used to return. Route wrappers catch this
+ * error and translate to reply.status().send().
+ */
+
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { query, querySingle } from '../../db/client';
+import { executeJob, hasPoolCapacity } from '../kdag-executor';
+import { logger } from '../../lib/logger';
+
+const log = logger.child({ component: 'kdag-job-request' });
+
+export interface KdagJobRequestBody {
+  assistant_handle?: string;
+  job_type?: string;
+  definition_key?: string;
+  session_id?: string;
+  prompt_text?: string;
+  system_prompt_text?: string;
+  model?: string;
+  cli_flags?: Record<string, unknown>;
+  mode?: 'full' | 'incremental' | 'consolidate';
+  /**
+   * Optional narrowing for `mode: 'consolidate'`. When present, only these
+   * snapshots are merged (compactions are excluded). When absent, the gather
+   * uses every live snapshot + every compaction for the session.
+   *
+   * Each id must exist, belong to the resolved session, and be live
+   * (`trashed_at IS NULL`); at least 2 ids are required since consolidate
+   * needs ≥2 sources.
+   */
+  snapshot_ids?: string[];
+  project_id?: string;
+  inputs?: Record<string, string>;
+  notify_os_banner?: boolean;
+}
+
+export interface RunOptions {
+  /** Whether to enqueue when the worker pool is full. Default true (matches POST /job/:id/run). */
+  queue?: boolean;
+  /** Override the per-step timeout used by the queue worker when starting later. */
+  stepTimeoutMs?: number;
+  /** Pacing between map_reduce batches when starting later. */
+  batchDelayMs?: number;
+}
+
+/**
+ * Identifies what caused a job to be created. Persisted on kdag.jobs.launched_by_kind
+ * and launched_by_id. Used by the completion-notification hook to decide
+ * whether (and on whose behalf) to alert the user — see
+ * apps/api/src/services/kdag-completion-notify.ts.
+ *
+ * The schema CHECK accepts 'schedule' from day one so schedule-launched
+ * notifications can be added later without a migration; today only 'trigger'
+ * matters for notifications.
+ */
+export interface LaunchContext {
+  kind: 'manual' | 'trigger' | 'schedule' | 'mcp';
+  id: string | null;
+}
+
+/**
+ * Delivery targets requested when the job completes. The notifier shim
+ * (kdag-completion-notify.ts) reads kdag.jobs.notify_live_session_id and
+ * kdag.jobs.notify_os_banner to decide which opt-in channels to fire.
+ *
+ * `liveSessionId` is the FILE UUID (sessions.session_id, varchar) — NOT the
+ * DB UUID (sessions.id) — because that is the value sendLiveMessage /
+ * check_live_messages address by. Callers must resolve their DB UUIDs to
+ * file UUIDs before passing this in. `null` (or omitting the param entirely)
+ * leaves notify_live_session_id NULL → no live message sent. osBanner defaults
+ * false unless the request body explicitly carries notify_os_banner: true.
+ */
+export interface NotifyTarget {
+  liveSessionId: string | null;
+  osBanner?: boolean;
+}
+
+export class KdagJobRequestError extends Error {
+  statusCode: number;
+  extra?: Record<string, unknown>;
+  constructor(statusCode: number, message: string, extra?: Record<string, unknown>) {
+    super(message);
+    this.name = 'KdagJobRequestError';
+    this.statusCode = statusCode;
+    this.extra = extra;
+  }
+}
+
+function isPathLikeInput(typeKey: string): boolean {
+  return typeKey === 'path' || typeKey.endsWith('_path') || typeKey.endsWith('_dir');
+}
+
+function normalizeKdagInputContent(typeKey: string, content: string): string {
+  if (!isPathLikeInput(typeKey)) return content;
+
+  const trimmed = content.trim();
+  if (!trimmed) return content;
+
+  let normalized = trimmed;
+  if (normalized === '~') {
+    normalized = os.homedir();
+  } else if (normalized.startsWith('~/')) {
+    normalized = path.join(os.homedir(), normalized.slice(2));
+  }
+
+  return normalized;
+}
+
+function definitionKeyForBody(body: KdagJobRequestBody): string | undefined {
+  if (body.definition_key) return body.definition_key;
+  if (body.job_type === 'session_summary') {
+    if (body.mode === 'consolidate') return 'consolidate-session-summaries';
+    return 'session-summary';
+  }
+  return body.job_type;
+}
+
+/**
+ * Resolve the kdag.job_definitions.id for this request, or null when the
+ * request describes a job_type that has no associated definition (e.g. the
+ * legacy 'custom' job_type with just a prompt_text). Used both by job-creation
+ * and by schedule/trigger create/update routes to derive job_definition_id
+ * from the kdag_job_request without trusting the client to keep them in sync.
+ */
+export async function resolveDefinitionId(body: KdagJobRequestBody): Promise<string | null> {
+  const defKey = definitionKeyForBody(body);
+  if (!defKey) return null;
+
+  const def = await querySingle<{ id: string }>(
+    'SELECT id FROM kdag.job_definitions WHERE key = $1',
+    [defKey]
+  );
+
+  if (body.definition_key && !def) {
+    throw new KdagJobRequestError(400, `Unknown definition_key: ${body.definition_key}`);
+  }
+  return def?.id ?? null;
+}
+
+interface PreparedInput {
+  typeKey: string;
+  content: string | null;
+  refType: string | null;
+  refId: string | null;
+}
+
+interface PreparedJob {
+  definitionId: string | null;
+  defKey: string | null;
+  jobTypeId: number;
+  jobTypeKey: string;
+  assistantId: string;
+  projectId: string | null;
+  inputs: PreparedInput[];
+}
+
+/**
+ * Validate the request and gather every row that needs to be inserted, without
+ * actually inserting. Throws KdagJobRequestError on any validation failure.
+ * The session_summary specialized path and the slack-channel-sync auto-resolve
+ * happen here because both need to inspect / mutate `body.inputs` before
+ * inserts run.
+ */
+async function prepareJob(body: KdagJobRequestBody): Promise<PreparedJob> {
+  if (!body.job_type && !body.definition_key) {
+    throw new KdagJobRequestError(400, 'job_type or definition_key is required');
+  }
+
+  const definitionId = await resolveDefinitionId(body);
+  const defKey = definitionKeyForBody(body) ?? null;
+
+  const jobTypeKey = body.job_type || (body.definition_key === 'session-summary' ? 'session_summary' : 'custom');
+  const jobType = await querySingle<{ id: number }>(
+    'SELECT id FROM kdag.job_types WHERE key = $1',
+    [jobTypeKey]
+  );
+  if (!jobType) {
+    throw new KdagJobRequestError(400, `Unknown job_type: ${jobTypeKey}`);
+  }
+
+  const assistantHandle = body.assistant_handle || 'claude-code';
+  const assistant = await querySingle<{ id: string }>(
+    'SELECT id FROM assistants WHERE handle = $1',
+    [assistantHandle]
+  );
+  if (!assistant) {
+    throw new KdagJobRequestError(400, `Unknown assistant: ${assistantHandle}`);
+  }
+
+  let promptText = body.prompt_text || '';
+  let projectId: string | null = null;
+
+  if (body.project_id) {
+    const project = await querySingle<{ id: string }>(
+      'SELECT id FROM projects WHERE id::text = $1 OR handle = $1 OR LOWER(name) = LOWER($1)',
+      [body.project_id]
+    );
+    if (project) {
+      projectId = project.id;
+    }
+  }
+
+  const inputs: PreparedInput[] = [];
+
+  if (body.job_type === 'session_summary') {
+    if (!body.session_id) {
+      throw new KdagJobRequestError(400, 'session_id is required for session_summary jobs');
+    }
+
+    let session = await querySingle<{ id: string; project_id: string | null; nickname: string | null; name: string | null; session_id: string }>(
+      'SELECT id, project_id, nickname, name, session_id FROM sessions WHERE id = $1',
+      [body.session_id]
+    );
+    if (!session) {
+      session = await querySingle<{ id: string; project_id: string | null; nickname: string | null; name: string | null; session_id: string }>(
+        'SELECT id, project_id, nickname, name, session_id FROM sessions WHERE session_id = $1',
+        [body.session_id]
+      );
+    }
+    if (!session) {
+      throw new KdagJobRequestError(404, 'Session not found');
+    }
+
+    const existingRun = await querySingle<{ id: string; status: string }>(
+      `SELECT jr.id, jr.status FROM kdag.job_runs jr
+       JOIN kdag.jobs j ON j.id = jr.job_id
+       JOIN kdag.job_types jt ON jt.id = j.job_type_id
+       JOIN kdag.job_inputs ji ON ji.job_id = j.id
+       JOIN kdag.input_types it ON it.id = ji.input_type_id
+       WHERE jt.key = 'session_summary'
+         AND it.key = 'transcript'
+         AND ji.ref_type = 'session'
+         AND ji.ref_id = $1
+         AND jr.status IN ('pending', 'running')
+       LIMIT 1`,
+      [session.id]
+    );
+    if (existingRun) {
+      throw new KdagJobRequestError(409,
+        `A ${existingRun.status} summary run already exists for this session`,
+        { run_id: existingRun.id }
+      );
+    }
+
+    projectId = session.project_id;
+
+    const isConsolidate = body.mode === 'consolidate';
+    const isIncremental = body.mode === 'incremental';
+
+    if (isConsolidate) {
+      // Explicit selection: gather only the supplied snapshots and skip
+      // compactions. Validation is strict — every id must exist, belong to
+      // this session, and be live. The "≥2 sources" rule still applies but
+      // now only counts the explicit set.
+      const explicitIds = body.snapshot_ids;
+      const useExplicit = Array.isArray(explicitIds) && explicitIds.length > 0;
+
+      if (useExplicit && explicitIds!.length < 2) {
+        throw new KdagJobRequestError(400, 'snapshot_ids must contain at least 2 ids');
+      }
+
+      let snapshots: Array<{ id: string; content: string; assistant_handle: string | null; created_at: string; chunk_count: number | null }>;
+
+      if (useExplicit) {
+        snapshots = await query<{ id: string; content: string; assistant_handle: string | null; created_at: string; chunk_count: number | null }>(
+          `SELECT sss.id, sss.content, a.handle as assistant_handle, sss.created_at, sss.chunk_count
+           FROM session_summary_snapshots sss
+           LEFT JOIN kdag.job_runs jr ON jr.id = sss.job_run_id
+           LEFT JOIN kdag.jobs j ON j.id = jr.job_id
+           LEFT JOIN assistants a ON a.id = j.assistant_id
+           WHERE sss.id = ANY($1::uuid[])
+             AND sss.session_id = $2
+             AND sss.trashed_at IS NULL
+           ORDER BY sss.created_at ASC`,
+          [explicitIds, session.id]
+        );
+
+        if (snapshots.length !== explicitIds!.length) {
+          // Surface the missing ids so the client can correct its selection
+          // (UI should keep them in sync, but stale state happens).
+          const returned = new Set(snapshots.map(s => s.id));
+          const missing = explicitIds!.filter(id => !returned.has(id));
+          throw new KdagJobRequestError(400,
+            `One or more snapshot_ids are invalid for this session (missing, trashed, or foreign): ${missing.join(', ')}`
+          );
+        }
+      } else {
+        snapshots = await query<{ id: string; content: string; assistant_handle: string | null; created_at: string; chunk_count: number | null }>(
+          `SELECT sss.id, sss.content, a.handle as assistant_handle, sss.created_at, sss.chunk_count
+           FROM session_summary_snapshots sss
+           LEFT JOIN kdag.job_runs jr ON jr.id = sss.job_run_id
+           LEFT JOIN kdag.jobs j ON j.id = jr.job_id
+           LEFT JOIN assistants a ON a.id = j.assistant_id
+           WHERE sss.session_id = $1
+             AND sss.trashed_at IS NULL
+           ORDER BY sss.created_at ASC`,
+          [session.id]
+        );
+      }
+
+      const compactions = useExplicit
+        ? []
+        : await query<{ chunk_index: number; content: string }>(
+            `SELECT chunk_index, content
+               FROM session_chunks
+               WHERE session_id = $1
+                 AND (
+                   content LIKE 'User: This session is being continued%'
+                   OR content LIKE '%[Tool: context_compaction]%'
+                 )
+               ORDER BY chunk_index ASC`,
+            [session.id]
+          );
+
+      if (snapshots.length + compactions.length < 2) {
+        throw new KdagJobRequestError(400, 'Consolidate requires at least 2 sources (summary snapshots + compactions combined)');
+      }
+
+      const snapshotParts = snapshots.map((snap, i) => {
+        const date = new Date(snap.created_at).toISOString();
+        const who = snap.assistant_handle || 'unknown';
+        return `## Summary Snapshot ${i + 1} (${who}, ${date})\n\n${snap.content}`;
+      });
+
+      const compactionParts = compactions.map((comp, i) => {
+        return `## Compaction ${i + 1} (chunk ${comp.chunk_index})\n\n${comp.content}`;
+      });
+
+      const joined = [...compactionParts, ...snapshotParts].join('\n\n---\n\n');
+
+      const sessionLabel = session.name || session.session_id;
+      const metaLines: string[] = [];
+      if (session.nickname) metaLines.push(`Session Nickname: ${session.nickname}`);
+      metaLines.push(`Session: ${sessionLabel}`);
+      metaLines.push(`Summary snapshot count: ${snapshots.length}`);
+      metaLines.push(`Compaction count: ${compactions.length}`);
+      if (useExplicit) metaLines.push('Selection: explicit (compactions excluded)');
+      const metaHeader = metaLines.join('\n') + '\n\n---\n\n';
+
+      const consolidatedInput = metaHeader + joined;
+
+      const promptRow = await querySingle<{ content: string }>(
+        "SELECT content FROM prompts WHERE handle = 'consolidate-session-summaries'"
+      );
+      if (!promptRow) {
+        throw new KdagJobRequestError(500, 'Prompt template consolidate-session-summaries not found. Run db:seed.');
+      }
+
+      inputs.push({ typeKey: 'prompt', content: promptRow.content, refType: null, refId: null });
+      inputs.push({ typeKey: 'transcript', content: consolidatedInput, refType: 'session', refId: session.id });
+
+      // When the user picked a specific set, persist it so the post-step
+      // soft-delete can scope to only those snapshots instead of trashing
+      // every live snapshot for the session.
+      if (useExplicit) {
+        inputs.push({
+          typeKey: 'consolidate_source_ids',
+          content: snapshots.map(s => s.id).join('\n'),
+          refType: null,
+          refId: null,
+        });
+      }
+
+      // Phase 0 — persist the chunk boundary this consolidate covers, computed
+      // here at gather time so upsertSessionSummary writes it to the snapshot's
+      // chunk_count instead of re-counting session_chunks at completion.
+      //
+      // chunk_count means "the next raw session chunk NOT represented by this
+      // summary." A consolidated summary that bakes in a compaction chunk must
+      // not let the next incremental start before that chunk and reconsume it,
+      // so the boundary is the max over all baked-in sources:
+      //   - explicit selection: max(selected snapshot.chunk_count) — compactions
+      //     are excluded on this path.
+      //   - all-sources: max( max(live snapshot.chunk_count),
+      //                       max(included compaction.chunk_index) + 1 )
+      const maxSnapshotBoundary = snapshots.reduce(
+        (acc, s) => (s.chunk_count !== null && s.chunk_count > acc ? s.chunk_count : acc),
+        0
+      );
+      const maxCompactionBoundary = compactions.reduce(
+        (acc, c) => (c.chunk_index + 1 > acc ? c.chunk_index + 1 : acc),
+        0
+      );
+      const consolidateBoundary = Math.max(maxSnapshotBoundary, maxCompactionBoundary);
+      inputs.push({
+        typeKey: 'summary_input_chunk_count',
+        content: String(consolidateBoundary),
+        refType: null,
+        refId: null,
+      });
+    } else {
+      // Full / incremental modes.
+      let existingSummary: string | null = null;
+      let chunkOffset = 0;
+      if (isIncremental) {
+        const summaryRow = await querySingle<{ content: string; chunk_count: number | null }>(
+          `SELECT sss.content, sss.chunk_count
+           FROM session_summaries ss
+           JOIN session_summary_snapshots sss ON sss.id = ss.current_snapshot_id
+           WHERE ss.session_id = $1`,
+          [session.id]
+        );
+        if (!summaryRow) {
+          throw new KdagJobRequestError(400, 'No existing summary to update. Use full mode.');
+        }
+        existingSummary = summaryRow.content;
+        if (summaryRow.chunk_count !== null) {
+          chunkOffset = summaryRow.chunk_count;
+        }
+      }
+
+      const chunks = await query<{ content: string }>(
+        'SELECT content FROM session_chunks WHERE session_id = $1 AND chunk_index >= $2 ORDER BY chunk_index',
+        [session.id, chunkOffset]
+      );
+
+      // Incremental summaries are now manual/UI/MCP only (the auto-summarize
+      // trigger was removed). The old 8000-char "junk guard" was an auto-fire
+      // backstop and would wrongly block a user who intentionally updates the
+      // summary after a small exchange. Only reject when there is genuinely
+      // nothing new to fold in.
+      if (isIncremental && chunks.length === 0) {
+        throw new KdagJobRequestError(
+          400,
+          'No new session content since the last summary. Nothing to update.'
+        );
+      }
+
+      const metaLines: string[] = [];
+      if (session.nickname) metaLines.push(`Session Nickname: ${session.nickname}`);
+      if (session.name) metaLines.push(`Session Title: ${session.name}`);
+      metaLines.push(`Session ID: ${session.session_id}`);
+      const metaHeader = metaLines.length > 0 ? metaLines.join('\n') + '\n\n---\n\n' : '';
+      const transcript = metaHeader + chunks.map(c => c.content).join('\n\n');
+
+      if (!body.prompt_text) {
+        const promptHandle = isIncremental ? 'update-session-summary' : 'summarize-session';
+        const promptRow = await querySingle<{ content: string }>(
+          'SELECT content FROM prompts WHERE handle = $1',
+          [promptHandle]
+        );
+        if (!promptRow) {
+          throw new KdagJobRequestError(500, `Prompt template ${promptHandle} not found. Run db:seed.`);
+        }
+        promptText = promptRow.content;
+      }
+
+      inputs.push({ typeKey: 'prompt', content: promptText, refType: null, refId: null });
+      inputs.push({ typeKey: 'transcript', content: transcript, refType: 'session', refId: session.id });
+
+      // Phase 0 — persist the chunk boundary this summary covers, computed here
+      // at gather time. `chunkOffset` is where this run started (0 for full, the
+      // prior summary's chunk_count for incremental) and `chunks.length` is how
+      // many chunks were included, so `chunkOffset + chunks.length` is the index
+      // just past the last chunk in the transcript — i.e. the next raw chunk NOT
+      // represented by this summary. upsertSessionSummary writes this to the
+      // snapshot's chunk_count instead of a completion-time COUNT(*), so a
+      // session that grows mid-run does not inflate the recorded coverage.
+      inputs.push({
+        typeKey: 'summary_input_chunk_count',
+        content: String(chunkOffset + chunks.length),
+        refType: null,
+        refId: null,
+      });
+
+      if (isIncremental && existingSummary) {
+        inputs.push({ typeKey: 'existing_summary', content: existingSummary, refType: null, refId: null });
+      }
+
+      const chunkPromptRow = await querySingle<{ content: string }>(
+        "SELECT content FROM prompts WHERE handle = 'summarize-session-chunk'",
+        []
+      );
+      if (!chunkPromptRow) {
+        throw new KdagJobRequestError(500, 'Prompt template summarize-session-chunk not found. Run db:seed.');
+      }
+      inputs.push({ typeKey: 'chunk_prompt', content: chunkPromptRow.content, refType: null, refId: null });
+    }
+  } else if (body.job_type === 'custom') {
+    if (!body.prompt_text) {
+      throw new KdagJobRequestError(400, 'prompt_text is required for custom jobs');
+    }
+    inputs.push({ typeKey: 'prompt', content: promptText, refType: null, refId: null });
+  } else if (body.definition_key && body.inputs) {
+    // Generic definition-driven job creation with explicit inputs.
+    // For slack-channel-sync, honor the definition's promise of resolving
+    // channel_id/workspace_id from the registered slack_channels row when only
+    // channel_name is supplied. When channel_name is shared across workspaces,
+    // any partial disambiguator the caller supplied narrows the lookup before
+    // we declare ambiguity.
+    if (defKey === 'slack-channel-sync' && body.inputs.channel_name) {
+      const needsResolve = !body.inputs.channel_id || !body.inputs.workspace_id;
+      if (needsResolve) {
+        const filters: string[] = ['channel_name = $1'];
+        const params: (string | undefined)[] = [String(body.inputs.channel_name)];
+        const extraLabels: Array<{ field: string; value: string }> = [];
+        const addFilter = (col: string, field: string, val: unknown) => {
+          if (val) {
+            params.push(String(val));
+            filters.push(`${col} = $${params.length}`);
+            extraLabels.push({ field, value: String(val) });
+          }
+        };
+        addFilter('workspace_id', 'workspace_id', body.inputs.workspace_id);
+        addFilter('workspace_name', 'workspace_name', body.inputs.workspace_name);
+        addFilter('channel_id', 'channel_id', body.inputs.channel_id);
+        addFilter('id', 'slack_channel_db_id', body.inputs.slack_channel_db_id);
+
+        const candidates = await query<{
+          id: string;
+          channel_id: string;
+          workspace_id: string;
+          workspace_name: string | null;
+          export_path: string | null;
+          last_message_ts: string | null;
+        }>(
+          `SELECT id, channel_id, workspace_id, workspace_name, export_path, last_message_ts
+           FROM slack_channels
+           WHERE ${filters.join(' AND ')}`,
+          params as string[]
+        );
+        if (candidates.length === 0) {
+          const supplied = extraLabels.map(l => `${l.field}='${l.value}'`).join(', ');
+          const suffix = supplied ? ` matching ${supplied}` : '';
+          throw new KdagJobRequestError(400,
+            `No registered Slack channel with channel_name='${body.inputs.channel_name}'${suffix}. Register it first or pass channel_id and workspace_id explicitly.`
+          );
+        }
+        if (candidates.length > 1) {
+          const workspaces = candidates.map(c => c.workspace_name ? `${c.workspace_name} (${c.workspace_id})` : c.workspace_id).join(', ');
+          throw new KdagJobRequestError(400,
+            `${candidates.length} registered Slack channels share channel_name='${body.inputs.channel_name}' across workspaces: ${workspaces}. Pass workspace_id or workspace_name to disambiguate.`
+          );
+        }
+        const row = candidates[0];
+        if (!body.inputs.channel_id) body.inputs.channel_id = row.channel_id;
+        if (!body.inputs.workspace_id) body.inputs.workspace_id = row.workspace_id;
+        if (!body.inputs.workspace_name && row.workspace_name) body.inputs.workspace_name = row.workspace_name;
+        if (!body.inputs.slack_channel_db_id) body.inputs.slack_channel_db_id = row.id;
+        if (!body.inputs.export_path && row.export_path) body.inputs.export_path = row.export_path;
+        if (!body.inputs.last_message_ts && row.last_message_ts) body.inputs.last_message_ts = row.last_message_ts;
+      }
+    }
+
+    const defInputs = await query<{ input_type: string; required: boolean }>(
+      `SELECT it.key as input_type, jdi.required
+       FROM kdag.job_definition_inputs jdi
+       JOIN kdag.input_types it ON it.id = jdi.input_type_id
+       WHERE jdi.definition_id = $1`,
+      [definitionId]
+    );
+    for (const di of defInputs) {
+      if (di.required && !body.inputs[di.input_type]) {
+        throw new KdagJobRequestError(400, `Missing required input: ${di.input_type}`);
+      }
+    }
+    for (const [typeKey, content] of Object.entries(body.inputs)) {
+      if (content) {
+        inputs.push({
+          typeKey,
+          content: normalizeKdagInputContent(typeKey, String(content)),
+          refType: null,
+          refId: null,
+        });
+      }
+    }
+  } else if (body.definition_key) {
+    const requiredInputs = await query<{ input_type: string }>(
+      `SELECT it.key as input_type
+       FROM kdag.job_definition_inputs jdi
+       JOIN kdag.input_types it ON it.id = jdi.input_type_id
+       WHERE jdi.definition_id = $1 AND jdi.required = true`,
+      [definitionId]
+    );
+    if (requiredInputs.length > 0) {
+      throw new KdagJobRequestError(400,
+        `Definition requires inputs: ${requiredInputs.map(i => i.input_type).join(', ')}`
+      );
+    }
+  } else {
+    throw new KdagJobRequestError(400, `Unknown job_type: ${body.job_type}`);
+  }
+
+  if (body.system_prompt_text) {
+    inputs.push({ typeKey: 'system_prompt', content: body.system_prompt_text, refType: null, refId: null });
+  }
+
+  return {
+    definitionId,
+    defKey,
+    jobTypeId: jobType.id,
+    jobTypeKey,
+    assistantId: assistant.id,
+    projectId,
+    inputs,
+  };
+}
+
+/**
+ * Create a kdag.jobs row and all of its kdag.job_inputs rows. Does NOT start
+ * a kdag.job_runs run. Returns the new job id and metadata.
+ *
+ * Throws KdagJobRequestError on validation failure.
+ */
+export async function createKdagJobFromRequest(
+  body: KdagJobRequestBody,
+  launchContext: LaunchContext = { kind: 'manual', id: null },
+  notifyTarget?: NotifyTarget
+): Promise<{
+  jobId: string;
+  jobType: string;
+  definitionKey: string | null;
+  createdAt: string;
+}> {
+  const prepared = await prepareJob(body);
+
+  const job = await querySingle<{ id: string; created_at: string }>(
+    `INSERT INTO kdag.jobs (job_type_id, assistant_id, project_id, definition_id, launched_by_kind, launched_by_id, notify_live_session_id, notify_os_banner)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+     RETURNING id, created_at`,
+    [
+      prepared.jobTypeId,
+      prepared.assistantId,
+      prepared.projectId,
+      prepared.definitionId,
+      launchContext.kind,
+      launchContext.id,
+      notifyTarget?.liveSessionId ?? null,
+      notifyTarget?.osBanner ?? body.notify_os_banner === true,
+    ]
+  );
+
+  for (const input of prepared.inputs) {
+    const inputType = await querySingle<{ id: number }>(
+      'SELECT id FROM kdag.input_types WHERE key = $1',
+      [input.typeKey]
+    );
+    if (!inputType) {
+      // Surface a diagnostic instead of letting the non-null assertion below
+      // crash with `Cannot read properties of null (reading 'id')`. This
+      // happens when new code lands ahead of its migration — fail loud, not
+      // silently. Plan 019eb31d follow-up #2.
+      throw new KdagJobRequestError(
+        500,
+        `Input type '${input.typeKey}' not found. Run db:migrate / db:seed.`
+      );
+    }
+    await query(
+      'INSERT INTO kdag.job_inputs (job_id, input_type_id, content, ref_type, ref_id) VALUES ($1, $2, $3, $4, $5)',
+      [job!.id, inputType.id, input.content, input.refType, input.refId]
+    );
+  }
+
+  log.info(
+    { jobId: job!.id, jobType: prepared.jobTypeKey, definitionKey: prepared.defKey },
+    'Job created'
+  );
+
+  return {
+    jobId: job!.id,
+    jobType: prepared.jobTypeKey,
+    definitionKey: prepared.defKey,
+    createdAt: job!.created_at,
+  };
+}
+
+/**
+ * Create a kdag.jobs row AND start (or queue) a kdag.job_runs run. Returns
+ * both ids so the caller can record them in a fire ledger.
+ *
+ * - If the worker pool has capacity: pre-creates a run row with status='pending',
+ *   then spawns executeJob in the background, which UPDATEs status='running'
+ *   and started_at. The caller never has to wait on completion.
+ * - If the pool is full and opts.queue is not false: creates the run as
+ *   'queued' and inserts a kdag.job_queue entry; the queue worker picks it up.
+ * - If the pool is full and opts.queue is false: throws KdagJobRequestError(409).
+ *
+ * Throws KdagJobRequestError(429) if the queue itself is full (>20 entries).
+ */
+export async function createAndRunKdagJobFromRequest(
+  body: KdagJobRequestBody,
+  opts: RunOptions = {},
+  launchContext: LaunchContext = { kind: 'manual', id: null },
+  notifyTarget?: NotifyTarget
+): Promise<{
+  jobId: string;
+  runId: string;
+  status: 'started' | 'queued';
+  position?: number;
+  jobType: string;
+  definitionKey: string | null;
+}> {
+  const shouldQueue = opts.queue !== false;
+  const created = await createKdagJobFromRequest(body, launchContext, notifyTarget);
+
+  if (!hasPoolCapacity()) {
+    if (!shouldQueue) {
+      // Job was already created above — carry its id so a fire ledger row can
+      // link the orphaned job instead of recording `failed_to_run` without it.
+      throw new KdagJobRequestError(409, 'Worker pool is full', { jobId: created.jobId });
+    }
+    const queueSize = await querySingle<{ count: string }>(
+      "SELECT COUNT(*)::text AS count FROM kdag.job_queue",
+      []
+    );
+    if (parseInt(queueSize!.count, 10) >= 20) {
+      throw new KdagJobRequestError(429, 'Queue is full (max 20)', { jobId: created.jobId });
+    }
+    const run = await querySingle<{ id: string }>(
+      `INSERT INTO kdag.job_runs (job_id, status, model, cli_flags)
+       VALUES ($1, 'queued', $2, $3)
+       RETURNING id`,
+      [created.jobId, body.model || null, body.cli_flags ? JSON.stringify(body.cli_flags) : null]
+    );
+    await query(
+      `INSERT INTO kdag.job_queue (job_id, run_id, step_timeout_ms, batch_delay_ms, is_retry)
+       VALUES ($1, $2, $3, $4, false)`,
+      [created.jobId, run!.id, opts.stepTimeoutMs || null, opts.batchDelayMs || null]
+    );
+    const posResult = await querySingle<{ position: string }>(
+      "SELECT COUNT(*)::text AS position FROM kdag.job_queue WHERE created_at <= (SELECT created_at FROM kdag.job_queue WHERE run_id = $1)",
+      [run!.id]
+    );
+    const position = parseInt(posResult!.position, 10);
+    log.info({ jobId: created.jobId, runId: run!.id, position }, 'Job queued');
+    return { jobId: created.jobId, runId: run!.id, status: 'queued', position, jobType: created.jobType, definitionKey: created.definitionKey };
+  }
+
+  // Capacity available — pre-create a pending run so the caller has a runId
+  // before executeJob takes over.
+  const run = await querySingle<{ id: string }>(
+    `INSERT INTO kdag.job_runs (job_id, status, model, cli_flags)
+     VALUES ($1, 'pending', $2, $3)
+     RETURNING id`,
+    [created.jobId, body.model || null, body.cli_flags ? JSON.stringify(body.cli_flags) : null]
+  );
+
+  executeJob(created.jobId, {
+    model: body.model,
+    cliFlags: body.cli_flags,
+    stepTimeoutMs: opts.stepTimeoutMs,
+    batchDelayMs: opts.batchDelayMs,
+    existingRunId: run!.id,
+  }).catch(err => {
+    log.error({ jobId: created.jobId, runId: run!.id, err: err.message }, 'Unhandled job execution error');
+  });
+
+  return {
+    jobId: created.jobId,
+    runId: run!.id,
+    status: 'started',
+    jobType: created.jobType,
+    definitionKey: created.definitionKey,
+  };
+}

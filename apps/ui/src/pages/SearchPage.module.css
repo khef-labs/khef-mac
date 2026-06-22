@@ -218,3 +218,9 @@
     border-color: var(--accent);
   }
 }
+
+.sessionCardList {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}

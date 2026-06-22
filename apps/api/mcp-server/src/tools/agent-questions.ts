@@ -10,7 +10,7 @@ import {
 } from "../formatters/agent-questions.js";
 
 const FIELDS_SCHEMA_DESCRIPTION =
-  "Array of fields. Each field: { key, type, label, required?, hint?, placeholder?, default?, min?, max?, options?[] }. Types: 'single-choice', 'multi-choice', 'text', 'textarea', 'number', 'toggle'. For choice types, options must be a non-empty array of { value, label, hint? }.";
+  "Array of fields. Each field: { key, type, label, hint?, placeholder?, default?, min?, max?, options?[] }. Types: 'single-choice', 'multi-choice', 'text', 'textarea', 'number', 'toggle'. For choice types, options must be a non-empty array of { value, label, hint? }. All fields are optional by design — the panel never gates Submit on a missing field.";
 
 export const tools: Tool[] = [
   {

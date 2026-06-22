@@ -9,6 +9,7 @@ import { query } from '../db/client';
 import { isPlaywrightAvailable } from '../services/diagram';
 import { checkEmbedServerHealth } from '../services/kvec-embed-worker';
 import { reloadConcurrency, invalidateAllowedToolsCache } from '../services/kdag-executor';
+import { invalidateSettingCache } from '../services/settings';
 
 const execFileAsync = promisify(execFile);
 
@@ -614,6 +615,10 @@ const settingsRoutes: FastifyPluginAsync = async (fastify) => {
         'UPDATE settings SET value = $1, updated_at = NOW() WHERE key = $2',
         [String(value), key]
       );
+      // Invalidate the in-process settings cache so hot-path readers
+      // (e.g. notifyKdagJobCompletion checking notifications.triggered.enabled)
+      // observe the new value immediately instead of waiting up to 5s.
+      invalidateSettingCache(key);
     }
 
     // Reload kdag concurrency if it was changed

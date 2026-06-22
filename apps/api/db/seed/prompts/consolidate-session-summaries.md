@@ -24,8 +24,31 @@ Your job:
 
 ## Output Format (Markdown Only)
 
+The consolidated summary MUST begin with a single coverage line, then a blank line, then the rest of the sections.
+
+### Session coverage line (REQUIRED — first line of output, no heading)
+
+Emit exactly one line in this format as the very first line of your output:
+
+```
+Session coverage: <earliest> – <latest>
+```
+
+Where `<earliest>` and `<latest>` are ISO-8601 UTC timestamps with trailing `Z`, e.g. `2026-05-21T18:25:16Z`. The separator is an en dash `–` (U+2013) wrapped with single spaces.
+
+Derive the values by scanning every input `## Summary Snapshot N` and `## Compaction N` block for a `Session coverage: <earliest> – <latest>` line (which the upstream summarize prompts emit at the top of each snapshot they generate):
+
+- `<earliest>` = the **earliest** `<earliest>` value across all inputs that carry a coverage line.
+- `<latest>` = the **latest** `<latest>` value across all inputs that carry a coverage line.
+
+If an input snapshot lacks a `Session coverage:` line, skip it for this calculation — do not invent dates. If none of the inputs carry a coverage line, emit `Session coverage: unknown`.
+
+This is the durable provenance signal that the UI's `Consolidated` badge reads to render the coverage range. Without it the badge falls back to bare `Consolidated`, so emitting the line correctly is required for the UI to show the date range.
+
+Then a blank line, then the `### Nickname / Date` section. The coverage line is NOT under a heading — it stands alone above the headings.
+
 ### Nickname / Date
-The session nickname, if mentioned, and the consolidation timestamp. Use the value inside the `<generated_at>` tag in the input (an ISO-8601 UTC timestamp) — convert it to a readable local form, e.g., "April 18, 2026 · 12:45 UTC". This stamps **this consolidation**, not the original sessions. Do not invent a date.
+The session nickname and the consolidation timestamp. Carry the nickname forward VERBATIM from the source snapshots' own `### Nickname / Date` lines — do not infer, abbreviate, or invent a nickname, and do not pull one from elsewhere in the content. If the source snapshots have no nickname, omit it rather than guessing. For the date, use the value inside the `<generated_at>` tag (an ISO-8601 UTC timestamp) — convert it to a readable local form, e.g., "April 18, 2026 · 12:45 UTC". This stamps **this consolidation**, not the original sessions. Do not invent a date.
 
 ### Primary Request & Intent
 1-3 sentences capturing the user's original ask and scope evolution across the session. Merge framing from the snapshots; prefer the newer snapshot when they differ.

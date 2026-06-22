@@ -40,7 +40,16 @@ export async function buildSessionContextByProjectId(id: string): Promise<Sessio
   if (projectRows.length === 0) {
     throw Object.assign(new Error('Project not found'), { statusCode: 404 });
   }
-  const project = projectRows[0];
+  const metadataRows = await query<{ field: string; value: string }>(
+    `SELECT m.field, pm.value
+     FROM project_metadata pm
+     JOIN metadata m ON pm.metadata_id = m.id
+     WHERE pm.project_id = $1 AND m.entity_type = 'project'`,
+    [id]
+  );
+  const metadata: Record<string, string> = {};
+  for (const row of metadataRows) metadata[row.field] = row.value;
+  const project = { ...projectRows[0], metadata };
 
   // Summary query without content - for lightweight responses
   const summaryQuery = `
@@ -173,7 +182,16 @@ const projectRoutes: FastifyPluginAsync = async (fastify) => {
     if (projects.length === 0) {
       return reply.code(404).send({ error: 'Project not found' });
     }
-    return { project: projects[0] };
+    const metadataRows = await query<{ field: string; value: string }>(
+      `SELECT m.field, pm.value
+       FROM project_metadata pm
+       JOIN metadata m ON pm.metadata_id = m.id
+       WHERE pm.project_id = $1 AND m.entity_type = 'project'`,
+      [projectId]
+    );
+    const metadata: Record<string, string> = {};
+    for (const row of metadataRows) metadata[row.field] = row.value;
+    return { project: { ...projects[0], metadata } };
   });
 
   fastify.post('/', async (request, reply) => {
@@ -848,6 +866,71 @@ const projectRoutes: FastifyPluginAsync = async (fastify) => {
       total_nodes: totalMemories,
       total_edges: edges.length,
     };
+  });
+
+  // PUT /api/projects/:projectId/metadata/:field — upsert a project metadata value
+  fastify.put('/:projectId/metadata/:field', async (request, reply) => {
+    const { projectId, field } = request.params as { projectId: string; field: string };
+    const { value } = (request.body as { value?: string }) ?? {};
+
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(projectId)) {
+      return reply.code(400).send({ error: 'projectId must be a UUID' });
+    }
+    if (value === undefined || value === null) {
+      return reply.code(400).send({ error: 'value is required' });
+    }
+
+    const [project] = await query<{ id: string }>('SELECT id FROM projects WHERE id = $1', [projectId]);
+    if (!project) {
+      return reply.code(404).send({ error: 'Project not found' });
+    }
+
+    const [metadataDef] = await query<{ id: string; value_type: string }>(
+      `SELECT id, value_type FROM metadata WHERE entity_type = 'project' AND field = $1`,
+      [field]
+    );
+    if (!metadataDef) {
+      return reply.code(404).send({ error: `Metadata field '${field}' not defined for projects` });
+    }
+
+    await query(
+      `INSERT INTO project_metadata (project_id, metadata_id, value)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (project_id, metadata_id)
+       DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+      [projectId, metadataDef.id, String(value)]
+    );
+
+    return { field, value: String(value), value_type: metadataDef.value_type };
+  });
+
+  // DELETE /api/projects/:projectId/metadata/:field — clear a project metadata value
+  fastify.delete('/:projectId/metadata/:field', async (request, reply) => {
+    const { projectId, field } = request.params as { projectId: string; field: string };
+
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(projectId)) {
+      return reply.code(400).send({ error: 'projectId must be a UUID' });
+    }
+
+    const [project] = await query<{ id: string }>('SELECT id FROM projects WHERE id = $1', [projectId]);
+    if (!project) {
+      return reply.code(404).send({ error: 'Project not found' });
+    }
+
+    const [metadataDef] = await query<{ id: string }>(
+      `SELECT id FROM metadata WHERE entity_type = 'project' AND field = $1`,
+      [field]
+    );
+    if (!metadataDef) {
+      return reply.code(404).send({ error: `Metadata field '${field}' not defined for projects` });
+    }
+
+    await query(
+      `DELETE FROM project_metadata WHERE project_id = $1 AND metadata_id = $2`,
+      [projectId, metadataDef.id]
+    );
+
+    return reply.code(204).send();
   });
 };
 

@@ -34,6 +34,8 @@ import {
   PromptsPage,
   PromptPage,
   SessionsPage,
+  SessionSummariesPage,
+  NotFoundPage,
   TeamsPage,
   TeamBoardPage,
   KvecPage,
@@ -43,6 +45,8 @@ import {
   JobPage,
   DefinitionsPage,
   DefinitionEditorPage,
+  SchedulesPage,
+  TriggersPage,
   ChatPage,
   CollectionsPage,
   CollectionPage,
@@ -300,6 +304,15 @@ export function App() {
               <PageMeta label="SessionsPage" templateFiles={['src/pages/SessionsPage.tsx']}>
                 <SessionsPage />
               </PageMeta>
+            </Route>
+
+            {/* Must precede /sessions/:id so the deeper path is matched first. */}
+            <Route path="/sessions/:id/summaries">
+              {(params) => (
+                <PageMeta label="SessionSummariesPage" templateFiles={['src/pages/session-summaries-page/SessionSummariesPage.tsx']}>
+                  <SessionSummariesPage id={params.id} />
+                </PageMeta>
+              )}
             </Route>
 
             <Route path="/sessions/:id">
@@ -578,6 +591,18 @@ export function App() {
               </PageMeta>
             </Route>
 
+            <Route path="/kdag/schedules">
+              <PageMeta label="SchedulesPage" templateFiles={['src/pages/SchedulesPage.tsx']}>
+                <SchedulesPage />
+              </PageMeta>
+            </Route>
+
+            <Route path="/kdag/triggers">
+              <PageMeta label="TriggersPage" templateFiles={['src/pages/TriggersPage.tsx']}>
+                <TriggersPage />
+              </PageMeta>
+            </Route>
+
             <Route path="/kdag">
               <PageMeta label="KdagPage" templateFiles={['src/pages/KdagPage.tsx']}>
                 <KdagPage />
@@ -585,11 +610,8 @@ export function App() {
             </Route>
 
             <Route>
-              <PageMeta label="NotFound" templateFiles={['src/app.tsx']}>
-                <div style={{ padding: 'var(--space-6)' }}>
-                  <h1>404 - Not Found</h1>
-                  <p style={{ color: 'var(--muted)' }}>Page not found</p>
-                </div>
+              <PageMeta label="NotFound" templateFiles={['src/pages/NotFoundPage.tsx']}>
+                <NotFoundPage />
               </PageMeta>
             </Route>
           </Switch>

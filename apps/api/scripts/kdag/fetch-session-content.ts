@@ -8,8 +8,8 @@
  * Strategy:
  * - If a session summary already exists, output it with a note
  * - If transcript is under the threshold, output raw chunks
- * - If transcript is large, fetch compaction summaries instead
- *   (like get_session_lineage but for a single session)
+ * - If transcript is large, fetch compaction summaries from this session's
+ *   session_chunks instead of raw transcript content
  */
 
 const API_URL = process.env.KHEF_API_URL || 'http://localhost:3201';

@@ -4,7 +4,7 @@ struct VoicePanelView: View {
     @ObservedObject var viewModel: VoicePanelViewModel
 
     var body: some View {
-        ZStack {
+        ZStack(alignment: .top) {
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .fill(Color(nsColor: NSColor(white: 0.10, alpha: 1.0)))
                 .overlay(
@@ -39,9 +39,13 @@ struct VoicePanelView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
+            .frame(maxHeight: .infinity, alignment: .top)
         }
-        // Controls actual window size (sizingOptions = .preferredContentSize)
-        .frame(minWidth: 400, maxWidth: 460, minHeight: 800)
+        // Lower bound only — the window is now a regular NSWindow that the
+        // user (and Magnet) can size freely. The previous maxWidth: 460
+        // cap was the second of two width limits that prevented Magnet
+        // from snapping the window to a full screen-half.
+        .frame(minWidth: 400, minHeight: 720)
         .background(Color.black.opacity(0.001))
         .task {
             viewModel.onAppear()

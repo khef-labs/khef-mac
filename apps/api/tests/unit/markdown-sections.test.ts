@@ -121,9 +121,17 @@ Some text.
 ## Another Real Heading`;
 
       const sections = parseMarkdownSections(content);
-      // Note: Current implementation doesn't filter code blocks
-      // This test documents current behavior
-      expect(sections.length).toBeGreaterThanOrEqual(2);
+      expect(sections).toHaveLength(2);
+      expect(sections.map((section) => section.heading)).toEqual([
+        'Real Heading',
+        'Another Real Heading'
+      ]);
+    });
+
+    it('should strip closing ATX marker hashes from headings', () => {
+      const sections = parseMarkdownSections('## Heading with closing marker ##\n\nBody');
+      expect(sections).toHaveLength(1);
+      expect(sections[0].heading).toBe('Heading with closing marker');
     });
   });
 

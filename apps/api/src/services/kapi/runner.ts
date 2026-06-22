@@ -9,10 +9,10 @@
 
 import { Agent, request as undiciRequest } from 'undici';
 import { query, querySingle } from '../../db/client';
-import { KapiError } from './definitions';
+import { KapiError } from './folders';
 import { resolveEnvValues, upsertEnvVar } from './environments';
 import { getRequestById } from './requests';
-import { getDefinitionById } from './definitions';
+import { getFolderById } from './folders';
 import { runPreScript, runTestScript, type TestResult } from './sandbox';
 import type {
   KapiAuthConfig,
@@ -86,7 +86,7 @@ function buildUrl(
   path: string,
   queryParams: KapiKeyValue[]
 ): string {
-  // If path is already absolute (e.g. definition-less ad-hoc override),
+  // If path is already absolute (e.g. folder-less ad-hoc override),
   // skip the base_url join. Prevents `basehttp://…` concatenations.
   const isAbsolute = /^https?:\/\//i.test(path);
   const base = (baseUrl ?? '').replace(/\/$/, '');
@@ -148,14 +148,14 @@ export async function runSavedRequest(
 ): Promise<RunResult> {
   const req = await getRequestById(requestId);
   if (!req) throw new KapiError(404, 'Request not found');
-  const def = await getDefinitionById(req.definition_id);
-  if (!def) throw new KapiError(404, 'Definition not found');
+  const folder = await getFolderById(req.folder_id);
+  if (!folder) throw new KapiError(404, 'Folder not found');
 
   const activeEnv = await querySingle<{ id: string; collection_id: string }>(
     `SELECT id, collection_id FROM kapi.environments
      WHERE collection_id = $1 AND is_active = TRUE
      LIMIT 1`,
-    [def.collection_id]
+    [folder.collection_id]
   );
   const envVars = activeEnv ? await resolveEnvValues(activeEnv.id) : {};
 
@@ -173,7 +173,7 @@ export async function runSavedRequest(
   if (resolvedOptions.allow_insecure_tls === undefined) {
     const row = await querySingle<{ allow_insecure_tls: boolean }>(
       `SELECT allow_insecure_tls FROM kapi.collections WHERE id = $1`,
-      [def.collection_id]
+      [folder.collection_id]
     );
     resolvedOptions.allow_insecure_tls = row?.allow_insecure_tls ?? false;
   }
@@ -190,17 +190,17 @@ export async function runSavedRequest(
   }));
 
   return executeAndRecord({
-    collectionId: def.collection_id,
+    collectionId: folder.collection_id,
     requestId: req.id,
-    definitionId: def.id,
+    folderId: folder.id,
     environmentId: activeEnv?.id ?? null,
     method: req.method,
     url: interpolate(
-      buildUrl(def.base_url, req.path, interpolatedQueryParams),
+      buildUrl(folder.base_url, req.path, interpolatedQueryParams),
       envVars
     ),
     headers: applyAuth(
-      req.auth_override ?? def.default_auth,
+      req.auth_override ?? folder.default_auth,
       envVars,
       req.headers
     ).map((h) => ({
@@ -232,7 +232,7 @@ export async function runAdHoc(input: AdHocRunInput): Promise<RunResult> {
   return executeAndRecord({
     collectionId: input.collection_id,
     requestId: null,
-    definitionId: null,
+    folderId: null,
     environmentId: input.environment_id ?? null,
     method: input.method,
     url: interpolate(input.url, envVars),
@@ -256,7 +256,7 @@ interface InlineScript {
 interface ExecuteInput {
   collectionId: string;
   requestId: string | null;
-  definitionId: string | null;
+  folderId: string | null;
   environmentId: string | null;
   method: KapiHttpMethod;
   url: string;
@@ -408,7 +408,7 @@ async function executeAndRecord(input: ExecuteInput): Promise<RunResult> {
 
   const run = await querySingle<KapiRun>(
     `INSERT INTO kapi.runs
-       (collection_id, request_id, definition_id, environment_id,
+       (collection_id, request_id, folder_id, environment_id,
         resolved_method, resolved_url, resolved_headers, resolved_body,
         response_status, response_headers, response_body, response_time_ms,
         pre_script_log, test_script_log,
@@ -420,7 +420,7 @@ async function executeAndRecord(input: ExecuteInput): Promise<RunResult> {
     [
       input.collectionId,
       input.requestId,
-      input.definitionId,
+      input.folderId,
       input.environmentId,
       method,
       url,
@@ -491,7 +491,7 @@ export async function listRuns(
   params.push(limit);
 
   return query<KapiRun>(
-    `SELECT id, collection_id, request_id, definition_id, environment_id,
+    `SELECT id, collection_id, request_id, folder_id, environment_id,
             resolved_method, resolved_url, resolved_headers,
             response_status, response_time_ms, error, executed_at
      FROM kapi.runs

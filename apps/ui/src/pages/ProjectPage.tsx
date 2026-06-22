@@ -4,7 +4,7 @@ import { FolderOpen, Plus, Pencil, X, Repeat, Bot, Network, FileText, ScrollText
 import clsx from 'clsx'
 import { SearchBar } from '../components/search'
 import { ProjectFiltersPanel, type ProjectFilterValues } from '../components/project'
-import { MemoryCard, MemoryContextMenu, AddToCollectionModal } from '../components/shared'
+import { MemoryCard, MemoryContextMenu, AddToCollectionModal, ProjectResultCard, CollectionResultCard, SessionResultCard } from '../components/shared'
 import { TagInput, ConfirmModal, useToast } from '../components/ui'
 import { useDocumentTitle } from '../hooks'
 import {
@@ -24,6 +24,7 @@ import {
   setMemoryMetadataField,
   deleteMemoryMetadataField,
 } from '../lib/api'
+import { whatIsIt, type EntityHit } from '../lib/whatIsIt'
 import { MEMORY_TYPES, getTypeLabel, buildTypeHierarchy, uniqueTypeList } from '../lib/memoryTypes'
 import { setNavContext } from '../lib/navContext'
 import {
@@ -35,6 +36,7 @@ import {
 } from '../lib/projectNavContext'
 import { loadSession, saveSession } from '../lib/store'
 import type { Memory, Pagination, SessionContext, MemoryType } from '../types'
+import { ProjectContentStyleCard } from './memory-page/ProjectContentStyleCard'
 import styles from './ProjectPage.module.css'
 
 interface Props {
@@ -100,6 +102,8 @@ export function ProjectPage({ projectId }: Props) {
     date_to: '',
     date_range_mode: false,
     pinned: '',
+    syncedClaude: '',
+    syncedCodex: '',
     search_mode: '',
   })
   const [typeOptions, setTypeOptions] = useState<string[] | null>(null)
@@ -120,6 +124,10 @@ export function ProjectPage({ projectId }: Props) {
   const [refreshKey, setRefreshKey] = useState(0)
   const [memoryIdFilter, setMemoryIdFilter] = useState<string[]>([])
   const [missingMemoryCount, setMissingMemoryCount] = useState(0)
+  // A single full UUID resolves — via whatIsIt() — to whatever entity it is
+  // (project/collection/session), rendered as a clickable card. Memories render
+  // inline; here we only hold the non-memory hit.
+  const [idEntity, setIdEntity] = useState<EntityHit | null>(null)
   const [activeSummary, setActiveSummary] = useState<{ title: string; memories: Memory[] } | null>(
     null
   )
@@ -375,6 +383,43 @@ export function ProjectPage({ projectId }: Props) {
 
     const loadByIds = async () => {
       const ids = Array.from(new Set(memoryIdFilter))
+
+      // Single UUID → identify the entity on any tab via whatIsIt. A memory
+      // (this project or another) renders inline; project/collection/session
+      // render as a clickable card; nothing matched → not-found message.
+      if (ids.length === 1) {
+        try {
+          const hit = await whatIsIt(ids[0])
+          if (cancelled) return
+          if (hit.kind === 'memory') {
+            setMemories([hit.memory])
+            setPagination({ total_count: 1, limit: 1, offset: 0, has_more: false })
+            setMissingMemoryCount(0)
+            return
+          }
+          if (hit.kind !== 'none') {
+            setIdEntity(hit)
+            setMemories([])
+            setPagination(null)
+            setMissingMemoryCount(0)
+            return
+          }
+          // none → fall through to the not-found state
+          setMemories([])
+          setPagination({ total_count: 0, limit: pageSize, offset: 0, has_more: false })
+          setMissingMemoryCount(1)
+          setMemoriesError('No memories found for provided IDs.')
+          return
+        } catch (err: any) {
+          if (cancelled) return
+          setMemoriesError(err?.message || 'Failed to resolve id')
+          setMemories([])
+          setPagination(null)
+          return
+        }
+      }
+
+      // Multiple UUIDs → project-scoped memory lookup (no cross-entity fallback).
       try {
         const responses = await Promise.all(
           ids.map(async (id) => {
@@ -390,6 +435,7 @@ export function ProjectPage({ projectId }: Props) {
         if (cancelled) return
 
         const loaded = responses.filter((memory): memory is Memory => Boolean(memory))
+
         setMemories(loaded)
         setPagination({
           total_count: loaded.length,
@@ -448,6 +494,8 @@ export function ProjectPage({ projectId }: Props) {
               created_before: dateFilters.created_before,
               tz: timeZone,
               pinned: filters.pinned === 'true' ? true : undefined,
+              syncedClaude: filters.syncedClaude === 'true' ? true : undefined,
+              syncedCodex: filters.syncedCodex === 'true' ? true : undefined,
             })
 
         if (cancelled) return
@@ -481,6 +529,7 @@ export function ProjectPage({ projectId }: Props) {
 
     setIsLoadingMemories(true)
     setMemoriesError(null)
+    setIdEntity(null)
 
     const load = async () => {
       if (memoryIdFilter.length > 0) {
@@ -499,7 +548,7 @@ export function ProjectPage({ projectId }: Props) {
     return () => {
       cancelled = true
     }
-  }, [projectId, query, filters, pageSize, currentPage, refreshKey, memoryIdFilter])
+  }, [projectId, query, filters, pageSize, currentPage, refreshKey, memoryIdFilter, setLocation])
 
   // Reset to page 1 when filters or query change
   const handleQueryChange = useCallback((newQuery: string) => {
@@ -536,6 +585,10 @@ export function ProjectPage({ projectId }: Props) {
       setFilters((prev) => ({ ...prev, type: 'assistant-rule', subtype: '', status: '' }))
     } else if (title === 'Pinned') {
       setFilters((prev) => ({ ...prev, pinned: prev.pinned === 'true' ? '' : 'true' }))
+    } else if (title === 'Claude') {
+      setFilters((prev) => ({ ...prev, syncedClaude: prev.syncedClaude === 'true' ? '' : 'true' }))
+    } else if (title === 'Codex') {
+      setFilters((prev) => ({ ...prev, syncedCodex: prev.syncedCodex === 'true' ? '' : 'true' }))
     }
     // Clear search query when using summary filters
     handleQueryChange('')
@@ -705,6 +758,8 @@ export function ProjectPage({ projectId }: Props) {
           date_to: '',
           date_range_mode: false,
           pinned: '',
+          syncedClaude: '',
+          syncedCodex: '',
           search_mode: '',
         })
         setCurrentPage(1)
@@ -771,6 +826,8 @@ export function ProjectPage({ projectId }: Props) {
         date_to: '',
         date_range_mode: false,
         pinned: '',
+        syncedClaude: '',
+        syncedCodex: '',
         search_mode: '',
       })
       setCurrentPage(1)
@@ -1122,6 +1179,16 @@ export function ProjectPage({ projectId }: Props) {
       count: 1, // always clickable
       memories: [],
     },
+    {
+      label: 'Claude',
+      count: 1, // always clickable — filters to memories synced to Claude
+      memories: [],
+    },
+    {
+      label: 'Codex',
+      count: 1, // always clickable — filters to memories synced to Codex
+      memories: [],
+    },
   ]
 
   return (
@@ -1334,6 +1401,16 @@ export function ProjectPage({ projectId }: Props) {
                   <Bot size={13} /> Agents
                 </Link>
               )}
+              <ProjectContentStyleCard
+                projectId={sessionContext.project.id}
+                projectMetadata={sessionContext.project.metadata}
+                buttonClass={styles.navBtn}
+                onSaved={(nextMetadata) => {
+                  setSessionContext((prev) =>
+                    prev ? { ...prev, project: { ...prev.project, metadata: nextMetadata } } : prev,
+                  )
+                }}
+              />
             </div>
           )}
 
@@ -1348,6 +1425,8 @@ export function ProjectPage({ projectId }: Props) {
                 : section.label === 'Recent Context' ? styles.filterContext
                 : section.label === 'Rules' ? styles.filterRule
                 : section.label === 'Pinned' ? styles.filterPinned
+                : section.label === 'Claude' ? styles.filterClaude
+                : section.label === 'Codex' ? styles.filterCodex
                 : ''
               return (
                 <button
@@ -1385,7 +1464,9 @@ export function ProjectPage({ projectId }: Props) {
         {isMemoryIdQuery && (
           <div class={styles.searchHint}>
             <div>
-              Filtering by {memoryIdFilter.length} memory ID{memoryIdFilter.length !== 1 ? 's' : ''}.
+              {idEntity && idEntity.kind !== 'none' && idEntity.kind !== 'memory'
+                ? `This ID is a ${idEntity.kind}.`
+                : `Looking up ${memoryIdFilter.length} ID${memoryIdFilter.length !== 1 ? 's' : ''}.`}
               {missingMemoryCount > 0 && (
                 <span class={styles.searchHintWarning}>
                   {' '}
@@ -1552,11 +1633,13 @@ export function ProjectPage({ projectId }: Props) {
 
       <div class={styles.meta}>
         <span>
-          {isMemoryIdQuery
-            ? `Showing ${memories.length} selected memor${memories.length !== 1 ? 'ies' : 'y'}`
-            : pagination
-              ? `Showing ${memories.length} of ${pagination.total_count} memor${pagination.total_count !== 1 ? 'ies' : 'y'}`
-              : ''}
+          {idEntity && idEntity.kind !== 'none' && idEntity.kind !== 'memory'
+            ? ''
+            : isMemoryIdQuery
+              ? `Showing ${memories.length} selected memor${memories.length !== 1 ? 'ies' : 'y'}`
+              : pagination
+                ? `Showing ${memories.length} of ${pagination.total_count} memor${pagination.total_count !== 1 ? 'ies' : 'y'}`
+                : ''}
         </span>
         <div class={styles.createButtonContainer}>
           <div class={styles.quickTags}>
@@ -1629,6 +1712,27 @@ export function ProjectPage({ projectId }: Props) {
           {Array.from({ length: 5 }).map((_, i) => (
             <MemorySkeleton key={i} />
           ))}
+        </div>
+      ) : idEntity?.kind === 'project' ? (
+        <div class={styles.list}>
+          <ProjectResultCard
+            project={idEntity.project}
+            onClick={() => setLocation(`/projects/${idEntity.project.id}`)}
+          />
+        </div>
+      ) : idEntity?.kind === 'collection' ? (
+        <div class={styles.list}>
+          <CollectionResultCard
+            collection={idEntity.collection}
+            onClick={() => setLocation(`/projects/${idEntity.collection.project_id}/collections/${idEntity.collection.id}`)}
+          />
+        </div>
+      ) : idEntity?.kind === 'session' ? (
+        <div class={styles.list}>
+          <SessionResultCard
+            session={idEntity.session}
+            onClick={() => setLocation(`/sessions/${idEntity.session.id}`)}
+          />
         </div>
       ) : memories.length === 0 ? (
         <div class={styles.empty}>

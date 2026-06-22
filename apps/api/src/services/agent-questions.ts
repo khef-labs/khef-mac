@@ -50,8 +50,8 @@ export interface AgentQuestion {
   description?: string;
   fields: QuestionField[];
   created_at: string;
-  /** ISO timestamp when the question auto-expires. Always set — the TTL is internal plumbing, not user-facing. */
-  expires_at: string;
+  /** ISO timestamp when the question auto-expires, or null when it persists indefinitely (the default). Only set when a caller opts into expiry via ttl_seconds. */
+  expires_at: string | null;
   status: QuestionStatus;
 }
 
@@ -69,8 +69,7 @@ export interface QuestionEvent {
   at: string;
 }
 
-export const DEFAULT_TTL_SECONDS = 86400; // 24 hours — invisible to the user, just internal garbage collection
-export const MAX_TTL_SECONDS = 86400; // 24 hours — also the cap on explicit ttl_seconds
+export const MAX_TTL_SECONDS = 86400; // cap on an explicit ttl_seconds; questions persist by default
 export const RESOLVED_RETENTION_SECONDS = 3600; // how long answered/canceled questions linger for read-back
 export const MAX_PENDING_PER_NICKNAME = 5;
 export const EVENT_CHANNEL = 'aq:events';
@@ -136,7 +135,7 @@ function validateFields(fields: unknown): QuestionField[] {
     if (typeof f.description === 'string') out.description = f.description;
     if (typeof f.placeholder === 'string') out.placeholder = f.placeholder;
     if (typeof f.hint === 'string') out.hint = f.hint;
-    if (f.required === true) out.required = true;
+    // All QF fields are optional by design — required flags from callers are ignored.
     if (f.default !== undefined) out.default = f.default;
     if (typeof f.min === 'number') out.min = f.min;
     if (typeof f.max === 'number') out.max = f.max;
@@ -317,10 +316,11 @@ export async function createQuestion(input: CreateQuestionInput): Promise<AgentQ
   appendSomethingElseField(fields);
   const agent = validateAgent(input.agent);
 
-  // ttl_seconds is internal plumbing — not surfaced to the user. Default is
-  // 24h so abandoned questions eventually clean themselves up; explicit
-  // ttl_seconds can shorten that but cannot push past MAX_TTL_SECONDS.
-  let ttlSeconds = DEFAULT_TTL_SECONDS;
+  // Pending questions persist indefinitely by default — a real question must
+  // never vanish before the user answers it. A caller may still opt into
+  // self-expiry by passing ttl_seconds (capped at MAX_TTL_SECONDS), e.g. for
+  // throwaway probes; when omitted, ttlSeconds stays null and no TTL is set.
+  let ttlSeconds: number | null = null;
   if (
     typeof input.ttl_seconds === 'number' &&
     Number.isFinite(input.ttl_seconds) &&
@@ -341,7 +341,8 @@ export async function createQuestion(input: CreateQuestionInput): Promise<AgentQ
 
   const id = randomUUID();
   const now = new Date();
-  const expiresAt = new Date(now.getTime() + ttlSeconds * 1000).toISOString();
+  const expiresAt =
+    ttlSeconds != null ? new Date(now.getTime() + ttlSeconds * 1000).toISOString() : null;
 
   const question: AgentQuestion = {
     id,
@@ -356,12 +357,17 @@ export async function createQuestion(input: CreateQuestionInput): Promise<AgentQ
 
   const redis = getRedis();
   const pipeline = redis.multi();
-  pipeline.set(KEY_QUESTION(id), JSON.stringify(question), 'EX', ttlSeconds);
+  // Persist by default (no EX); only apply a TTL when the caller opted in.
+  if (ttlSeconds != null) {
+    pipeline.set(KEY_QUESTION(id), JSON.stringify(question), 'EX', ttlSeconds);
+  } else {
+    pipeline.set(KEY_QUESTION(id), JSON.stringify(question));
+  }
+  // The pending index never auto-expires; listPendingQuestions lazily prunes
+  // entries whose question key has gone away (e.g. an explicit-TTL question).
   pipeline.zadd(KEY_PENDING_ALL, now.getTime(), id);
-  pipeline.expire(KEY_PENDING_ALL, MAX_TTL_SECONDS);
   if (agent.nickname) {
     pipeline.zadd(KEY_PENDING_BY_NICK(agent.nickname), now.getTime(), id);
-    pipeline.expire(KEY_PENDING_BY_NICK(agent.nickname), MAX_TTL_SECONDS);
   }
   await pipeline.exec();
 
@@ -417,7 +423,7 @@ export async function answerQuestion(
 ): Promise<AgentAnswer> {
   const question = await getQuestion(id);
   if (!question) {
-    throw new ValidationError('question not found or expired');
+    throw new ValidationError('question not found');
   }
   if (question.status !== 'pending') {
     throw new ValidationError(`question is already ${question.status}`);

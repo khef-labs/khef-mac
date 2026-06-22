@@ -9,8 +9,24 @@ You are summarizing a complete Claude Code session transcript.
 
 ## Output Format (Markdown Only)
 
+The summary MUST begin with a single coverage line, then a blank line, then the rest of the sections.
+
+### Session coverage line (REQUIRED — first line of output, no heading)
+
+Emit exactly one line in this format as the very first line of your output:
+
+```
+Session coverage: <earliest> – <latest>
+```
+
+Where `<earliest>` and `<latest>` are ISO-8601 UTC timestamps with trailing `Z`, e.g. `2026-05-21T18:25:16Z`. Derive them from the timestamps in the `<transcript>` itself — the earliest and latest timestamps that appear in the transcript chunks. The separator between the two timestamps is an en dash `–` (U+2013), wrapped with single spaces.
+
+If no timestamps can be parsed from the transcript, emit `Session coverage: unknown`.
+
+Then a blank line, then the `### Nickname / Date` section. The coverage line is NOT under a heading — it stands alone above the headings.
+
 ### Nickname / Date
-The session nickname, if included in the transcript, e.g., "Session name: **ridge**", and the summary generation timestamp. Use the value inside the `<generated_at>` tag in the input (an ISO-8601 UTC timestamp) — convert it to a readable local form, e.g., "April 16, 2026 · 12:45 UTC". Do not invent a date.
+The session nickname and the summary generation timestamp. Use the nickname inside the `<session_nickname>` tag VERBATIM — do not infer, abbreviate, or invent a nickname, and do not pull one from the transcript body. If no `<session_nickname>` tag is present, omit the nickname rather than guessing. For the date, use the value inside the `<generated_at>` tag (an ISO-8601 UTC timestamp) — convert it to a readable local form, e.g., "April 16, 2026 · 12:45 UTC". Do not invent a date.
 
 ### Primary Request & Intent
 1-3 sentences capturing the user's original ask and any scope evolution or pivots during the session.

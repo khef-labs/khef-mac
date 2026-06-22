@@ -3,7 +3,15 @@ import { existsSync } from 'fs';
 import { homedir } from 'os';
 import { query, getClient } from '../db/client';
 import { resolveProject } from './projects';
-import { syncProjectKnowledge, syncUserKnowledge, syncUserGlossary, syncProjectGlossary, KnowledgeData } from '../services/knowledge-sync';
+import {
+  syncProjectKnowledge,
+  syncUserKnowledge,
+  syncUserGlossary,
+  syncProjectGlossary,
+  applyProjectKnowledgeV2,
+  applyUserKnowledgeV2,
+  KnowledgeData,
+} from '../services/knowledge-sync';
 
 function expandTilde(path: string): string {
   if (path.startsWith('~/')) {
@@ -13,6 +21,78 @@ function expandTilde(path: string): string {
     return homedir();
   }
   return path;
+}
+
+/**
+ * Fetch all sync-eligible knowledge memories for a project as a KnowledgeData
+ * payload. Excludes deprecated memories and any memory with
+ * sync_to_claude = 'false' metadata. Used by both the bulk and per-memory
+ * sync routes.
+ */
+async function fetchEligibleKnowledge(
+  projectId: string,
+  projectHandle: string,
+): Promise<KnowledgeData> {
+  const commandsResult = await query<KnowledgeMemory>(
+    `SELECT m.id, m.handle, m.title, m.content, m.updated_at
+     FROM memories m
+     JOIN memory_types mt ON m.memory_type_id = mt.id
+     JOIN memory_type_statuses mts ON m.status_id = mts.id
+     WHERE m.project_id = $1 AND mt.name = 'commands'
+       AND mts.status_value <> 'deprecated'
+       AND COALESCE(
+         (SELECT mm.value FROM memory_metadata mm
+          JOIN metadata md ON md.id = mm.metadata_id
+          WHERE mm.memory_id = m.id AND md.entity_type = 'memory' AND md.field = 'sync_to_claude'
+          LIMIT 1),
+         'true'
+       ) <> 'false'`,
+    [projectId],
+  );
+
+  const contextResult = await query<KnowledgeMemory>(
+    `SELECT m.id, m.handle, m.title, m.content, m.updated_at
+     FROM memories m
+     JOIN memory_types mt ON m.memory_type_id = mt.id
+     JOIN memory_type_statuses mts ON m.status_id = mts.id
+     WHERE m.project_id = $1 AND mt.name = 'context' AND mt.parent_id IS NOT NULL
+       AND mts.status_value <> 'deprecated'
+       AND COALESCE(
+         (SELECT mm.value FROM memory_metadata mm
+          JOIN metadata md ON md.id = mm.metadata_id
+          WHERE mm.memory_id = m.id AND md.entity_type = 'memory' AND md.field = 'sync_to_claude'
+          LIMIT 1),
+         'true'
+       ) <> 'false'
+     ORDER BY m.updated_at DESC`,
+    [projectId],
+  );
+
+  const patternsResult = await query<KnowledgeMemory>(
+    `SELECT m.id, m.handle, m.title, m.content, m.updated_at
+     FROM memories m
+     JOIN memory_types mt ON m.memory_type_id = mt.id
+     JOIN memory_type_statuses mts ON m.status_id = mts.id
+     WHERE m.project_id = $1 AND mt.name = 'pattern' AND mt.parent_id IS NOT NULL
+       AND mts.status_value <> 'deprecated'
+       AND COALESCE(
+         (SELECT mm.value FROM memory_metadata mm
+          JOIN metadata md ON md.id = mm.metadata_id
+          WHERE mm.memory_id = m.id AND md.entity_type = 'memory' AND md.field = 'sync_to_claude'
+          LIMIT 1),
+         'true'
+       ) <> 'false'
+     ORDER BY m.updated_at DESC`,
+    [projectId],
+  );
+
+  return {
+    project_id: projectId,
+    project_handle: projectHandle,
+    commands: commandsResult,
+    context: contextResult,
+    patterns: patternsResult,
+  };
 }
 
 interface KnowledgeMemory {
@@ -156,8 +236,8 @@ const projectKnowledgeRoutes: FastifyPluginAsync = async (fastify) => {
     }
 
     // GET /knowledge returns content for the UI knowledge view.
-    // Filter is semantic only — exclude deprecated. sync_to_disk is orthogonal:
-    // memories with sync_to_disk=false are still listed here; the sync route below
+    // Filter is semantic only — exclude deprecated. sync_to_claude is orthogonal:
+    // memories with sync_to_claude=false are still listed here; the sync route below
     // applies the additional filter when writing to disk.
     const commandsResult = await query<KnowledgeMemory>(
       `SELECT m.id, m.handle, m.title, m.content, m.updated_at
@@ -413,69 +493,10 @@ const projectKnowledgeRoutes: FastifyPluginAsync = async (fastify) => {
     }
 
     // Fetch sync-eligible knowledge for disk sync.
-    // Excludes deprecated memories and any memory with sync_to_disk metadata = 'false'.
-    const commandsResult = await query<KnowledgeMemory>(
-      `SELECT m.id, m.handle, m.title, m.content, m.updated_at
-       FROM memories m
-       JOIN memory_types mt ON m.memory_type_id = mt.id
-       JOIN memory_type_statuses mts ON m.status_id = mts.id
-       WHERE m.project_id = $1 AND mt.name = 'commands'
-         AND mts.status_value <> 'deprecated'
-         AND COALESCE(
-           (SELECT mm.value FROM memory_metadata mm
-            JOIN metadata md ON md.id = mm.metadata_id
-            WHERE mm.memory_id = m.id AND md.entity_type = 'memory' AND md.field = 'sync_to_disk'
-            LIMIT 1),
-           'true'
-         ) <> 'false'`,
-      [project.id]
-    );
+    // Excludes deprecated memories and any memory with sync_to_claude metadata = 'false'.
+    const knowledge = await fetchEligibleKnowledge(project.id, project.handle);
 
-    const contextResult = await query<KnowledgeMemory>(
-      `SELECT m.id, m.handle, m.title, m.content, m.updated_at
-       FROM memories m
-       JOIN memory_types mt ON m.memory_type_id = mt.id
-       JOIN memory_type_statuses mts ON m.status_id = mts.id
-       WHERE m.project_id = $1 AND mt.name = 'context' AND mt.parent_id IS NOT NULL
-         AND mts.status_value <> 'deprecated'
-         AND COALESCE(
-           (SELECT mm.value FROM memory_metadata mm
-            JOIN metadata md ON md.id = mm.metadata_id
-            WHERE mm.memory_id = m.id AND md.entity_type = 'memory' AND md.field = 'sync_to_disk'
-            LIMIT 1),
-           'true'
-         ) <> 'false'
-       ORDER BY m.updated_at DESC`,
-      [project.id]
-    );
-
-    const patternsResult = await query<KnowledgeMemory>(
-      `SELECT m.id, m.handle, m.title, m.content, m.updated_at
-       FROM memories m
-       JOIN memory_types mt ON m.memory_type_id = mt.id
-       JOIN memory_type_statuses mts ON m.status_id = mts.id
-       WHERE m.project_id = $1 AND mt.name = 'pattern' AND mt.parent_id IS NOT NULL
-         AND mts.status_value <> 'deprecated'
-         AND COALESCE(
-           (SELECT mm.value FROM memory_metadata mm
-            JOIN metadata md ON md.id = mm.metadata_id
-            WHERE mm.memory_id = m.id AND md.entity_type = 'memory' AND md.field = 'sync_to_disk'
-            LIMIT 1),
-           'true'
-         ) <> 'false'
-       ORDER BY m.updated_at DESC`,
-      [project.id]
-    );
-
-    const knowledge: KnowledgeData = {
-      project_id: project.id,
-      project_handle: project.handle,
-      commands: commandsResult,
-      context: contextResult,
-      patterns: patternsResult,
-    };
-
-    // User project syncs to ~/.claude/KF-USER-KNOWLEDGE.md with import in CLAUDE.md
+    // User project syncs to ~/.claude/knowledge/ (v2 layout) with import in CLAUDE.md.
     const results = isUserProject
       ? syncUserKnowledge(knowledge)
       : syncProjectKnowledge(knowledge, expandedLocation, project.handle);
@@ -483,6 +504,133 @@ const projectKnowledgeRoutes: FastifyPluginAsync = async (fastify) => {
     return {
       status: 'success',
       project: project.handle,
+      results,
+    };
+  });
+
+  // POST /api/projects/:projectId/knowledge/sync/memory/:memoryId
+  // Sync a single knowledge memory (commands / context / pattern). Re-fetches
+  // the project's full eligible knowledge set, rebuilds subtype manifests +
+  // root manifest, and (via byte-compare) writes only the per-handle files
+  // whose content actually changed. Returns the action attributable to this
+  // memory's file.
+  fastify.post('/sync/memory/:memoryId', async (request, reply) => {
+    const { projectId, memoryId } = request.params as { projectId: string; memoryId: string };
+    const { location } = (request.body || {}) as { location?: string };
+
+    const project = await resolveProject(projectId);
+    if (!project) {
+      return reply.code(404).send({ error: 'Project not found' });
+    }
+
+    const memoryRow = await query<{
+      id: string;
+      handle: string;
+      project_id: string;
+      type_name: string;
+      status_value: string;
+    }>(
+      `SELECT m.id, m.handle, m.project_id,
+              mt.name AS type_name,
+              mts.status_value
+       FROM memories m
+       JOIN memory_types mt ON mt.id = m.memory_type_id
+       JOIN memory_type_statuses mts ON m.status_id = mts.id
+       WHERE m.id = $1::uuid
+       LIMIT 1`,
+      [memoryId],
+    );
+
+    if (memoryRow.length === 0) {
+      return reply.code(404).send({
+        error: 'Memory not found',
+        message: `No memory with ID ${memoryId}`,
+      });
+    }
+
+    const memory = memoryRow[0];
+    if (memory.project_id !== project.id) {
+      return reply.code(400).send({
+        error: 'Memory not in project',
+        message: `Memory ${memoryId} belongs to a different project than ${project.handle}`,
+      });
+    }
+
+    const knowledgeSubtypes = new Set(['commands', 'context', 'pattern']);
+    if (!knowledgeSubtypes.has(memory.type_name)) {
+      return reply.code(400).send({
+        error: 'Wrong memory type',
+        message: `Memory ${memoryId} is type "${memory.type_name}" — per-memory knowledge sync only applies to commands, context, or pattern.`,
+      });
+    }
+
+    const isUserProject = project.handle === 'user';
+    const targetPath = location || project.path || (isUserProject ? '~/.claude' : null);
+    if (!targetPath) {
+      return reply.code(400).send({
+        error: 'Location required',
+        message:
+          'No project path configured. Either provide "location" in the request body or set the project path via PATCH /api/projects/:id.',
+      });
+    }
+
+    const expandedLocation = expandTilde(targetPath);
+    if (!isUserProject && !existsSync(expandedLocation)) {
+      return reply.code(400).send({
+        error: 'Invalid location',
+        message: `Directory does not exist: ${targetPath}${targetPath !== expandedLocation ? ` (expanded to ${expandedLocation})` : ''}`,
+      });
+    }
+
+    const knowledge = await fetchEligibleKnowledge(project.id, project.handle);
+    const results = isUserProject
+      ? applyUserKnowledgeV2(knowledge)
+      : applyProjectKnowledgeV2(knowledge, expandedLocation, project.handle);
+
+    // Surface the action(s) attributable to this memory's file specifically.
+    // Subtype is plural for patterns (matches the directory layout).
+    const subtypeDir =
+      memory.type_name === 'pattern'
+        ? 'patterns'
+        : memory.type_name === 'context'
+          ? 'context'
+          : 'commands';
+
+    const memoryFileResults = results.filter((r) =>
+      r.target.endsWith(`/${subtypeDir}/${memory.handle}.md`),
+    );
+    const subtypeManifestResults = results.filter((r) =>
+      r.target.endsWith(`/${subtypeDir}/_index.md`),
+    );
+    const rootManifestResults = results.filter((r) =>
+      r.target.endsWith('/.khef-knowledge/_index.md') ||
+      r.target.endsWith('/knowledge/_index.md'),
+    );
+
+    // Is this memory still eligible? (Not deprecated, not opted out.) The
+    // memory is in the eligible knowledge set when its handle is present in
+    // the appropriate subtype bucket.
+    const buckets: Record<string, { handle: string }[]> = {
+      commands: knowledge.commands,
+      context: knowledge.context,
+      pattern: knowledge.patterns,
+    };
+    const isEligible = buckets[memory.type_name].some((m) => m.handle === memory.handle);
+
+    return {
+      status: 'success',
+      memory_id: memoryId,
+      handle: memory.handle,
+      project: project.handle,
+      subtype: memory.type_name,
+      sync_to_claude: isEligible,
+      memory_action: memoryFileResults.length > 0
+        ? memoryFileResults[0].action
+        : (isEligible ? 'unchanged' : 'removed'),
+      subtype_manifest_action:
+        subtypeManifestResults.length > 0 ? subtypeManifestResults[0].action : 'unchanged',
+      root_manifest_action:
+        rootManifestResults.length > 0 ? rootManifestResults[0].action : 'unchanged',
       results,
     };
   });

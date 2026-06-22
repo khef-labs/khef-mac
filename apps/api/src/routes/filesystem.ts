@@ -572,6 +572,60 @@ const filesystemRoutes: FastifyPluginAsync = async (fastify) => {
     return { path: targetPath, deleted: true };
   });
 
+  // POST /rename — rename a file or directory (basename change or move within $HOME)
+  fastify.post<{
+    Body: { from: string; to: string };
+  }>('/rename', async (request, reply) => {
+    const { from: rawFrom, to: rawTo } = request.body || {};
+    if (!rawFrom || !rawTo) {
+      return reply.status(400).send({ error: 'from and to are required' });
+    }
+
+    let fromPath: string;
+    let toPath: string;
+    try {
+      fromPath = validatePath(rawFrom);
+      toPath = validatePath(rawTo);
+    } catch {
+      return reply.status(400).send({ error: 'Invalid path' });
+    }
+
+    let fromStat;
+    try {
+      fromStat = await fs.stat(fromPath);
+    } catch {
+      return reply.status(404).send({ error: 'Source not found' });
+    }
+
+    if (fromPath === toPath) {
+      return {
+        from: fromPath,
+        to: toPath,
+        type: fromStat.isDirectory() ? 'directory' : 'file',
+        size: fromStat.size,
+        modified: fromStat.mtime.toISOString(),
+      };
+    }
+
+    try {
+      await fs.access(toPath);
+      return reply.status(409).send({ error: 'Destination already exists' });
+    } catch {
+      // good — doesn't exist
+    }
+
+    await fs.mkdir(path.dirname(toPath), { recursive: true });
+    await fs.rename(fromPath, toPath);
+    const stat = await fs.stat(toPath);
+    return {
+      from: fromPath,
+      to: toPath,
+      type: stat.isDirectory() ? 'directory' : 'file',
+      size: stat.size,
+      modified: stat.mtime.toISOString(),
+    };
+  });
+
   // GET /stat — file/dir metadata
   fastify.get<{
     Querystring: { path: string };

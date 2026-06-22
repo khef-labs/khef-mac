@@ -1,0 +1,350 @@
+/*
+ * Content themes — cyclable styling for rendered memory markdown.
+ *
+ * Three independent dimensions, applied as classes on the .khef-content wrapper:
+ *   - .theme-{default|sunrise|oceanic|forest|synthwave|sepia}
+ *   - .code-{github|dracula|monokai|solarized|nord|tokyo|pastel}
+ *   - .code-chrome-{plain|bar|stripe|glow}
+ *
+ * Themes overwrite local CSS custom properties scoped to the wrapper, so they
+ * never leak into the surrounding app chrome. The :where() guards keep
+ * specificity at 0 so callers can still override individual rules.
+ */
+
+.khef-content {
+  /* Doc tokens (theme overrides) */
+  --ct-h1-color: inherit;
+  --ct-h2-color: inherit;
+  --ct-h3-color: inherit;
+  --ct-h1-rule: transparent;
+  --ct-h2-accent: transparent;
+  --ct-h3-accent: transparent;
+  --ct-bold-color: var(--fg);
+  --ct-bullet-color: var(--muted);
+  --ct-link-color: var(--accent);
+
+  /* Code tokens (code-theme overrides) */
+  --ct-code-bg: var(--surface, #1a1a1a);
+  --ct-code-color: var(--fg, #f0f0f0);
+  --ct-code-border: var(--border, #262626);
+  --ct-tok-kw:  #c792ea;
+  --ct-tok-fn:  #82aaff;
+  --ct-tok-str: #c3e88d;
+  --ct-tok-num: #f78c6c;
+  --ct-tok-com: #676e95;
+  --ct-tok-op:  #89ddff;
+  --ct-tok-tag: #f07178;
+  --ct-tok-attr:#ffcb6b;
+  --ct-tok-var: #f78c6c;
+  --ct-tok-meta:#82aaff;
+}
+
+/* ---------- Doc themes ---------- */
+
+.khef-content.theme-sunrise {
+  --ct-h1-color: #ffb86c;
+  --ct-h2-color: #ff79c6;
+  --ct-h3-color: #f8d568;
+  --ct-h1-rule: linear-gradient(90deg, #ffb86c, transparent);
+  --ct-h2-accent: #ff79c6;
+  --ct-h3-accent: #f8d568;
+  --ct-bold-color: #ffe9c4;
+  --ct-bullet-color: #ff79c6;
+  --ct-link-color: #ffb86c;
+}
+
+.khef-content.theme-oceanic {
+  --ct-h1-color: #7fdbff;
+  --ct-h2-color: #56c2ff;
+  --ct-h3-color: #a3e3ff;
+  --ct-h1-rule: linear-gradient(90deg, #7fdbff, transparent);
+  --ct-h2-accent: #56c2ff;
+  --ct-h3-accent: #4a90e2;
+  --ct-bold-color: #c8ecff;
+  --ct-bullet-color: #4a90e2;
+  --ct-link-color: #7fdbff;
+}
+
+.khef-content.theme-forest {
+  --ct-h1-color: #95e1a3;
+  --ct-h2-color: #6dc88a;
+  --ct-h3-color: #b9eac4;
+  --ct-h1-rule: linear-gradient(90deg, #95e1a3, transparent);
+  --ct-h2-accent: #6dc88a;
+  --ct-h3-accent: #4ea96b;
+  --ct-bold-color: #d8f1de;
+  --ct-bullet-color: #4ea96b;
+  --ct-link-color: #95e1a3;
+}
+
+.khef-content.theme-synthwave {
+  --ct-h1-color: #ff5fa2;
+  --ct-h2-color: #b388ff;
+  --ct-h3-color: #5cf2ff;
+  --ct-h1-rule: linear-gradient(90deg, #ff5fa2, #b388ff, transparent);
+  --ct-h2-accent: #b388ff;
+  --ct-h3-accent: #5cf2ff;
+  --ct-bold-color: #ffd1ec;
+  --ct-bullet-color: #5cf2ff;
+  --ct-link-color: #ff5fa2;
+}
+
+.khef-content.theme-sepia {
+  --ct-h1-color: #f5d99a;
+  --ct-h2-color: #e6b87a;
+  --ct-h3-color: #d4a574;
+  --ct-h1-rule: linear-gradient(90deg, #d4a574, transparent);
+  --ct-h2-accent: #d4a574;
+  --ct-h3-accent: #a8855a;
+  --ct-bold-color: #f8e8c4;
+  --ct-bullet-color: #a8855a;
+  --ct-link-color: #f5d99a;
+}
+
+/* ---------- Doc theme application ---------- */
+
+.khef-content:not(.theme-default) :where(h1) {
+  color: var(--ct-h1-color);
+  padding-bottom: 8px;
+  background: var(--ct-h1-rule);
+  background-position: 0 100%;
+  background-repeat: no-repeat;
+  background-size: 100% 2px;
+}
+
+.khef-content:not(.theme-default) :where(h2) {
+  color: var(--ct-h2-color);
+  padding-left: 12px;
+  border-left: 3px solid var(--ct-h2-accent);
+}
+
+.khef-content:not(.theme-default) :where(h3) {
+  color: var(--ct-h3-color);
+  padding-left: 10px;
+  border-left: 2px solid var(--ct-h3-accent);
+}
+
+.khef-content:not(.theme-default) :where(strong, b) {
+  color: var(--ct-bold-color);
+}
+
+.khef-content:not(.theme-default) :where(a) {
+  color: var(--ct-link-color);
+}
+
+.khef-content:not(.theme-default) :where(ul) :where(li)::marker {
+  color: var(--ct-bullet-color);
+}
+
+/* ---------- Code themes ---------- */
+
+.khef-content.code-github {
+  --ct-code-bg: #0d1117;
+  --ct-code-color: #c9d1d9;
+  --ct-code-border: #21262d;
+  --ct-tok-kw:  #ff7b72;
+  --ct-tok-fn:  #d2a8ff;
+  --ct-tok-str: #a5d6ff;
+  --ct-tok-num: #79c0ff;
+  --ct-tok-com: #8b949e;
+  --ct-tok-op:  #79c0ff;
+  --ct-tok-tag: #7ee787;
+  --ct-tok-attr:#79c0ff;
+  --ct-tok-var: #ffa657;
+  --ct-tok-meta:#79c0ff;
+}
+
+.khef-content.code-dracula {
+  --ct-code-bg: #282a36;
+  --ct-code-color: #f8f8f2;
+  --ct-code-border: #44475a;
+  --ct-tok-kw:  #ff79c6;
+  --ct-tok-fn:  #50fa7b;
+  --ct-tok-str: #f1fa8c;
+  --ct-tok-num: #bd93f9;
+  --ct-tok-com: #6272a4;
+  --ct-tok-op:  #ff79c6;
+  --ct-tok-tag: #8be9fd;
+  --ct-tok-attr:#50fa7b;
+  --ct-tok-var: #ffb86c;
+  --ct-tok-meta:#8be9fd;
+}
+
+.khef-content.code-monokai {
+  --ct-code-bg: #272822;
+  --ct-code-color: #f8f8f2;
+  --ct-code-border: #3e3d32;
+  --ct-tok-kw:  #f92672;
+  --ct-tok-fn:  #a6e22e;
+  --ct-tok-str: #e6db74;
+  --ct-tok-num: #ae81ff;
+  --ct-tok-com: #75715e;
+  --ct-tok-op:  #f92672;
+  --ct-tok-tag: #66d9ef;
+  --ct-tok-attr:#a6e22e;
+  --ct-tok-var: #fd971f;
+  --ct-tok-meta:#66d9ef;
+}
+
+.khef-content.code-solarized {
+  --ct-code-bg: #002b36;
+  --ct-code-color: #93a1a1;
+  --ct-code-border: #073642;
+  --ct-tok-kw:  #859900;
+  --ct-tok-fn:  #268bd2;
+  --ct-tok-str: #2aa198;
+  --ct-tok-num: #d33682;
+  --ct-tok-com: #586e75;
+  --ct-tok-op:  #cb4b16;
+  --ct-tok-tag: #b58900;
+  --ct-tok-attr:#268bd2;
+  --ct-tok-var: #cb4b16;
+  --ct-tok-meta:#268bd2;
+}
+
+.khef-content.code-nord {
+  --ct-code-bg: #2e3440;
+  --ct-code-color: #d8dee9;
+  --ct-code-border: #3b4252;
+  --ct-tok-kw:  #81a1c1;
+  --ct-tok-fn:  #88c0d0;
+  --ct-tok-str: #a3be8c;
+  --ct-tok-num: #b48ead;
+  --ct-tok-com: #4c566a;
+  --ct-tok-op:  #81a1c1;
+  --ct-tok-tag: #ebcb8b;
+  --ct-tok-attr:#8fbcbb;
+  --ct-tok-var: #d08770;
+  --ct-tok-meta:#88c0d0;
+}
+
+.khef-content.code-tokyo {
+  --ct-code-bg: #1a1b26;
+  --ct-code-color: #c0caf5;
+  --ct-code-border: #2a2c40;
+  --ct-tok-kw:  #bb9af7;
+  --ct-tok-fn:  #7aa2f7;
+  --ct-tok-str: #9ece6a;
+  --ct-tok-num: #ff9e64;
+  --ct-tok-com: #565f89;
+  --ct-tok-op:  #89ddff;
+  --ct-tok-tag: #f7768e;
+  --ct-tok-attr:#e0af68;
+  --ct-tok-var: #ff9e64;
+  --ct-tok-meta:#7aa2f7;
+}
+
+.khef-content.code-pastel {
+  --ct-code-bg: #1f1d2e;
+  --ct-code-color: #e0def4;
+  --ct-code-border: #2a2839;
+  --ct-tok-kw:  #c4a7e7;
+  --ct-tok-fn:  #9ccfd8;
+  --ct-tok-str: #f6c177;
+  --ct-tok-num: #eb6f92;
+  --ct-tok-com: #6e6a86;
+  --ct-tok-op:  #ebbcba;
+  --ct-tok-tag: #31748f;
+  --ct-tok-attr:#9ccfd8;
+  --ct-tok-var: #ebbcba;
+  --ct-tok-meta:#9ccfd8;
+}
+
+/* ---------- Code block base (applied on any code theme) ---------- */
+
+.khef-content :where(pre) {
+  position: relative;
+  background: var(--ct-code-bg);
+  color: var(--ct-code-color);
+  border: 1px solid var(--ct-code-border);
+  border-radius: 8px;
+  padding: 14px 16px;
+  overflow-x: auto;
+  line-height: 1.55;
+}
+
+.khef-content :where(pre code) {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  color: inherit;
+}
+
+/* hljs token classes — emitted by rehype-highlight (highlight.js v11) */
+.khef-content :where(.hljs)              { color: var(--ct-code-color); background: transparent; }
+.khef-content :where(.hljs-keyword,
+                        .hljs-selector-tag,
+                        .hljs-built_in,
+                        .hljs-literal)        { color: var(--ct-tok-kw); }
+.khef-content :where(.hljs-title,
+                        .hljs-title.function_,
+                        .hljs-section,
+                        .hljs-name)           { color: var(--ct-tok-fn); }
+.khef-content :where(.hljs-string,
+                        .hljs-symbol,
+                        .hljs-template-tag,
+                        .hljs-template-variable) { color: var(--ct-tok-str); }
+.khef-content :where(.hljs-number,
+                        .hljs-quote)          { color: var(--ct-tok-num); }
+.khef-content :where(.hljs-comment)        { color: var(--ct-tok-com); font-style: italic; }
+.khef-content :where(.hljs-operator,
+                        .hljs-punctuation)    { color: var(--ct-tok-op); }
+.khef-content :where(.hljs-tag,
+                        .hljs-meta-keyword)   { color: var(--ct-tok-tag); }
+.khef-content :where(.hljs-attr,
+                        .hljs-attribute)      { color: var(--ct-tok-attr); }
+.khef-content :where(.hljs-variable,
+                        .hljs-params)         { color: var(--ct-tok-var); }
+.khef-content :where(.hljs-meta,
+                        .hljs-doctag)         { color: var(--ct-tok-meta); }
+.khef-content :where(.hljs-emphasis)       { font-style: italic; }
+.khef-content :where(.hljs-strong)         { font-weight: 600; }
+
+/* Inline `code` follows the code theme too */
+.khef-content :where(:not(pre) > code) {
+  background: var(--ct-code-bg);
+  color: var(--ct-code-color);
+  border: 1px solid var(--ct-code-border);
+}
+
+/* ---------- Code chrome ---------- */
+
+/* Side stripe: colored left border using the function-token color */
+.khef-content.code-chrome-stripe :where(pre) {
+  border-left: 4px solid var(--ct-tok-fn);
+  border-radius: 4px 8px 8px 4px;
+}
+
+/* Soft glow: subtle outer halo */
+.khef-content.code-chrome-glow :where(pre) {
+  box-shadow:
+    0 0 0 1px var(--ct-code-border),
+    0 0 24px -8px color-mix(in srgb, var(--ct-tok-fn) 40%, transparent);
+}
+
+/*
+ * Language bar: language label across the top of the block.
+ * rehype-highlight sets `class="language-xxx hljs"` on the inner <code>.
+ * We surface the language name by reading the class via :has() and
+ * letting an empty ::before pin to the top of <pre>.
+ */
+.khef-content.code-chrome-bar :where(pre) {
+  padding-top: 32px;
+}
+.khef-content.code-chrome-bar :where(pre)::before {
+  content: attr(data-lang);
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  padding: 5px 14px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--ct-tok-com);
+  background: color-mix(in srgb, var(--ct-code-bg) 60%, #000 40%);
+  border-bottom: 1px solid var(--ct-code-border);
+  border-radius: 8px 8px 0 0;
+  font-family: var(--font-mono, ui-monospace, monospace);
+}
