@@ -30,6 +30,17 @@ function formatFolderSummary(def: {
   return `${def.name} (${def.handle}) — ${def.base_url ?? "no base url"}\n  id: ${def.id}\n  updated: ${def.updated_at}`;
 }
 
+/** Inline response-body preview cap. The full body (up to 1 MB) is always
+ * retrievable via get_kapi_run, which dumps the whole run record untruncated. */
+const RUN_BODY_PREVIEW_CHARS = 4000;
+
+function indent(text: string): string {
+  return text
+    .split("\n")
+    .map((l) => `    ${l}`)
+    .join("\n");
+}
+
 function formatRun(run: {
   id: string;
   resolved_method: string;
@@ -38,6 +49,13 @@ function formatRun(run: {
   response_time_ms: number | null;
   error: string | null;
   response_body?: string | null;
+  pre_script_log?: string | null;
+  post_script_log?: string | null;
+  test_script_log?: string | null;
+  pre_script_error?: string | null;
+  post_script_error?: string | null;
+  test_script_error?: string | null;
+  test_results?: Array<{ name: string; pass: boolean; error?: string }> | null;
   executed_at: string;
 }): string {
   const lines: string[] = [];
@@ -49,11 +67,49 @@ function formatRun(run: {
   }
   lines.push(`  run_id: ${run.id}`);
   lines.push(`  at: ${run.executed_at}`);
+
+  // Pre-request script output
+  if (run.pre_script_error) {
+    lines.push(`  pre-script ERROR: ${run.pre_script_error}`);
+  }
+  if (run.pre_script_log) {
+    lines.push(`  pre-script log:\n${indent(run.pre_script_log)}`);
+  }
+
+  // Post-request script output
+  if (run.post_script_error) {
+    lines.push(`  post-script ERROR: ${run.post_script_error}`);
+  }
+  if (run.post_script_log) {
+    lines.push(`  post-script log:\n${indent(run.post_script_log)}`);
+  }
+
+  // Test-script output + assertions
+  if (run.test_script_error) {
+    lines.push(`  test-script ERROR: ${run.test_script_error}`);
+  }
+  if (run.test_script_log) {
+    lines.push(`  test-script log:\n${indent(run.test_script_log)}`);
+  }
+  if (run.test_results && run.test_results.length > 0) {
+    const passed = run.test_results.filter((t) => t.pass).length;
+    lines.push(`  tests: ${passed}/${run.test_results.length} passed`);
+    for (const t of run.test_results) {
+      lines.push(
+        `    ${t.pass ? "✓" : "✗"} ${t.name}${t.error ? ` — ${t.error}` : ""}`
+      );
+    }
+  }
+
   if (run.response_body) {
-    const preview = run.response_body.length > 500
-      ? run.response_body.slice(0, 500) + `\n... [${run.response_body.length - 500} more chars]`
-      : run.response_body;
-    lines.push(`  body:\n${preview.split("\n").map((l) => `    ${l}`).join("\n")}`);
+    const preview =
+      run.response_body.length > RUN_BODY_PREVIEW_CHARS
+        ? run.response_body.slice(0, RUN_BODY_PREVIEW_CHARS) +
+          `\n... [${
+            run.response_body.length - RUN_BODY_PREVIEW_CHARS
+          } more chars — call get_kapi_run(id: "${run.id}") for the full body]`
+        : run.response_body;
+    lines.push(`  body:\n${indent(preview)}`);
   }
   return lines.join("\n");
 }
@@ -336,6 +392,11 @@ export const tools: Tool[] = [
               key: { type: "string" },
               value: { type: "string" },
               enabled: { type: "boolean" },
+              is_secret: {
+                type: "boolean",
+                description:
+                  "Encrypt this header value at rest (needs KAPI_SECRET_KEY). It is masked in reads and run history; the plaintext is never returned.",
+              },
             },
             required: ["key", "value"],
           },
@@ -368,7 +429,7 @@ export const tools: Tool[] = [
   {
     name: "update_kapi_request",
     description:
-      "Update a kapi request by id. Pre- and test-script content lives directly on the request — set pre_script_content / test_script_content to the JS source (or empty string to clear).",
+      "Update a kapi request by id. Pre-, post-, and test-script content lives directly on the request — set pre_script_content / post_script_content / test_script_content to the JS source (or empty string to clear). Post scripts run after the response, before tests — use them to extract a response value into an env var (env writes persist automatically).",
     inputSchema: {
       type: "object",
       properties: {
@@ -376,12 +437,39 @@ export const tools: Tool[] = [
         name: { type: "string" },
         method: { type: "string" },
         path: { type: "string" },
-        headers: { type: "array" },
+        headers: {
+          type: "array",
+          description:
+            "Full header list (replaces the existing set). To keep an existing secret header, send its entry back with the same `id` and an empty value — the stored ciphertext is preserved. To set a new secret, include is_secret:true with the plaintext value.",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string", description: "Stable id of an existing header entry" },
+              key: { type: "string" },
+              value: { type: "string" },
+              enabled: { type: "boolean" },
+              is_secret: {
+                type: "boolean",
+                description: "Encrypt this header value at rest (needs KAPI_SECRET_KEY).",
+              },
+            },
+            required: ["key", "value"],
+          },
+        },
         query_params: { type: "array" },
         body_type: { type: "string" },
         body_content: { type: "string" },
         pre_script_content: { type: "string" },
         pre_script_language: {
+          type: "string",
+          enum: ["javascript", "shell"],
+        },
+        post_script_content: {
+          type: "string",
+          description:
+            "Runs after the response, before the test script. khef.response is readable; env writes (env.foo = ...) persist to the run's environment — the slot for extracting response values into env vars.",
+        },
+        post_script_language: {
           type: "string",
           enum: ["javascript", "shell"],
         },
@@ -406,11 +494,16 @@ export const tools: Tool[] = [
   {
     name: "run_kapi_request",
     description:
-      "Execute a saved kapi request. Returns the recorded run (status, time, redacted headers, truncated body preview). Auth headers are redacted in the stored record.",
+      "Execute a saved kapi request. Returns the recorded run: status, time, script logs, test results, and a response-body preview (first 4000 chars — call get_kapi_run for the full body). Auth headers are redacted in the stored record. Pass environment_id to run against a specific environment without changing which one is active in the UI; omit it to use the collection's active environment.",
     inputSchema: {
       type: "object",
       properties: {
         request_id: { type: "string" },
+        environment_id: {
+          type: "string",
+          description:
+            "Optional environment UUID to run against (must belong to the request's collection). Overrides the collection's active environment for this run only — does not change the UI-selected env. Omit to use the active env.",
+        },
         allow_insecure_tls: {
           type: "boolean",
           description: "Accept self-signed certs (off by default)",
@@ -526,7 +619,7 @@ export const tools: Tool[] = [
   {
     name: "copy_kapi_script",
     description:
-      "Copy a pre- or test-script from one request to another. Scripts live as plain text on the request row, so this is a simple content copy with no attach/detach step.",
+      "Copy a pre-, post-, or test-script from one request to another. Scripts live as plain text on the request row, so this is a simple content copy with no attach/detach step.",
     inputSchema: {
       type: "object",
       properties: {
@@ -534,12 +627,12 @@ export const tools: Tool[] = [
         target_request_id: { type: "string" },
         kind: {
           type: "string",
-          enum: ["pre", "test"],
+          enum: ["pre", "post", "test"],
           description: "Which slot to copy from the source",
         },
         target_kind: {
           type: "string",
-          enum: ["pre", "test"],
+          enum: ["pre", "post", "test"],
           description:
             "Which slot to write to on the target. Defaults to the same kind as the source.",
         },
@@ -773,6 +866,7 @@ export async function handleTool(
 
     case "run_kapi_request": {
       const result = (await client.runKapiRequest(args.request_id as string, {
+        environment_id: args.environment_id as string | undefined,
         allow_insecure_tls: args.allow_insecure_tls as boolean | undefined,
         timeout_ms: args.timeout_ms as number | undefined,
       })) as { run: Parameters<typeof formatRun>[0] };
@@ -815,7 +909,18 @@ export async function handleTool(
     }
 
     case "get_kapi_run": {
-      const result = await client.getKapiRun(args.id as string);
+      const id = args.id as string | undefined;
+      if (!id) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: "get_kapi_run requires an `id` (the run UUID, e.g. the run_id printed by run_kapi_request).",
+            },
+          ],
+        };
+      }
+      const result = await client.getKapiRun(id);
       return { content: [{ type: "text", text: fmt(result) }] };
     }
 
@@ -857,25 +962,27 @@ export async function handleTool(
     case "copy_kapi_script": {
       const sourceId = args.source_request_id as string;
       const targetId = args.target_request_id as string;
-      const kind = args.kind as "pre" | "test";
-      const targetKind = (args.target_kind as "pre" | "test" | undefined) ?? kind;
+      const kind = args.kind as "pre" | "post" | "test";
+      const targetKind =
+        (args.target_kind as "pre" | "post" | "test" | undefined) ?? kind;
 
       const source = (await client.getKapiRequest(sourceId)) as {
         request: {
           pre_script_content: string;
           pre_script_language: string;
+          post_script_content: string;
+          post_script_language: string;
           test_script_content: string;
           test_script_language: string;
         };
       };
-      const contentField =
-        kind === "pre" ? "pre_script_content" : "test_script_content";
-      const languageField =
-        kind === "pre" ? "pre_script_language" : "test_script_language";
-      const targetContentField =
-        targetKind === "pre" ? "pre_script_content" : "test_script_content";
-      const targetLanguageField =
-        targetKind === "pre" ? "pre_script_language" : "test_script_language";
+      const scriptFields = {
+        pre: ["pre_script_content", "pre_script_language"],
+        post: ["post_script_content", "post_script_language"],
+        test: ["test_script_content", "test_script_language"],
+      } as const;
+      const [contentField, languageField] = scriptFields[kind];
+      const [targetContentField, targetLanguageField] = scriptFields[targetKind];
 
       const content = source.request[contentField] ?? "";
       const language = source.request[languageField] ?? "javascript";

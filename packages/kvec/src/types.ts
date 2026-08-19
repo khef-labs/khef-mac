@@ -24,6 +24,22 @@ export interface EmbeddingConfig {
   ollamaUrl?: string;
   /** Custom embedding function (for 'custom' provider) */
   embedFn?: (texts: string[]) => Promise<number[][]>;
+  /**
+   * Max concurrent embed() calls against the python-sidecar (default 2). Bounds
+   * pressure on the embed server and, critically, caps the spawn-fallback path so
+   * parallel model cold-loads can't stampede a saturated box (DBG-002 Phase 3).
+   */
+  maxConcurrentEmbeds?: number;
+  /**
+   * When the persistent embed server was recently healthy but a request fails or
+   * times out (server busy under load, not absent), retry the server this many
+   * times with backoff before considering the spawn fallback (default 2). The
+   * spawn path is reserved for "server truly absent" so a slow server never
+   * triggers a fleet of fresh model-loading Python processes.
+   */
+  serverRetryAttempts?: number;
+  /** Base backoff in ms between server retries; grows linearly per attempt (default 500). */
+  serverRetryBackoffMs?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -264,6 +280,15 @@ export interface ChunkResult {
   method: string;
   /** Optional chunk-specific metadata (e.g. markdown headings) */
   metadata?: Record<string, unknown>;
+}
+
+/**
+ * True when a chunk has real text to embed. Empty or whitespace-only chunks are
+ * rejected by the embed sidecar ("TextEncodeInput must be Union[...]"), which
+ * fails the whole batch — filter them out before embedding.
+ */
+export function isEmbeddableChunk(chunk: ChunkResult): boolean {
+  return chunk.content != null && chunk.content.trim().length > 0;
 }
 
 export interface ChunkerOptions {

@@ -49,6 +49,13 @@ CROSS JOIN (VALUES
   ('assistant-rule', 'active', 'Active', 'Rule is active', 0),
   ('assistant-rule', 'deprecated', 'Deprecated', 'Rule no longer applies', 1),
 
+  -- Plan Statuses
+  ('plan', 'draft', 'Draft', 'Plan is being written or refined', 0),
+  ('plan', 'active', 'Active', 'Plan is current and ready to execute', 1),
+  ('plan', 'approved', 'Approved', 'Plan has been reviewed and accepted', 2),
+  ('plan', 'completed', 'Completed', 'Plan has been executed', 3),
+  ('plan', 'archived', 'Archived', 'Plan is retained for reference', 4),
+
   -- CSV Statuses
   ('csv', 'draft', 'Draft', 'Work in progress', 0),
   ('csv', 'published', 'Published', 'Finalized dataset', 1),

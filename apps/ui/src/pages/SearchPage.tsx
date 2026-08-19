@@ -7,6 +7,7 @@ import { useDocumentTitle } from '../hooks'
 import { RotateCcw } from 'lucide-preact'
 import {
   searchMemories,
+  searchMemoriesByIdPrefix,
   vectorSearch,
   searchSessions,
   searchSessionsKeyword,
@@ -66,6 +67,21 @@ function parseMemoryIdQuery(value: string): string[] | null {
   if (!tokens.every((token) => UUID_PATTERN.test(token))) return null
 
   return tokens
+}
+
+// A short UUID prefix an agent might paste instead of the full id, e.g.
+// "019eac9b" or "019eac9b-12c9". Requires >= 8 hex chars so ordinary search
+// terms aren't hijacked, must be a UUIDv7-style head (starts with a hex digit,
+// only hex + dashes), and must NOT be a complete UUID (those resolve via
+// whatIsIt upstream). Returns the normalized prefix or null.
+const SHORT_ID_PREFIX_PATTERN = /^[0-9a-f]{8,}(?:-[0-9a-f]+)*$/i
+function parseMemoryIdPrefixQuery(value: string): string | null {
+  const token = value.trim().toLowerCase()
+  if (!token || /\s/.test(token) || token.includes(',')) return null
+  if (UUID_PATTERN.test(token)) return null // full UUID handled elsewhere
+  if (!SHORT_ID_PREFIX_PATTERN.test(token)) return null
+  if (token.replace(/-/g, '').length < 8) return null
+  return token
 }
 
 function extractResultLine(metadata: Record<string, unknown> | null | undefined): number | null {
@@ -886,6 +902,31 @@ export function SearchPage() {
     }
 
     const loadBySearch = async () => {
+      // Short UUID-prefix lookup (memories tab): agents often paste a truncated
+      // id like "019eac9b" instead of the full UUID. Resolve it against the
+      // memories id_prefix endpoint before falling back to full-text search.
+      // (Full UUIDs are handled upstream via whatIsIt / memoryIdFilter.)
+      if (urlCollection === 'memories' && urlQuery) {
+        const prefix = parseMemoryIdPrefixQuery(urlQuery)
+        if (prefix) {
+          try {
+            const response = await searchMemoriesByIdPrefix(prefix, { limit: 50 })
+            if (cancelled) return
+            if (response.memories.length > 0) {
+              clearAllResults()
+              setMemories(response.memories)
+              setPagination(response.pagination)
+              return
+            }
+            // No id matches — fall through to normal full-text search so a hex
+            // string that's a genuine search term still works.
+          } catch {
+            // prefix lookup failed — fall through to normal search
+          }
+          if (cancelled) return
+        }
+      }
+
       // Session search
       if (urlCollection === 'sessions' && urlQuery) {
         // A single non-UUID word may be a session nickname (which can match

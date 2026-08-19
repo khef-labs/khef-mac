@@ -16,8 +16,6 @@ import {
   parseGoogleDocId,
   parseGoogleDocTabId,
   localizeDocImages,
-  pushToGoogleDoc,
-  pushToGoogleDocWorkspace,
   GoogleComment,
 } from '../services/google'
 
@@ -446,88 +444,6 @@ const googleRoutes: FastifyPluginAsync = async (fastify) => {
       if (err.message?.includes('Failed to fetch') || err.message?.includes('Failed to export')) {
         return reply.code(502).send({
           error: 'Failed to fetch Google Doc',
-          message: err.message,
-        })
-      }
-      throw err
-    }
-  })
-  // POST /api/google/docs/:docId/push - Push khef memory content back to linked Google Doc
-  fastify.post<{
-    Params: { docId: string }
-    Body: { memory_id: string; mode?: 'html' | 'workspace' }
-  }>('/docs/:docId/push', async (request, reply) => {
-    const { docId } = request.params
-    const { memory_id, mode } = request.body
-
-    if (!memory_id) {
-      return reply.code(400).send({ error: 'memory_id is required' })
-    }
-
-    // Check Google availability
-    const status = await checkGoogleStatus()
-    if (!status.available) {
-      return reply.code(503).send({
-        error: 'Google integration unavailable',
-        reason: status.reason,
-      })
-    }
-
-    // Parse doc ID from URL if needed
-    const parsedId = parseGoogleDocId(docId)
-    if (!parsedId) {
-      return reply.code(400).send({ error: 'Invalid Google Doc ID or URL' })
-    }
-
-    // Fetch the memory content
-    const memoryRows = await query<{ id: string; content: string; title: string }>(
-      'SELECT id, content, title FROM memories WHERE id = $1',
-      [memory_id]
-    )
-
-    if (memoryRows.length === 0) {
-      return reply.code(404).send({ error: 'Memory not found' })
-    }
-
-    const memory = memoryRows[0]
-
-    try {
-      // Determine push mode: explicit param, setting, or default to html
-      let pushMode = mode
-      if (!pushMode) {
-        const settingRows = await query<{ value: string }>(
-          "SELECT value FROM settings WHERE key = 'google.workspace'"
-        )
-        pushMode = settingRows.length > 0 && settingRows[0].value === 'true' ? 'workspace' : 'html'
-      }
-
-      const result = pushMode === 'workspace'
-        ? await pushToGoogleDocWorkspace(parsedId, memory.content, memory.title)
-        : await pushToGoogleDoc(parsedId, memory.content, memory.title)
-
-      // Update last synced timestamp
-      const syncedAt = new Date().toISOString()
-      const metaResult = await query<{ id: string }>(
-        "SELECT id FROM metadata WHERE entity_type = 'memory' AND field = 'external-source-last-synced-at'"
-      )
-      if (metaResult.length > 0) {
-        await query(
-          `INSERT INTO memory_metadata (memory_id, metadata_id, value)
-           VALUES ($1, $2, $3)
-           ON CONFLICT (memory_id, metadata_id) DO UPDATE SET value = $3, updated_at = NOW()`,
-          [memory_id, metaResult[0].id, syncedAt]
-        )
-      }
-
-      return {
-        success: true,
-        doc: result,
-        synced_at: syncedAt,
-      }
-    } catch (err: any) {
-      if (err.message?.includes('Failed to')) {
-        return reply.code(502).send({
-          error: 'Failed to push to Google Doc',
           message: err.message,
         })
       }

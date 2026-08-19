@@ -183,6 +183,10 @@ export const tools: Tool[] = [
         type: "boolean",
         description: "Force re-embedding even if file size unchanged (default: false)",
       },
+      include_summaries: {
+        type: "boolean",
+        description: "Also reconcile session summary snapshots and compaction records into the vector index (backfill + drift repair for summary/compaction semantic search). Default: false.",
+      },
     },
     required: ["assistant_handle"],
   },
@@ -211,7 +215,8 @@ export const tools: Tool[] = [
   {
   name: "search_sessions",
   description:
-    "Search session transcripts using keyword, semantic, or fulltext search. Returns matching chunks with session context (session_id, project, summary). Use this to find relevant past conversations. To get full session details from a result, call get_session_by_id with the session_id.",
+    "Search session transcripts using keyword, semantic, or fulltext search. Returns matching chunks with session context (session_id, project, summary). Use this to find relevant past conversations. To get full session details from a result, call get_session_by_id with the session_id. " +
+    "Set target='summaries' to search curated session summary snapshots instead of raw transcripts — best for 'which session worked on X' questions; follow up with get_session_summary using the returned snapshot_id or session_id. target='compactions' searches /compact continuation summaries. target applies to keyword/semantic modes only (fulltext always searches transcripts).",
   inputSchema: {
     type: "object",
     properties: {
@@ -224,6 +229,11 @@ export const tools: Tool[] = [
         enum: ["keyword", "semantic", "fulltext"],
         description: "Search mode: 'keyword' for text contains in vector DB, 'semantic' for vector similarity (default), 'fulltext' for PostgreSQL full-text search",
       },
+      target: {
+        type: "string",
+        enum: ["transcript", "summaries", "compactions", "all"],
+        description: "Which documents to search (keyword/semantic modes): 'transcript' raw conversation content (default), 'summaries' session summary snapshots, 'compactions' compact-continuation records, 'all' every kind. Ignored in fulltext mode.",
+      },
       assistant_handle: {
         type: "string",
         description: "Optional: filter by assistant handle (e.g., 'claude-code')",
@@ -234,7 +244,11 @@ export const tools: Tool[] = [
       },
       session_id: {
         type: "string",
-        description: "Optional: filter by session UUID to search within a specific session",
+        description: "Optional: filter by physical session UUID to search within a specific session",
+      },
+      session_name: {
+        type: "string",
+        description: "Optional: filter by named session identity first, then legacy nickname if no identity exists. UUID session_id remains physical.",
       },
       exclude_session_id: {
         type: "string",
@@ -282,7 +296,7 @@ export const tools: Tool[] = [
       },
       nickname: {
         type: "string",
-        description: "Scope to all sessions sharing this nickname (e.g., 'ridge')",
+        description: "Scope by named session identity first, then all sessions sharing this legacy nickname if no identity exists (e.g., 'ridge')",
       },
       project_dir: {
         type: "string",
@@ -605,6 +619,7 @@ export async function handleTool(
           projectDir: args.project_dir as string | undefined,
           sessionId,
           force: sessionId ? true : (args.force as boolean | undefined),
+          includeSummaries: args.include_summaries as boolean | undefined,
         }
       );
       return {
@@ -628,11 +643,13 @@ export async function handleTool(
         assistantHandle: args.assistant_handle as string | undefined,
         projectDir: args.project_dir as string | undefined,
         sessionId: args.session_id as string | undefined,
+        sessionName: args.session_name as string | undefined,
         excludeSessionId: args.exclude_session_id as string | undefined,
         limit: args.limit as number | undefined,
         includeThinking: args.include_thinking as boolean | undefined,
         includeToolCalls: args.include_tool_calls as boolean | undefined,
         mode: args.mode as 'keyword' | 'semantic' | 'fulltext' | undefined,
+        target: args.target as 'transcript' | 'summaries' | 'compactions' | 'all' | undefined,
       });
       return {
         content: [{ type: "text", text: fmt === "text" ? formatSessionSearchResults(result, args) : JSON.stringify(result, null, 2) }],

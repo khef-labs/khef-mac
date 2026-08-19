@@ -7,11 +7,51 @@
   margin: 0 auto;
 }
 
+.tabsRow {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: var(--space-3);
+  border-bottom: 1px solid var(--border);
+}
+
 .assistantTabs {
   display: flex;
   gap: 2px;
-  border-bottom: 1px solid var(--border);
   padding: 0 2px;
+}
+
+.viewToggle {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 2px;
+  margin-bottom: 6px;
+  flex-shrink: 0;
+}
+
+.viewBtn {
+  background: transparent;
+  border: none;
+  color: var(--muted);
+  padding: 4px 12px;
+  font-size: var(--text-xs);
+  cursor: pointer;
+  border-radius: var(--radius-sm);
+  transition: color 0.15s, background 0.15s;
+}
+
+.viewBtn:hover {
+  color: var(--fg);
+}
+
+.viewBtnActive {
+  background: var(--surface-hover, var(--border));
+  color: var(--fg);
+  font-weight: 500;
 }
 
 .tab {
@@ -80,7 +120,9 @@
 
 .header {
   display: flex;
-  flex-direction: column;
+  flex-direction: row;
+  align-items: flex-start;
+  justify-content: space-between;
   gap: var(--space-2);
 }
 
@@ -88,6 +130,26 @@
   margin: 0;
   font-size: var(--text-sm);
   color: var(--muted);
+}
+
+.liveMessagesLink {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  margin-top: 4px;
+  padding: 6px 12px;
+  border: 1px solid var(--border-strong, #3a3a3a);
+  border-radius: 6px;
+  background: var(--bg-3, #1d1d1d);
+  color: var(--fg);
+  font-size: 12px;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.liveMessagesLink:hover {
+  background: var(--border, #2a2a2a);
 }
 
 .empty {

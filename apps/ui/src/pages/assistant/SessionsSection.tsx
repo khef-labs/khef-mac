@@ -305,7 +305,7 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
   const handleDeleteSession = useCallback(async () => {
     if (!deleteTarget) return
     try {
-      await bulkDeleteSessions('claude-code', { sessionIds: [deleteTarget.session_id] })
+      await bulkDeleteSessions(handle, { sessionIds: [deleteTarget.session_id] })
       setDeleteTarget(null)
       // Remove from local state
       setRecentSessions(prev => prev.filter(s => s.id !== deleteTarget.id))
@@ -315,7 +315,7 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
       showToast('Failed to delete session')
       setDeleteTarget(null)
     }
-  }, [deleteTarget, showToast])
+  }, [deleteTarget, handle, showToast])
 
   const handleDescribe = useCallback(async (sessionId: string) => {
     try {

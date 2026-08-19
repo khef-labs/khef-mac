@@ -85,6 +85,12 @@ interface SessionResult {
   excerpt: string;
   rank: number;
   mode: 'fulltext' | 'semantic';
+  /** 'session' (transcript), 'summary' (summary snapshot), or 'compaction'. */
+  doc_type?: string;
+  /** Backing snapshot UUID when doc_type = 'summary'. */
+  snapshot_id?: string;
+  /** Backing compaction record UUID when doc_type = 'compaction'. */
+  compaction_id?: string;
 }
 
 interface DocResult {
@@ -505,6 +511,7 @@ async function searchSessions(
 
     const mapped = results.map(r => {
       const meta = (r.metadata ?? {}) as Record<string, unknown>;
+      const docType = (meta.type as string) || 'session';
       return {
         session_id: (meta.session_id as string) ?? '',
         assistant_handle: (meta.assistant_handle as string) ?? '',
@@ -513,6 +520,13 @@ async function searchSessions(
         excerpt: r.content.slice(0, 300),
         rank: r.score,
         mode: 'semantic' as const,
+        doc_type: docType,
+        snapshot_id: docType === 'summary' && r.filePath.startsWith('summary:')
+          ? r.filePath.slice('summary:'.length)
+          : undefined,
+        compaction_id: docType === 'compaction' && r.filePath.startsWith('compaction:')
+          ? r.filePath.slice('compaction:'.length)
+          : undefined,
       };
     });
 
@@ -524,10 +538,13 @@ async function searchSessions(
 
   const [fulltextResults, semanticResults] = await Promise.all([fulltextPromise, semanticPromise]);
 
-  // Merge: deduplicate by session_id, keep highest rank
+  // Merge: deduplicate by session_id, keep highest rank. doc_type and the
+  // concrete doc ref are part of the key so a summary-snapshot hit is not
+  // collapsed into a transcript hit from the same session, and two distinct
+  // snapshots (or compactions) from one session each survive.
   const merged = new Map<string, SessionResult>();
   for (const r of [...fulltextResults, ...semanticResults]) {
-    const key = `${r.session_id}:${r.mode}`;
+    const key = `${r.session_id}:${r.mode}:${r.doc_type ?? 'session'}:${r.snapshot_id ?? r.compaction_id ?? ''}`;
     const existing = merged.get(key);
     if (!existing || r.rank > existing.rank) {
       merged.set(key, r);

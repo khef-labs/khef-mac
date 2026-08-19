@@ -68,7 +68,7 @@ All memory-returning endpoints return tags as objects: `[{ "id": "uuid", "name":
 
 App-wide configuration stored in the `settings` table (key-value pairs).
 
-Key settings: `layout.pageWidth`, `diagram.defaultMaxWidth`, `export.imageTheme`, `drive.syncFolder`, `vector.enabled`, `gemini.project`, `gemini.location`, `gemini.defaultModel`
+Key settings: `layout.pageWidth`, `diagram.defaultMaxWidth`, `export.imageTheme`, `drive.syncFolder`, `vector.enabled`, `vector.pauseUnderLoad` (skip vector-sync cycles when 1-min loadavg exceeds this multiple of CPU cores; 0 = off), `gemini.project`, `gemini.location`, `gemini.defaultModel`, `summary.defaultModel` (model passed to session-summary/consolidate jobs launched without an explicit pick; claude-code only, blank = claude CLI default)
 
 ## Memory Types
 
@@ -111,9 +111,9 @@ The MCP server (`mcp-server/`) provides 140+ tools for memory management and pip
 - `create_relation` / `get_memory_graph` - Knowledge graph
 - `get_project_knowledge` - Load operational knowledge
 - `set_project_commands` / `set_project_context` / `set_project_pattern` - Update knowledge
-- `search_sessions` - Search past session transcripts (use for targeted session queries with session_id filter)
+- `search_sessions` - Search past session transcripts (use for targeted session queries with session_id filter). `target: "summaries"` searches session summary snapshots instead — best for "which session worked on X"; `target: "compactions"` searches /compact continuation records (keyword/semantic modes only)
 - `grep_sessions` - Raw ripgrep over session JSONL files on disk. Searches the full transcript (including tool_result blocks that `search_sessions` strips at index time). Use for exact strings like Jira account IDs, error messages, or UUIDs that don't surface via the indexed search. Requires a scope: session_id, nickname, or project_dir.
-- `list_active_sessions` / `get_current_session` / `get_nickname` - Inspect active assistant sessions. `get_current_session` and `get_nickname` can resolve the current session automatically from `KHEF_SESSION_ID` or the iTerm2 session ID.
+- `list_active_sessions` / `get_current_session` / `get_nickname` / `assume_session_identity` - Inspect active assistant sessions and move a named session identity to the current session. `get_current_session`, `get_nickname`, and `assume_session_identity` can resolve the current session automatically from `KHEF_SESSION_ID` or the iTerm2 session ID. `assume_session_identity` also returns the latest inherited summary by default.
 - `send_live_message` / `check_live_messages` / `count_live_messages` - Inter-session live messaging. Current-session IDs are optional for sender/inbox operations when the MCP server can resolve the current registered session.
 - `search_source_code` / `search_commits` - Vector search over code and commits (use for targeted queries with language/repo filters)
 - `view_source_code_file` - Read a file by kvec-indexed `repo`+`path`, or by absolute `abs_path` (must resolve inside $HOME; `~` expanded). Optional start/end line slice and git ref (uses `git show` without touching the working tree)

@@ -18,6 +18,8 @@ import { spawnAsync } from './gcloud';
 import { checkGeminiStatus } from './gemini';
 import { storeJobError } from './job-errors';
 import { notifyKdagJobCompletion } from './kdag-completion-notify';
+import { reconcileSessionDocsInBackground } from './summary-embeddings';
+import { getSessionIdentityScopeForSession } from './session-identities';
 
 /**
  * Store a job run failure in Redis for quick agent retrieval.
@@ -464,6 +466,56 @@ interface PromptResult {
   metadata?: Record<string, any>;
 }
 
+/**
+ * Parse the envelope emitted by `claude -p --output-format json`: an array of
+ * records whose final `type: "result"` record carries the response text
+ * (`result`) and the served model (`modelUsage` keys). Recording the served
+ * model — rather than only an explicit `--model` override — is what lets a
+ * default-model run answer "which model wrote this?" after the fact
+ * (defect-kdag-effective-model-not-persisted).
+ *
+ * Returns null when stdout is not the expected envelope so the caller can fall
+ * back to treating stdout as plain text — defensive against CLI format drift.
+ */
+export function parseClaudeJsonOutput(
+  stdout: string
+): { text: string; model?: string; isError: boolean; errorMessage?: string } | null {
+  let payload: unknown;
+  try {
+    payload = JSON.parse(stdout);
+  } catch {
+    return null;
+  }
+  const rec: any = Array.isArray(payload)
+    ? [...payload].reverse().find((r) => r && typeof r === 'object' && (r as any).type === 'result')
+    : payload;
+  if (!rec || typeof rec !== 'object' || typeof rec.result !== 'string') return null;
+
+  let model: string | undefined;
+  if (rec.modelUsage && typeof rec.modelUsage === 'object') {
+    const models = Object.keys(rec.modelUsage);
+    if (models.length === 1) {
+      model = models[0];
+    } else if (models.length > 1) {
+      // More than one model in a single call (e.g. a helper model) — record
+      // the one that generated the most output.
+      model = models.sort(
+        (a, b) => (rec.modelUsage[b]?.outputTokens ?? 0) - (rec.modelUsage[a]?.outputTokens ?? 0)
+      )[0];
+    }
+  }
+
+  if (rec.is_error) {
+    return {
+      text: '',
+      model,
+      isError: true,
+      errorMessage: rec.result || `claude returned an error result (subtype=${rec.subtype ?? 'unknown'})`,
+    };
+  }
+  return { text: rec.result, model, isError: false };
+}
+
 async function runPrompt(args: {
   promptText: string;
   backend: 'claude' | 'codex' | 'gemini';
@@ -504,14 +556,18 @@ async function runPrompt(args: {
     if (!text) {
       throw new Error('Step returned empty output');
     }
-    return { text };
+    // codex exec does not expose the served model; record that the CLI's own
+    // default was used so default-model runs are not blank in step metadata.
+    return args.model ? { text } : { text, metadata: { model: 'cli-default' } };
   }
   // Default: Claude
   const allowedTools = await getKdagAllowedTools();
+  // JSON output so the result envelope reports the SERVED model (modelUsage),
+  // which is recorded in step metadata even when no --model override is given.
   const result = await runClaude({
     promptText: args.promptText,
     model: args.model,
-    outputFormat: 'text',
+    outputFormat: 'json',
     timeoutMs: args.timeoutMs,
     allowedTools,
     onChild: args.onChild,
@@ -519,14 +575,20 @@ async function runPrompt(args: {
   if (result.exitCode !== 0) {
     throw new Error(result.stderr || `claude exited with code ${result.exitCode}`);
   }
-  const text = result.stdout.trim();
+  const parsed = parseClaudeJsonOutput(result.stdout);
+  if (parsed?.isError) {
+    throw new Error(parsed.errorMessage || 'claude returned an error result');
+  }
+  const text = (parsed ? parsed.text : result.stdout).trim();
   if (!text) {
     throw new Error('Step returned empty output');
   }
   // Build command signature for debugging (prompt replaced with placeholder)
-  const cmdParts = ['claude', '-p', '{{prompt}}', '--output-format', 'text', '--setting-sources', 'user', '--no-session-persistence', '--allowedTools', allowedTools.join(',')];
+  const cmdParts = ['claude', '-p', '{{prompt}}', '--output-format', 'json', '--setting-sources', 'user', '--no-session-persistence', '--allowedTools', allowedTools.join(',')];
   if (args.model) cmdParts.push('--model', args.model);
-  return { text, metadata: { allowed_tools: allowedTools, command: cmdParts.join(' ') } };
+  const metadata: Record<string, any> = { allowed_tools: allowedTools, command: cmdParts.join(' ') };
+  if (parsed?.model) metadata.model = parsed.model;
+  return { text, metadata };
 }
 
 /**
@@ -2319,12 +2381,15 @@ export async function upsertSessionSummary(
     );
   }
 
+  const identityScope = await getSessionIdentityScopeForSession(sessionId);
+  const identityId = identityScope?.identity.id ?? null;
+
   const snapshot = await querySingle<{ id: string }>(
     `INSERT INTO session_summary_snapshots
-       (session_id, job_run_id, content, chunk_count)
-     VALUES ($1, $2, $3, $4)
+       (session_id, job_run_id, content, chunk_count, identity_id, source_session_id)
+     VALUES ($1, $2, $3, $4, $5, $6)
      RETURNING id`,
-    [sessionId, runId, content, chunkCount]
+    [sessionId, runId, content, chunkCount, identityId, sessionId]
   );
 
   await query(
@@ -2335,6 +2400,20 @@ export async function upsertSessionSummary(
        updated_at = NOW()`,
     [sessionId, snapshot!.id]
   );
+
+  if (identityId) {
+    await query(
+      `INSERT INTO session_identity_summaries (identity_id, current_snapshot_id, updated_at)
+       VALUES ($1, $2, NOW())
+       ON CONFLICT (identity_id) DO UPDATE SET
+         current_snapshot_id = EXCLUDED.current_snapshot_id,
+         updated_at = NOW()`,
+      [identityId, snapshot!.id]
+    );
+  }
+
+  // Mirror the new snapshot into kvec so it is semantically searchable.
+  reconcileSessionDocsInBackground(sessionId);
 
   return snapshot!.id;
 }
@@ -2383,38 +2462,75 @@ export async function trashOldSessionSnapshots(
   onlyIds?: string[]
 ): Promise<number> {
   const useExplicit = Array.isArray(onlyIds) && onlyIds.length > 0;
+  const identityScope = await getSessionIdentityScopeForSession(sessionId);
+  const identityId = identityScope?.identity.id ?? null;
+  const identityMemberIds = identityScope?.members.map((member) => member.session_db_id) ?? [sessionId];
 
-  const result = useExplicit
-    ? await query<{ id: string }>(
-        `UPDATE session_summary_snapshots
-            SET trashed_at = NOW(),
-                trashed_reason = 'consolidated',
-                consolidated_into_snapshot_id = $2
-          WHERE session_id = $1
-            AND id != $2
-            AND id = ANY($3::uuid[])
-            AND trashed_at IS NULL
-          RETURNING id`,
-        [sessionId, keepSnapshotId, onlyIds]
-      )
-    : await query<{ id: string }>(
-        `UPDATE session_summary_snapshots
-            SET trashed_at = NOW(),
-                trashed_reason = 'consolidated',
-                consolidated_into_snapshot_id = $2
-          WHERE session_id = $1
-            AND id != $2
-            AND trashed_at IS NULL
-          RETURNING id`,
-        [sessionId, keepSnapshotId]
-      );
+  let result: Array<{ id: string; affected_session_id: string }>;
+  if (identityId) {
+    result = useExplicit
+      ? await query<{ id: string; affected_session_id: string }>(
+          `UPDATE session_summary_snapshots
+              SET trashed_at = NOW(),
+                  trashed_reason = 'consolidated',
+                  consolidated_into_snapshot_id = $2
+            WHERE (identity_id = $1 OR (identity_id IS NULL AND session_id = ANY($4::uuid[])))
+              AND id != $2
+              AND id = ANY($3::uuid[])
+              AND trashed_at IS NULL
+            RETURNING id, session_id::text AS affected_session_id`,
+          [identityId, keepSnapshotId, onlyIds, identityMemberIds]
+        )
+      : await query<{ id: string; affected_session_id: string }>(
+          `UPDATE session_summary_snapshots
+              SET trashed_at = NOW(),
+                  trashed_reason = 'consolidated',
+                  consolidated_into_snapshot_id = $2
+            WHERE (identity_id = $1 OR (identity_id IS NULL AND session_id = ANY($3::uuid[])))
+              AND id != $2
+              AND trashed_at IS NULL
+            RETURNING id, session_id::text AS affected_session_id`,
+          [identityId, keepSnapshotId, identityMemberIds]
+        );
+  } else {
+    result = useExplicit
+      ? await query<{ id: string; affected_session_id: string }>(
+          `UPDATE session_summary_snapshots
+              SET trashed_at = NOW(),
+                  trashed_reason = 'consolidated',
+                  consolidated_into_snapshot_id = $2
+            WHERE session_id = $1
+              AND id != $2
+              AND id = ANY($3::uuid[])
+              AND trashed_at IS NULL
+            RETURNING id, session_id::text AS affected_session_id`,
+          [sessionId, keepSnapshotId, onlyIds]
+        )
+      : await query<{ id: string; affected_session_id: string }>(
+          `UPDATE session_summary_snapshots
+              SET trashed_at = NOW(),
+                  trashed_reason = 'consolidated',
+                  consolidated_into_snapshot_id = $2
+            WHERE session_id = $1
+              AND id != $2
+              AND trashed_at IS NULL
+            RETURNING id, session_id::text AS affected_session_id`,
+          [sessionId, keepSnapshotId]
+        );
+  }
 
   if (result.length === 0) return 0;
 
   log.info(
-    { sessionId, trashedCount: result.length, keepSnapshotId, scoped: useExplicit },
+    { sessionId, identityId, trashedCount: result.length, keepSnapshotId, scoped: useExplicit },
     'Soft-deleted old session summary snapshots after consolidation'
   );
+
+  // Drop the trashed snapshots' kvec docs so they stop surfacing in search.
+  for (const affectedSessionId of new Set(result.map(row => row.affected_session_id))) {
+    reconcileSessionDocsInBackground(affectedSessionId);
+  }
+
   return result.length;
 }
 
@@ -2608,25 +2724,64 @@ export interface KdagBackend {
   models: string[];
 }
 
-const CLAUDE_MODELS = ['claude-sonnet-4-6', 'claude-opus-4-7', 'claude-haiku-4-5-20251001'];
+// Claude models offered in the kdag run picker. The `claude` CLI has no
+// "list models" command, so this is a curated list rather than a live probe.
+// Leading aliases (opus/sonnet/haiku/fable) always resolve to the latest model
+// of each family, so the newest release is reachable even before its explicit
+// ID is added here. The picker is a free-text combobox, so any unlisted ID can
+// still be typed. Override the whole list at runtime via the `claude.models`
+// setting (no redeploy) — this constant is only the fallback.
+const CLAUDE_MODELS = [
+  'opus',
+  'sonnet',
+  'haiku',
+  'fable',
+  'claude-opus-4-8',
+  'claude-sonnet-4-6',
+  'claude-haiku-4-5-20251001',
+  'claude-fable-5',
+  'claude-opus-4-7',
+  'claude-opus-4-6',
+];
 const CODEX_MODELS_FALLBACK = ['gpt-5.3-codex', 'o3', 'o4-mini'];
 const GEMINI_MODELS_FALLBACK = ['gemini-2.0-flash-001', 'gemini-2.5-pro'];
 
-/** Read configured Gemini models from settings, falling back to hardcoded defaults. */
-async function getGeminiModels(): Promise<string[]> {
+/**
+ * Read configured models from a settings row holding a JSON array, falling back
+ * to a hardcoded default list. Each array entry may be a plain string id or a
+ * `{ id, label? }` object — only the id is returned.
+ */
+async function getModelsFromSetting(key: string, fallback: string[]): Promise<string[]> {
   try {
     const row = await querySingle<{ value: string }>(
-      "SELECT value FROM settings WHERE key = 'gemini.models'"
+      'SELECT value FROM settings WHERE key = $1',
+      [key]
     );
     if (row?.value) {
-      const parsed = JSON.parse(row.value) as Array<{ id: string; label?: string }>;
+      const parsed = JSON.parse(row.value) as Array<string | { id: string; label?: string }>;
       if (Array.isArray(parsed) && parsed.length > 0) {
-        return parsed.map(m => m.id).filter(Boolean);
+        const ids = parsed
+          .map(m => (typeof m === 'string' ? m : m?.id))
+          .filter((id): id is string => typeof id === 'string' && id.length > 0);
+        if (ids.length > 0) return ids;
       }
     }
   } catch { /* ignore malformed setting */ }
-  return GEMINI_MODELS_FALLBACK;
+  return fallback;
 }
+
+/** Read configured Gemini models from settings, falling back to hardcoded defaults. */
+async function getGeminiModels(): Promise<string[]> {
+  return getModelsFromSetting('gemini.models', GEMINI_MODELS_FALLBACK);
+}
+
+/** Read configured Claude models from settings, falling back to the curated default list. */
+export async function getClaudeModels(): Promise<string[]> {
+  return getModelsFromSetting('claude.models', CLAUDE_MODELS);
+}
+
+/** The curated Claude model fallback list (exported for tests / callers needing the default). */
+export const DEFAULT_CLAUDE_MODELS = CLAUDE_MODELS;
 
 // Backend availability is probed once and held for the life of the process.
 // The probe is slow (Codex model discovery spawns `codex exec` per candidate
@@ -2718,11 +2873,12 @@ async function getCodexModels(): Promise<string[]> {
 
 /** Probe which kdag backends are available (the raw, uncached probe). */
 async function probeBackends(): Promise<KdagBackend[]> {
-  const [claudeAvailable, codexAvailable, geminiStatus, geminiModels] = await Promise.all([
+  const [claudeAvailable, codexAvailable, geminiStatus, geminiModels, claudeModels] = await Promise.all([
     isCliAvailable('claude'),
     isCliAvailable('codex'),
     checkGeminiStatus(),
     getGeminiModels(),
+    getClaudeModels(),
   ]);
 
   // Discover supported codex models (reads config + probes account)
@@ -2737,7 +2893,7 @@ async function probeBackends(): Promise<KdagBackend[]> {
       name: 'Claude Code',
       available: claudeAvailable,
       ...(!claudeAvailable && { reason: 'claude not found in PATH' }),
-      models: CLAUDE_MODELS,
+      models: claudeModels,
     },
     {
       key: 'codex-cli',

@@ -9,6 +9,7 @@ process.env.DATABASE_URL = TEST_DATABASE_URL;
 // Import the route module + executor AFTER setting DATABASE_URL so the lazy db
 // pool connects to the test DB.
 import kdagJobsRoutes from '../../src/routes/kdag-jobs';
+import sessionSearchRoutes from '../../src/routes/session-search';
 import { upsertSessionSummary, __resetPhase0CutoffCache } from '../../src/services/kdag-executor';
 
 // Boundary as the executor's strict parser would produce it.
@@ -42,6 +43,7 @@ describe('Phase 0 — summary_input_chunk_count boundary', () => {
   let assistantId: string;
   let jobTypeId: number;
   const sessionUuids: string[] = [];
+  const identityNames: string[] = [];
   const createdPromptHandles: string[] = [];
 
   async function ensurePrompt(handle: string, content: string) {
@@ -81,6 +83,36 @@ describe('Phase 0 — summary_input_chunk_count boundary', () => {
       [fileUuid, assistantId, `/tmp/test-phase0-${label}-${fileUuid}.jsonl`]
     );
     return { dbId: res.rows[0].id, fileUuid };
+  }
+
+  async function createIdentity(
+    currentSessionDbId: string,
+    memberDbIds: string[],
+    currentSnapshotId?: string
+  ): Promise<{ id: string; name: string }> {
+    const name = `phase0_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    identityNames.push(name);
+    const identity = await client.query<{ id: string }>(
+      `INSERT INTO session_identities (name, normalized_name, current_session_id)
+       VALUES ($1, $1, $2)
+       RETURNING id`,
+      [name, currentSessionDbId]
+    );
+    for (const memberDbId of memberDbIds) {
+      await client.query(
+        `INSERT INTO session_identity_members (identity_id, session_id)
+         VALUES ($1, $2)`,
+        [identity.rows[0].id, memberDbId]
+      );
+    }
+    if (currentSnapshotId) {
+      await client.query(
+        `INSERT INTO session_identity_summaries (identity_id, current_snapshot_id, updated_at)
+         VALUES ($1, $2, NOW())`,
+        [identity.rows[0].id, currentSnapshotId]
+      );
+    }
+    return { id: identity.rows[0].id, name };
   }
 
   /** Insert N session_chunks starting at chunk_index `from`. */
@@ -167,10 +199,14 @@ describe('Phase 0 — summary_input_chunk_count boundary', () => {
 
     app = Fastify();
     await app.register(kdagJobsRoutes, { prefix: '/api/kdag' });
+    await app.register(sessionSearchRoutes, { prefix: '/api/sessions' });
     await app.ready();
   });
 
   afterAll(async () => {
+    if (identityNames.length > 0) {
+      await client.query('DELETE FROM session_identities WHERE normalized_name = ANY($1::text[])', [identityNames]);
+    }
     if (sessionUuids.length > 0) {
       await client.query('DELETE FROM sessions WHERE session_id = ANY($1::text[])', [sessionUuids]);
     }
@@ -234,6 +270,69 @@ describe('Phase 0 — summary_input_chunk_count boundary', () => {
       expect(await readInput(jobId, 'summary_input_chunk_count')).toBe('5');
     });
 
+    it('identity incremental folds inherited summary but starts at current holder chunk 0', async () => {
+      const previous = await newSession('identity-prev');
+      await insertChunks(previous.dbId, 0, 8);
+      const prior = await insertLiveSnapshot(previous.dbId, 'inherited identity summary', 8);
+
+      const current = await newSession('identity-current');
+      await client.query(
+        `INSERT INTO session_chunks (session_id, chunk_index, content)
+         VALUES ($1, 0, 'current holder chunk zero'),
+                ($1, 1, 'current holder chunk one')`,
+        [current.dbId]
+      );
+      await createIdentity(current.dbId, [previous.dbId, current.dbId], prior.snapshotId);
+
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/kdag/job',
+        payload: { job_type: 'session_summary', session_id: current.fileUuid, mode: 'incremental' },
+      });
+
+      expect(res.statusCode).toBe(201);
+      const jobId = JSON.parse(res.payload).job.id;
+      expect(await readInput(jobId, 'summary_input_chunk_count')).toBe('2');
+      expect(await readInput(jobId, 'existing_summary')).toBe('inherited identity summary');
+      const transcript = await readInput(jobId, 'transcript');
+      expect(transcript).toContain('current holder chunk zero');
+      expect(transcript).toContain('current holder chunk one');
+    });
+
+    it('blocks a new summary when an identity member already has a pending summary run', async () => {
+      const previous = await newSession('identity-pending-prev');
+      const current = await newSession('identity-pending-current');
+      await createIdentity(current.dbId, [previous.dbId, current.dbId]);
+
+      const inputType = await client.query<{ id: number }>(
+        `SELECT id FROM kdag.input_types WHERE key = 'transcript'`
+      );
+      const job = await client.query<{ id: string }>(
+        `INSERT INTO kdag.jobs (job_type_id, assistant_id, requested_by)
+         VALUES ($1, $2, 'test') RETURNING id`,
+        [jobTypeId, assistantId]
+      );
+      await client.query(
+        `INSERT INTO kdag.job_inputs (job_id, input_type_id, content, ref_type, ref_id)
+         VALUES ($1, $2, 'pending transcript', 'session', $3)`,
+        [job.rows[0].id, inputType.rows[0].id, previous.dbId]
+      );
+      await client.query(
+        `INSERT INTO kdag.job_runs (job_id, status, model)
+         VALUES ($1, 'pending', 'test-model')`,
+        [job.rows[0].id]
+      );
+
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/kdag/job',
+        payload: { job_type: 'session_summary', session_id: current.fileUuid, mode: 'full' },
+      });
+
+      expect(res.statusCode).toBe(409);
+      expect(JSON.parse(res.payload).error).toMatch(/session identity/);
+    });
+
     it('consolidate explicit: boundary = max(selected snapshot.chunk_count)', async () => {
       const { dbId, fileUuid } = await newSession('consol-explicit');
       const a = await insertLiveSnapshot(dbId, 'snap A', 5);
@@ -273,6 +372,31 @@ describe('Phase 0 — summary_input_chunk_count boundary', () => {
       expect(res.statusCode).toBe(201);
       const jobId = JSON.parse(res.payload).job.id;
       expect(await readInput(jobId, 'summary_input_chunk_count')).toBe('11');
+    });
+
+    it('identity consolidate gathers member snapshots but records current-holder boundary only', async () => {
+      const previous = await newSession('identity-consol-prev');
+      await insertChunks(previous.dbId, 0, 8);
+      const prevSnap = await insertLiveSnapshot(previous.dbId, 'previous holder summary', 8);
+
+      const current = await newSession('identity-consol-current');
+      await insertChunks(current.dbId, 0, 2);
+      await insertLiveSnapshot(current.dbId, 'current holder summary', 2);
+      await createIdentity(current.dbId, [previous.dbId, current.dbId], prevSnap.snapshotId);
+
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/kdag/job',
+        payload: { job_type: 'session_summary', session_id: current.fileUuid, mode: 'consolidate' },
+      });
+
+      expect(res.statusCode).toBe(201);
+      const jobId = JSON.parse(res.payload).job.id;
+      expect(await readInput(jobId, 'summary_input_chunk_count')).toBe('2');
+      const transcript = await readInput(jobId, 'transcript');
+      expect(transcript).toContain('previous holder summary');
+      expect(transcript).toContain('current holder summary');
+      expect(transcript).toContain(`Current Physical Session ID: ${current.fileUuid}`);
     });
   });
 
@@ -328,6 +452,102 @@ describe('Phase 0 — summary_input_chunk_count boundary', () => {
       const transcript = await readInput(jobId, 'transcript');
       expect(transcript).toContain('chunk 4 content');
       expect(transcript).not.toContain('chunk 3 content');
+    });
+
+    it('stamps identity provenance and advances the identity current summary pointer', async () => {
+      const previous = await newSession('upsert-identity-prev');
+      const current = await newSession('upsert-identity-current');
+      const identity = await createIdentity(current.dbId, [previous.dbId, current.dbId]);
+      const runId = await newRun();
+
+      const snapId = await upsertSessionSummary(
+        current.dbId,
+        runId,
+        'identity-scoped summary',
+        present(1),
+        new Date().toISOString()
+      );
+
+      const snapshot = await client.query<{
+        identity_id: string | null;
+        source_session_id: string | null;
+        session_id: string;
+      }>(
+        `SELECT identity_id, source_session_id, session_id
+           FROM session_summary_snapshots
+          WHERE id = $1`,
+        [snapId]
+      );
+      expect(snapshot.rows[0]).toEqual({
+        identity_id: identity.id,
+        source_session_id: current.dbId,
+        session_id: current.dbId,
+      });
+
+      const pointer = await client.query<{ current_snapshot_id: string }>(
+        `SELECT current_snapshot_id
+           FROM session_identity_summaries
+          WHERE identity_id = $1`,
+        [identity.id]
+      );
+      expect(pointer.rows[0].current_snapshot_id).toBe(snapId);
+    });
+
+    it('GET summary on the new holder surfaces the identity summary and estimates new chunks from zero', async () => {
+      const previous = await newSession('get-summary-prev');
+      await insertChunks(previous.dbId, 0, 6);
+      const prior = await insertLiveSnapshot(previous.dbId, 'summary from previous holder', 6);
+      await client.query(
+        `INSERT INTO session_compactions (session_id, chunk_index, kind, content)
+         VALUES ($1, 3, 'context_compaction', 'previous holder compaction')`,
+        [previous.dbId]
+      );
+
+      const current = await newSession('get-summary-current');
+      await client.query(
+        `INSERT INTO session_chunks (session_id, chunk_index, content)
+         VALUES ($1, 0, 'current holder first chunk'),
+                ($1, 1, 'current holder second chunk')`,
+        [current.dbId]
+      );
+      const identity = await createIdentity(current.dbId, [previous.dbId, current.dbId], prior.snapshotId);
+
+      const res = await app.inject({
+        method: 'GET',
+        url: `/api/sessions/${current.fileUuid}/summary`,
+      });
+
+      expect(res.statusCode).toBe(200);
+      const body = JSON.parse(res.payload);
+      expect(body.identity.name).toBe(identity.name);
+      expect(body.identity.members.map((m: any) => m.session_db_id).sort()).toEqual([previous.dbId, current.dbId].sort());
+      expect(body.summary.content).toBe('summary from previous holder');
+      expect(body.summary.source_session_id).toBe(previous.fileUuid);
+      expect(body.snapshots.map((s: any) => s.id)).toContain(prior.snapshotId);
+      expect(body.snapshots.find((s: any) => s.id === prior.snapshotId).source_session_id).toBe(previous.fileUuid);
+      expect(body.batches.new).toBe(1);
+
+      const snapshotRes = await app.inject({
+        method: 'GET',
+        url: `/api/sessions/${current.fileUuid}/summary/snapshots/${prior.snapshotId}`,
+      });
+      expect(snapshotRes.statusCode).toBe(200);
+      expect(JSON.parse(snapshotRes.payload).snapshot.content).toBe('summary from previous holder');
+
+      const compactionsRes = await app.inject({
+        method: 'GET',
+        url: `/api/sessions/${current.fileUuid}/compactions`,
+      });
+      expect(compactionsRes.statusCode).toBe(200);
+      const compactionsBody = JSON.parse(compactionsRes.payload);
+      expect(compactionsBody.identity.name).toBe(identity.name);
+      expect(compactionsBody.compactions).toEqual([
+        expect.objectContaining({
+          content: 'previous holder compaction',
+          source_session_id: previous.fileUuid,
+          chunk_index: 3,
+        }),
+      ]);
     });
   });
 

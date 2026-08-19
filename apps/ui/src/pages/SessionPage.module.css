@@ -156,6 +156,37 @@
   min-width: 8px;
 }
 
+.identityStrip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: fit-content;
+  max-width: 100%;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--surface) 85%, var(--success, #22c55e) 15%);
+  color: var(--fg);
+  font-size: 12px;
+}
+
+.identityLabel,
+.identityMeta {
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.identityLink {
+  color: var(--success, #22c55e);
+  text-decoration: none;
+  font-weight: 600;
+}
+
+.identityLink:hover {
+  text-decoration: underline;
+}
+
 .sessionId {
   display: inline-flex;
   align-items: center;
@@ -477,6 +508,89 @@
   white-space: pre-wrap;
   word-break: break-word;
   color: var(--fg);
+}
+
+/* Rendered-markdown variant (Parsed view). Turns off pre-wrap — the HTML
+   already carries structure — and styles the block elements markdown emits. */
+.segmentMarkdown {
+  white-space: normal;
+}
+
+.segmentMarkdown > *:first-child {
+  margin-top: 0;
+}
+
+.segmentMarkdown > *:last-child {
+  margin-bottom: 0;
+}
+
+.segmentMarkdown p {
+  margin: 0 0 var(--space-2);
+}
+
+.segmentMarkdown h1,
+.segmentMarkdown h2,
+.segmentMarkdown h3,
+.segmentMarkdown h4,
+.segmentMarkdown h5,
+.segmentMarkdown h6 {
+  margin: var(--space-3) 0 var(--space-2);
+  line-height: 1.3;
+  font-weight: 600;
+}
+
+.segmentMarkdown h1 { font-size: var(--text-lg); }
+.segmentMarkdown h2 { font-size: var(--text-base); }
+.segmentMarkdown h3,
+.segmentMarkdown h4,
+.segmentMarkdown h5,
+.segmentMarkdown h6 { font-size: var(--text-sm); }
+
+.segmentMarkdown ul,
+.segmentMarkdown ol {
+  margin: 0 0 var(--space-2);
+  padding-left: var(--space-4);
+}
+
+.segmentMarkdown li {
+  margin: var(--space-1) 0;
+}
+
+/* Code and link styling comes from .khef-content (content-themes.css), which
+   is applied alongside this class — only add spacing not covered there. */
+.segmentMarkdown :global(pre) {
+  margin: 0 0 var(--space-2);
+  overflow-x: auto;
+}
+
+.segmentMarkdown blockquote {
+  margin: 0 0 var(--space-2);
+  padding-left: var(--space-3);
+  border-left: 3px solid color-mix(in srgb, var(--fg) 20%, transparent);
+  color: color-mix(in srgb, var(--fg) 75%, transparent);
+}
+
+.segmentMarkdown a {
+  color: var(--info, #3b82f6);
+  text-decoration: underline;
+}
+
+.segmentMarkdown table {
+  border-collapse: collapse;
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-xs);
+}
+
+.segmentMarkdown th,
+.segmentMarkdown td {
+  border: 1px solid color-mix(in srgb, var(--fg) 15%, transparent);
+  padding: var(--space-1) var(--space-2);
+  text-align: left;
+}
+
+.segmentMarkdown img {
+  max-width: 100%;
+  height: auto;
 }
 
 /* User messages - blue theme */

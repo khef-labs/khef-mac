@@ -23,6 +23,53 @@ SyncedSessions:
         description: Substring search across session chunk content (messages, tool calls). Returns search_excerpt on matching sessions.
         schema:
           type: string
+      - name: meta_q
+        in: query
+        description: |
+          Substring search across session metadata — name, nickname, summary label,
+          and project handle/name. Broader than name_q; a session matches if its
+          summary merely mentions the term.
+        schema:
+          type: string
+      - name: name_q
+        in: query
+        description: |
+          Substring search across the session's own name and nickname only.
+          Deliberately excludes summary and project so a name filter cannot match
+          summary prose that mentions the term.
+        schema:
+          type: string
+      - name: nickname
+        in: query
+        description: |
+          Scope to a named session identity. Resolves the durable identity first,
+          falling back to a prefix match against legacy stored nicknames.
+        schema:
+          type: string
+      - name: session_id
+        in: query
+        description: Partial match (prefix or suffix) on the file-based session UUID
+        schema:
+          type: string
+      - name: no_summary
+        in: query
+        description: When 'true', only sessions missing a short summary label
+        schema:
+          type: string
+          enum:
+            - 'true'
+      - name: no_nickname
+        in: query
+        description: When 'true', only sessions missing a nickname
+        schema:
+          type: string
+          enum:
+            - 'true'
+      - name: max_messages
+        in: query
+        description: Only sessions with message_count at or below this value (null counts as 0)
+        schema:
+          type: integer
       - name: limit
         in: query
         schema:
@@ -36,6 +83,11 @@ SyncedSessions:
           default: 0
       - name: sort
         in: query
+        description: |
+          Sort field. 'name' sorts by the display label (nickname, falling back to
+          session name) and 'project' by the joined project label. Unknown values
+          fall back to started_at. Results always tie-break on session id so
+          pagination stays stable.
         schema:
           type: string
           enum:
@@ -43,6 +95,9 @@ SyncedSessions:
             - ended_at
             - updated_at
             - file_size
+            - name
+            - project
+            - message_count
           default: started_at
       - name: order
         in: query

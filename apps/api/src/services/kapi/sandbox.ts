@@ -1,5 +1,5 @@
 /**
- * kapi pre/test script sandbox.
+ * kapi pre/post/test script sandbox.
  *
  * Runs user-authored JavaScript inside an isolated-vm V8 isolate with a
  * curated `khef.*` host API plus Postman-like top-level ergonomics:
@@ -80,6 +80,32 @@ export async function runPreScript(
     userCode: content,
     request: ctx.request,
     response: null,
+    env: ctx.env,
+    allowInsecureTls: ctx.allowInsecureTls,
+    signal: ctx.signal,
+  });
+}
+
+/**
+ * Post-request script: runs after the response arrives and before the test
+ * script. Same sandbox surface as the test script (read-only `khef.response`,
+ * env writes persisted) — the split is semantic: post = side effects
+ * (extract a response value into an env var), test = assertions.
+ */
+export async function runPostScript(
+  content: string,
+  ctx: {
+    request: SandboxRequest;
+    response: SandboxResponse;
+    env: Record<string, string>;
+    allowInsecureTls?: boolean;
+    signal?: AbortSignal;
+  }
+): Promise<SandboxResult> {
+  return execute({
+    userCode: content,
+    request: ctx.request,
+    response: ctx.response,
     env: ctx.env,
     allowInsecureTls: ctx.allowInsecureTls,
     signal: ctx.signal,

@@ -8,7 +8,6 @@ import {
   setMemoryMetadataField,
   deleteMemoryMetadataField,
   syncExternalSource,
-  pushToGoogleDoc,
   createMemory,
   createRelation,
 } from '../../lib/api'
@@ -90,7 +89,6 @@ export function useMemoryMetadataEditor({
 
   // External sync
   const [isSyncingExternal, setIsSyncingExternal] = useState(false)
-  const [isPushingExternal, setIsPushingExternal] = useState(false)
 
   const resolveEditTypeValues = useCallback(
     (mem: Memory) => {
@@ -496,26 +494,6 @@ export function useMemoryMetadataEditor({
     }
   }, [memory, project, isSyncingExternal, setMemory, refreshSnapshots, showToast])
 
-  // Push memory content to linked Google Doc (overwrites doc body)
-  const handlePushToExternal = useCallback(async () => {
-    if (!memory || !project || isPushingExternal) return
-    const docId = memory.metadata?.['external-source-id']
-    if (!docId) {
-      showToast('No linked Google Doc to push to')
-      return
-    }
-    setIsPushingExternal(true)
-    try {
-      await pushToGoogleDoc(docId, memory.id)
-      const updated = await getMemory(memory.id, project.id)
-      setMemory(updated)
-      showToast('Pushed to Google Doc')
-    } catch (err: any) {
-      showToast(err.message || 'Push failed')
-    } finally {
-      setIsPushingExternal(false)
-    }
-  }, [memory, project, isPushingExternal, setMemory, showToast])
 
   // Unlink from external source
   const handleUnlinkExternal = useCallback(async () => {
@@ -643,8 +621,6 @@ export function useMemoryMetadataEditor({
     // External source
     isSyncingExternal,
     handleSyncExternal,
-    isPushingExternal,
-    handlePushToExternal,
     handleUnlinkExternal,
     handleCloneMemory,
   }

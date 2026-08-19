@@ -2897,6 +2897,118 @@ SessionSummaryResponse:
               type: integer
             completed:
               type: integer
+SessionIdentity:
+  type: object
+  description: A named identity that can move between physical session files
+  properties:
+    id:
+      type: string
+      format: uuid
+    name:
+      type: string
+      description: Display name, normalized at creation time
+    normalized_name:
+      type: string
+      description: Lowercase lookup key
+    current_session_id:
+      type: string
+      format: uuid
+      nullable: true
+      description: Current holder's sessions table row ID
+    created_at:
+      type: string
+      format: date-time
+    updated_at:
+      type: string
+      format: date-time
+  required:
+    - id
+    - name
+    - normalized_name
+    - created_at
+    - updated_at
+SessionIdentityMember:
+  type: object
+  description: A physical session linked to a named session identity
+  properties:
+    identity_id:
+      type: string
+      format: uuid
+    session_db_id:
+      type: string
+      format: uuid
+      description: sessions table row ID
+    session_id:
+      type: string
+      format: uuid
+      description: File-based session UUID from the JSONL filename
+    nickname:
+      type: string
+      nullable: true
+    status:
+      type: string
+      nullable: true
+    file_path:
+      type: string
+    joined_at:
+      type: string
+      format: date-time
+    is_current:
+      type: boolean
+      description: True when this member is the identity's current holder
+  required:
+    - identity_id
+    - session_db_id
+    - session_id
+    - file_path
+    - joined_at
+    - is_current
+SessionIdentityArtifactCounts:
+  type: object
+  description: Identity-scoped summary and compaction totals
+  properties:
+    summaries:
+      type: integer
+    compactions:
+      type: integer
+  required:
+    - summaries
+    - compactions
+SessionIdentityResponse:
+  type: object
+  description: Session identity detail and membership
+  properties:
+    identity:
+      $ref: '#/SessionIdentity'
+    previous_holder:
+      $ref: '#/SessionIdentityMember'
+      nullable: true
+    current_holder:
+      $ref: '#/SessionIdentityMember'
+      nullable: true
+    members:
+      type: array
+      items:
+        $ref: '#/SessionIdentityMember'
+    artifact_counts:
+      $ref: '#/SessionIdentityArtifactCounts'
+  required:
+    - identity
+    - members
+    - artifact_counts
+AssumeSessionIdentityBody:
+  type: object
+  description: Request body for assigning a physical session to a named identity
+  properties:
+    session_id:
+      type: string
+      description: Session database row UUID or file-based session UUID
+    confirm_active_previous:
+      type: boolean
+      default: false
+      description: Required when the current holder is still active and should be replaced anyway
+  required:
+    - session_id
 KvecCollection:
   type: object
   description: A kvec vector collection with aggregated statistics
@@ -3517,7 +3629,10 @@ RunKdagJobBody:
   properties:
     model:
       type: string
-      description: Model override for this run
+      description: >
+        Model override for this run. When omitted, session-summary and
+        consolidate jobs on claude-code fall back to the summary.defaultModel
+        setting; otherwise the backend CLI resolves its own default.
     assistant_handle:
       type: string
       description: Switch the job's assistant before running

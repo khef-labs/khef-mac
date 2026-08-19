@@ -522,8 +522,11 @@ export interface SessionFileDetailResponse {
 }
 
 export interface BulkDeleteResponse {
+  /** JSONL files removed from disk */
   deleted: number
   freed_bytes: number
+  /** Synced DB rows removed (files may already be gone from disk) */
+  db_deleted?: number
 }
 
 // Session search types (ChromaDB-based)
@@ -1560,6 +1563,8 @@ export interface SessionSummary {
   assistant_handle: string
   created_at: string
   updated_at: string
+  source_session_id?: string | null
+  source_session_nickname?: string | null
 }
 
 // ============ Task Runner: Schedules ============
@@ -1765,6 +1770,8 @@ export interface SessionSummarySnapshot {
   id: string
   assistant_handle: string
   created_at: string
+  source_session_id?: string
+  source_session_nickname?: string | null
   /**
    * True when this snapshot's job ran the `consolidate-session-summaries`
    * kdag definition. Persisted fact via the job's definition_key, not a
@@ -1805,6 +1812,21 @@ export interface SessionSummaryResponse {
     project_name: string | null
     assistant_handle: string
   }
+  identity: {
+    id: string
+    name: string
+    normalized_name: string
+    current_session_id: string | null
+    members: Array<{
+      session_db_id: string
+      session_id: string
+      nickname: string | null
+      status: string | null
+      file_path: string
+      joined_at: string
+      is_current: boolean
+    }>
+  } | null
   summary: SessionSummary | null
   snapshots: SessionSummarySnapshot[]
   job: {
@@ -2387,6 +2409,9 @@ export interface SessionCompaction {
   kind: 'continuation' | 'context_compaction'
   content: string
   created_at: string
+  source_session_db_id?: string
+  source_session_id?: string
+  source_session_nickname?: string | null
   /**
    * Real time the /compact ran (the matched message's JSONL timestamp).
    * null when the matching message had no timestamp or the row predates the
@@ -2396,5 +2421,6 @@ export interface SessionCompaction {
 }
 
 export interface SessionCompactionsResponse {
+  identity?: SessionSummaryResponse['identity']
   compactions: SessionCompaction[]
 }

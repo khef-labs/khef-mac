@@ -169,6 +169,60 @@ function coerce(decl: ParamDecl, raw: unknown): unknown {
   }
 }
 
+/**
+ * Rewrite `:name` tokens to Metabase `{{name}}` template variables, using the
+ * same tokenizer as bindNamedParams so strings, comments, dollar-quotes, and
+ * `::` casts are never touched. Repeated tokens map to the same variable.
+ */
+export function toMetabaseSql(sql: string): string {
+  const tokens = findTokens(sql);
+  let out = sql;
+  for (let i = tokens.length - 1; i >= 0; i--) {
+    const t = tokens[i];
+    out = out.slice(0, t.start) + `{{${t.name}}}` + out.slice(t.end);
+  }
+  return out;
+}
+
+/**
+ * Full Metabase export: a comment header documenting each declared parameter
+ * (so the Metabase variable sidebar can be configured without flipping back
+ * to khef), followed by the `{{name}}`-rewritten SQL.
+ *
+ * Metabase variable types are Text / Number / Date; khef's `number` maps to
+ * Number, everything else (text / bool / enum) maps to Text — bools as the
+ * strings true/false, enums with their allowed values listed in the header.
+ */
+export function buildMetabaseExport(
+  sql: string,
+  declared: ParamDecl[],
+  opts: { name?: string } = {},
+): string {
+  const lines: string[] = [];
+  lines.push(`-- Exported from khef saved query${opts.name ? ` "${opts.name}"` : ''}`);
+  if (declared.length > 0) {
+    lines.push('-- Configure these Metabase variables:');
+    for (const d of declared) {
+      const mbType = d.value_type === 'number' ? 'Number' : 'Text';
+      const bits = [mbType];
+      if (d.value_type === 'bool') bits.push('true/false');
+      if (d.value_type === 'enum' && d.options?.length) {
+        bits.push(`one of: ${d.options.join(', ')}`);
+      }
+      bits.push(d.required ? 'required' : 'optional');
+      if (d.default_value !== null && d.default_value !== undefined && d.default_value !== '') {
+        bits.push(`default: ${d.default_value}`);
+      }
+      lines.push(`--   {{${d.name}}} — ${bits.join(', ')}`);
+    }
+    lines.push('-- Note: optional-filter idioms like (:p::text IS NULL OR ...) need a');
+    lines.push('-- default value in Metabase, or a rewrite to [[AND col = {{p}}]].');
+  }
+  lines.push('');
+  lines.push(toMetabaseSql(sql));
+  return lines.join('\n');
+}
+
 export function bindNamedParams(
   sql: string,
   declared: ParamDecl[],

@@ -434,3 +434,44 @@ RETURNING ss.session_id, ss.current_snapshot_id, ss.updated_at$sql$,
     (v_id, 'session_nickname',   'text', true, NULL, NULL, 0),
     (v_id, 'target_snapshot_id', 'text', true, NULL, NULL, 1);
 END $seed$;
+
+-- ============================================================================
+-- Folders (dbx.saved_query_folders)
+-- ============================================================================
+-- Creates the built-in connection's folders and files unfiled queries into
+-- them by name prefix. Only rows with folder_id IS NULL are touched, so a
+-- user moving a query to another folder (or back to Ungrouped via a folder
+-- delete) is never overridden by a reseed.
+DO $seed$
+DECLARE
+  v_conn_id uuid;
+  v_session_folder uuid;
+  v_kdag_folder uuid;
+BEGIN
+  SELECT id INTO v_conn_id FROM dbx.connections WHERE is_builtin = true LIMIT 1;
+  IF v_conn_id IS NULL THEN
+    RETURN;
+  END IF;
+
+  INSERT INTO dbx.saved_query_folders (connection_id, name, sort_order)
+  VALUES (v_conn_id, 'Session summary', 0)
+  ON CONFLICT (connection_id, LOWER(name)) DO UPDATE SET updated_at = NOW()
+  RETURNING id INTO v_session_folder;
+
+  INSERT INTO dbx.saved_query_folders (connection_id, name, sort_order)
+  VALUES (v_conn_id, 'kdag', 1)
+  ON CONFLICT (connection_id, LOWER(name)) DO UPDATE SET updated_at = NOW()
+  RETURNING id INTO v_kdag_folder;
+
+  UPDATE dbx.saved_queries
+  SET folder_id = v_session_folder
+  WHERE connection_id = v_conn_id
+    AND folder_id IS NULL
+    AND (name ILIKE 'session summary%' OR handle IN ('session-summary-current-pointer', 'repair-session-summary-current'));
+
+  UPDATE dbx.saved_queries
+  SET folder_id = v_kdag_folder
+  WHERE connection_id = v_conn_id
+    AND folder_id IS NULL
+    AND (name ILIKE 'kdag%' OR handle IN ('kdag-job-burst-by-launch-kind', 'kdag-trigger-fires-recent'));
+END $seed$;

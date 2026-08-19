@@ -21,6 +21,10 @@ export async function setupTestDb() {
   await client.query(`
     DROP TABLE IF EXISTS assistant_chat_messages CASCADE;
     DROP TABLE IF EXISTS assistant_chats CASCADE;
+    DROP TABLE IF EXISTS session_identity_summaries CASCADE;
+    DROP TABLE IF EXISTS session_identity_events CASCADE;
+    DROP TABLE IF EXISTS session_identity_members CASCADE;
+    DROP TABLE IF EXISTS session_identities CASCADE;
     DROP TABLE IF EXISTS session_summaries CASCADE;
     DROP TABLE IF EXISTS session_summary_snapshots CASCADE;
     DROP TABLE IF EXISTS job_definition_inputs CASCADE;
@@ -54,6 +58,10 @@ export async function setupTestDb() {
     DROP TABLE IF EXISTS assistant_memory_files CASCADE;
     DROP TABLE IF EXISTS plan_versions CASCADE;
     DROP TABLE IF EXISTS plans CASCADE;
+    DROP TABLE IF EXISTS session_identity_summaries CASCADE;
+    DROP TABLE IF EXISTS session_identity_events CASCADE;
+    DROP TABLE IF EXISTS session_identity_members CASCADE;
+    DROP TABLE IF EXISTS session_identities CASCADE;
     DROP TABLE IF EXISTS session_embeddings CASCADE;
     DROP TABLE IF EXISTS assistant_agents CASCADE;
     DROP TABLE IF EXISTS agents CASCADE;

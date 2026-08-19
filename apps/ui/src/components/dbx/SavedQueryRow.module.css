@@ -126,3 +126,15 @@
   border-radius: var(--radius-sm);
   padding: 0 5px;
 }
+
+.folderBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 10px;
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0 5px;
+  line-height: 16px;
+}

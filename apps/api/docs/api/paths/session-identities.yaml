@@ -1,0 +1,112 @@
+SessionIdentitiesBySessionById:
+  get:
+    operationId: getSessionIdentityBySession
+    tags:
+      - session-identities
+    summary: Get a named identity for a session
+    description: |
+      Returns the named session identity that contains the given physical session,
+      including all member sessions, current holder, and summary/compaction counts.
+      The sessionId may be the sessions table row UUID or the file-based session UUID.
+    parameters:
+      - name: sessionId
+        in: path
+        required: true
+        description: Session database row UUID or file-based session UUID
+        schema:
+          type: string
+    responses:
+      '200':
+        description: Session identity detail
+        content:
+          application/json:
+            schema:
+              $ref: ../components/schemas.yaml#/SessionIdentityResponse
+      '404':
+        $ref: ../components/responses.yaml#/NotFound
+
+SessionIdentitiesByName:
+  get:
+    operationId: getSessionIdentity
+    tags:
+      - session-identities
+    summary: Get a named session identity
+    description: |
+      Returns a named session identity by name, including every physical session
+      currently linked to that identity and the session that is the active holder.
+    parameters:
+      - name: name
+        in: path
+        required: true
+        description: Named session identity, normalized to lowercase
+        schema:
+          type: string
+          pattern: '^[a-z0-9][a-z0-9_-]{0,99}$'
+    responses:
+      '200':
+        description: Session identity detail
+        content:
+          application/json:
+            schema:
+              $ref: ../components/schemas.yaml#/SessionIdentityResponse
+      '400':
+        $ref: ../components/responses.yaml#/BadRequest
+      '404':
+        $ref: ../components/responses.yaml#/NotFound
+
+SessionIdentitiesByNameAssume:
+  post:
+    operationId: assumeSessionIdentity
+    tags:
+      - session-identities
+    summary: Make a session the current holder of a named identity
+    description: |
+      Links the supplied physical session to the named identity and makes it the
+      current holder. Existing summary snapshots and compaction records remain
+      tied to their physical sessions and are also discoverable through the
+      identity membership. If the previous holder is still active, the request
+      returns 409 unless confirm_active_previous is true.
+    parameters:
+      - name: name
+        in: path
+        required: true
+        description: Named session identity to assume
+        schema:
+          type: string
+          pattern: '^[a-z0-9][a-z0-9_-]{0,99}$'
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: ../components/schemas.yaml#/AssumeSessionIdentityBody
+    responses:
+      '200':
+        description: Identity assumption result
+        content:
+          application/json:
+            schema:
+              $ref: ../components/schemas.yaml#/SessionIdentityResponse
+      '400':
+        $ref: ../components/responses.yaml#/BadRequest
+      '404':
+        $ref: ../components/responses.yaml#/NotFound
+      '409':
+        description: Previous identity holder is still active
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                error:
+                  type: string
+                code:
+                  type: string
+                  enum:
+                    - active_previous_holder
+                previous_holder:
+                  $ref: ../components/schemas.yaml#/SessionIdentityMember
+              required:
+                - error
+                - code
+                - previous_holder

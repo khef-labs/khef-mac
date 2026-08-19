@@ -53,10 +53,21 @@ const BACKEND_BADGE_CLASS: Record<Backend, string> = {
 
 const FILTER_BACKENDS: Backend[] = ['claude-code', 'codex-cli', 'gemini']
 
+// Curated Claude model list. Aliases (opus/sonnet/haiku/fable) always resolve to
+// the latest model of each family, so the newest release is reachable even
+// before its explicit ID is added here. Kept in sync with CLAUDE_MODELS in
+// apps/api/src/services/kdag-executor.ts.
 const CLAUDE_MODELS: { value: string; label: string }[] = [
+  { value: 'opus', label: 'Opus (latest)' },
+  { value: 'sonnet', label: 'Sonnet (latest)' },
+  { value: 'haiku', label: 'Haiku (latest)' },
+  { value: 'fable', label: 'Fable (latest)' },
+  { value: 'claude-opus-4-8', label: 'Opus 4.8' },
   { value: 'claude-sonnet-4-6', label: 'Sonnet 4.6' },
-  { value: 'claude-opus-4-7', label: 'Opus 4.7' },
   { value: 'claude-haiku-4-5-20251001', label: 'Haiku 4.5' },
+  { value: 'claude-fable-5', label: 'Fable 5' },
+  { value: 'claude-opus-4-7', label: 'Opus 4.7' },
+  { value: 'claude-opus-4-6', label: 'Opus 4.6' },
 ]
 
 const CODEX_MODELS: { value: string; label: string }[] = [

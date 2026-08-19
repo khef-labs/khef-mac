@@ -59,6 +59,10 @@ function compactionDate(iso: string | null): string {
   }
 }
 
+function shortSessionId(sessionId?: string | null): string {
+  return sessionId ? sessionId.slice(0, 8) : 'unknown'
+}
+
 // ─── Copy menu ──────────────────────────────────────────────────────────────
 
 interface CopyMenuProps {
@@ -468,6 +472,7 @@ export function SessionSummariesPage({ id }: Props) {
 
   const [session, setSession] = useState<SessionDetail | null>(null)
   const [summaryData, setSummaryData] = useState<SessionSummaryResponse | null>(null)
+  const [identityData, setIdentityData] = useState<SessionSummaryResponse['identity']>(null)
   const [compactions, setCompactions] = useState<SessionCompaction[]>([])
   const [trash, setTrash] = useState<SessionSummaryTrashItem[]>([])
   const [loading, setLoading] = useState(true)
@@ -511,11 +516,12 @@ export function SessionSummariesPage({ id }: Props) {
 
       const [summaryRes, compRes, trashRes] = await Promise.all([
         getSessionSummary(id).catch(() => null),
-        getSessionCompactions(id).catch(() => ({ compactions: [] })),
+        getSessionCompactions(id).catch(() => ({ identity: null, compactions: [] })),
         getSessionSummaryTrash(id).catch(() => ({ trash: [] })),
       ])
       if (!active) return
       setSummaryData(summaryRes)
+      setIdentityData(summaryRes?.identity ?? compRes.identity ?? null)
       setCompactions(compRes.compactions)
       setTrash(trashRes.trash)
       setLoading(false)
@@ -747,6 +753,12 @@ export function SessionSummariesPage({ id }: Props) {
   const q = searchQuery.trim().toLowerCase()
 
   const currentSummary: SessionSummary | null = summaryData?.summary ?? null
+  const identity = summaryData?.identity ?? identityData
+  const sourceLabel = (item: { source_session_id?: string | null; source_session_nickname?: string | null }) => {
+    if (!identity) return null
+    const label = item.source_session_nickname || shortSessionId(item.source_session_id)
+    return `source ${label}`
+  }
   // The server's snapshots array includes the current snapshot; exclude it here
   // since the current summary is rendered as its own card. Without this the
   // current snapshot renders twice (once as "current", once as a historical row)
@@ -873,8 +885,29 @@ export function SessionSummariesPage({ id }: Props) {
         </h1>
       </div>
       <p class={styles.hint}>
-        Compactions, summary snapshots, and the deleted-snapshot trash for this session.
+        {identity
+          ? `Compactions, summary snapshots, and deleted summaries for identity ${identity.name}.`
+          : 'Compactions, summary snapshots, and the deleted-snapshot trash for this session.'}
       </p>
+      {identity && (
+        <div class={styles.identityBar} data-testid="session-summaries-page--identity-bar">
+          <span class={styles.identityLabel}>Identity</span>
+          <strong>{identity.name}</strong>
+          <span>{identity.members.length} session{identity.members.length === 1 ? '' : 's'}</span>
+          <span class={styles.identityMembers}>
+            {identity.members.map(member => (
+              <Link
+                key={member.session_id}
+                href={`/sessions/${member.session_id}/summaries`}
+                class={clsx(styles.identityMember, member.is_current && styles.identityMemberCurrent)}
+                title={member.is_current ? 'Current holder' : 'Source session'}
+              >
+                {member.nickname || shortSessionId(member.session_id)}
+              </Link>
+            ))}
+          </span>
+        </div>
+      )}
 
       {/* Search */}
       <div class={clsx(styles.searchBar, q && styles.searchBarActive)}>
@@ -942,7 +975,11 @@ export function SessionSummariesPage({ id }: Props) {
                 label: c.kind === 'continuation' ? 'continuation' : 'context_compaction',
                 variant: c.kind === 'continuation' ? 'cont' : 'ctx',
               }}
-              metaLeft={`${compactionDate(c.event_at)} · chunk ${c.chunk_index}`}
+              metaLeft={[
+                sourceLabel(c),
+                compactionDate(c.event_at),
+                `chunk ${c.chunk_index}`,
+              ].filter(Boolean).join(' · ')}
               dump
               content={c.content}
               editable={false}
@@ -1065,7 +1102,10 @@ export function SessionSummariesPage({ id }: Props) {
               id={currentSummary.id}
               index={snapshots.length + 1}
               badge={{ label: 'current', variant: 'cur' }}
-              metaLeft={currentSummary.assistant_handle}
+              metaLeft={[
+                currentSummary.assistant_handle,
+                sourceLabel(currentSummary),
+              ].filter(Boolean).join(' · ')}
               metaRight={shortDate(currentSummary.updated_at)}
               dump={false}
               content={currentSummary.content}
@@ -1089,7 +1129,10 @@ export function SessionSummariesPage({ id }: Props) {
               key={snap.id}
               id={snap.id}
               index={snapshots.length - i}
-              metaLeft={snap.assistant_handle}
+              metaLeft={[
+                snap.assistant_handle,
+                sourceLabel(snap),
+              ].filter(Boolean).join(' · ')}
               metaRight={shortDate(snap.created_at)}
               dump={false}
               content={undefined}

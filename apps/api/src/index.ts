@@ -56,6 +56,7 @@ import { startSessionEventBus, stopSessionEventBus } from './services/session-ev
 import sessionEventRoutes from './routes/session-events';
 import { startSessionBackupWorker, stopSessionBackupWorker } from './services/session-backup-worker';
 import sessionSearchRoutes from './routes/session-search';
+import sessionIdentityRoutes from './routes/session-identities';
 import kdagJobRoutes from './routes/kdag-jobs';
 import kdagDefinitionRoutes from './routes/kdag-definitions';
 import definitionSnapshotRoutes from './routes/kdag-definition-snapshots';
@@ -157,6 +158,7 @@ fastify.register(gcloudRoutes, { prefix: '/api/gcloud' });
 fastify.register(memorySnapshotRoutes, { prefix: '/api/memories/:memoryId/snapshots' });
 fastify.register(geminiRoutes, { prefix: '/api/gemini' });
 fastify.register(sessionSearchRoutes, { prefix: '/api/sessions' });
+fastify.register(sessionIdentityRoutes, { prefix: '/api/session-identities' });
 fastify.register(kdagJobRoutes, { prefix: '/api/kdag' });
 fastify.register(kdagDefinitionRoutes, { prefix: '/api/kdag/definitions' });
 fastify.register(definitionSnapshotRoutes, { prefix: '/api/kdag/definitions/:key/snapshots' });

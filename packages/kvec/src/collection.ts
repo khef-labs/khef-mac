@@ -12,6 +12,7 @@ import {
   ChunkResult,
   Chunker,
   IngestContentOptions,
+  isEmbeddableChunk,
 } from './types';
 
 const BINARY_EXTENSIONS = new Set([
@@ -203,9 +204,14 @@ export class Collection {
     }
 
     // Chunk the content
-    const chunkResults = this.chunker.chunk(content, {
+    const rawChunkResults = this.chunker.chunk(content, {
       modelName: this.record.embeddingModel,
     });
+
+    // Drop empty / whitespace-only chunks. The embed sidecar rejects blank
+    // strings with "TextEncodeInput must be Union[...]", failing the whole
+    // batch. Filtering here keeps chunk↔embedding alignment intact.
+    const chunkResults = rawChunkResults.filter(isEmbeddableChunk);
 
     if (chunkResults.length === 0) return 0;
 
@@ -281,9 +287,14 @@ export class Collection {
     }
 
     // Chunk the content
-    const chunkResults = this.chunker.chunk(content, {
+    const rawChunkResults = this.chunker.chunk(content, {
       modelName: this.record.embeddingModel,
     });
+
+    // Drop empty / whitespace-only chunks. The embed sidecar rejects blank
+    // strings with "TextEncodeInput must be Union[...]", failing the whole
+    // batch. Filtering here keeps chunk↔embedding alignment intact.
+    const chunkResults = rawChunkResults.filter(isEmbeddableChunk);
 
     if (chunkResults.length === 0) return 0;
 

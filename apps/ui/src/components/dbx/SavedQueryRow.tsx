@@ -1,16 +1,18 @@
-import { Star, Table2 } from 'lucide-preact'
+import { Folder, Star, Table2 } from 'lucide-preact'
 import type { DbxSavedQuery, DbxConnection } from '../../lib/dbx-api'
 import styles from './SavedQueryRow.module.css'
 
 interface Props {
   query: DbxSavedQuery
   connections: DbxConnection[]
+  /** Resolved folder name for the chip; null when unfoldered. */
+  folderName?: string | null
   selected?: boolean
   onClick: () => void
   onContextMenu?: (e: MouseEvent) => void
 }
 
-export function SavedQueryRow({ query, connections, selected, onClick, onContextMenu }: Props) {
+export function SavedQueryRow({ query, connections, folderName, selected, onClick, onContextMenu }: Props) {
   const isBuiltin = query.owner_session_id === null
   const connName = query.connection_id
     ? connections.find(c => c.id === query.connection_id)?.name ?? '(unknown)'
@@ -47,6 +49,11 @@ export function SavedQueryRow({ query, connections, selected, onClick, onContext
               <Star size={11} class={styles.starOn} fill="currentColor" aria-label="Favorite" />
             )}
             {isBuiltin && <span class={styles.systemBadge}>System</span>}
+            {folderName && (
+              <span class={styles.folderBadge} title={`Folder: ${folderName}`}>
+                <Folder size={10} /> {folderName}
+              </span>
+            )}
           </span>
           {params && <><span class={styles.dot}>·</span><span>{params}</span></>}
           <span class={styles.dot}>·</span><span>{connName}</span>

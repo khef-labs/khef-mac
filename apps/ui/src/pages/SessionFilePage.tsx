@@ -19,6 +19,7 @@ import {
 } from '../lib/api'
 import { formatBytes, formatRelativeTime } from '../lib/format'
 import { exportSession, triggerDownload } from '../lib/sessionExport'
+import { toolResultText } from '../lib/sessionRawNormalize'
 import {
   getNavContext,
   clearNavContext,
@@ -55,7 +56,6 @@ interface Props {
 
 type ViewMode = 'formatted' | 'json'
 type SortOrder = 'desc' | 'asc'
-
 
 export function SessionFilePage({ projectId, dirName: dirNameProp, handle = 'claude-code', sessionId }: Props) {
   const { showToast } = useToast()
@@ -371,7 +371,7 @@ export function SessionFilePage({ projectId, dirName: dirNameProp, handle = 'cla
       if (block.type === 'text') return block.text || ''
       if (block.type === 'thinking') return block.thinking || ''
       if (block.type === 'tool_use') return `${block.name || ''} ${block.input ? JSON.stringify(block.input) : ''}`
-      if (block.type === 'tool_result') return typeof block.content === 'string' ? block.content : JSON.stringify(block.content || '')
+      if (block.type === 'tool_result') return toolResultText(block.content)
       return ''
     }).join(' ')
   }, [])
@@ -927,9 +927,7 @@ function ContentBlockList({ blocks, entryKey, viewMode, expandedEntries, rendere
 
         if (block.type === 'tool_result') {
           const isExpanded = expandedEntries.has(blockKey)
-          const resultStr = typeof block.content === 'string'
-            ? block.content
-            : block.content ? JSON.stringify(block.content, null, 2) : '(no result)'
+          const resultStr = toolResultText(block.content)
           return (
             <div key={blockKey}>
               <button

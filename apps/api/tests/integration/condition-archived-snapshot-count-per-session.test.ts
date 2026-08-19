@@ -11,6 +11,7 @@ describe('archived_snapshot_count_per_session evaluator', () => {
   let assistantId: string;
   let jobTypeId: number;
   const sessionUuids: string[] = [];
+  const identityNames: string[] = [];
 
   async function newSession(label: string): Promise<string> {
     const fileUuid = crypto.randomUUID();
@@ -50,6 +51,25 @@ describe('archived_snapshot_count_per_session evaluator', () => {
     return ids;
   }
 
+  async function createIdentity(currentSessionDbId: string, memberDbIds: string[]): Promise<string> {
+    const name = `arch_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    identityNames.push(name);
+    const identity = await client.query<{ id: string }>(
+      `INSERT INTO session_identities (name, normalized_name, current_session_id)
+       VALUES ($1, $1, $2)
+       RETURNING id`,
+      [name, currentSessionDbId]
+    );
+    for (const memberDbId of memberDbIds) {
+      await client.query(
+        `INSERT INTO session_identity_members (identity_id, session_id)
+         VALUES ($1, $2)`,
+        [identity.rows[0].id, memberDbId]
+      );
+    }
+    return identity.rows[0].id;
+  }
+
   beforeAll(async () => {
     client = new Client({ connectionString: TEST_DATABASE_URL });
     await client.connect();
@@ -60,6 +80,9 @@ describe('archived_snapshot_count_per_session evaluator', () => {
   });
 
   afterAll(async () => {
+    if (identityNames.length > 0) {
+      await client.query('DELETE FROM session_identities WHERE normalized_name = ANY($1::text[])', [identityNames]);
+    }
     if (sessionUuids.length > 0) {
       await client.query(
         'DELETE FROM sessions WHERE session_id = ANY($1::varchar[])',
@@ -70,6 +93,10 @@ describe('archived_snapshot_count_per_session evaluator', () => {
   });
 
   beforeEach(async () => {
+    if (identityNames.length > 0) {
+      await client.query('DELETE FROM session_identities WHERE normalized_name = ANY($1::text[])', [identityNames]);
+      identityNames.length = 0;
+    }
     if (sessionUuids.length > 0) {
       await client.query(
         'DELETE FROM sessions WHERE session_id = ANY($1::varchar[])',
@@ -188,6 +215,54 @@ describe('archived_snapshot_count_per_session evaluator', () => {
       expect(matched.has(`session:${s1}`)).toBe(true);
       expect(matched.has(`session:${s2}`)).toBe(true);
       expect(matched.has(`session:${s3}`)).toBe(false);
+    });
+
+    it('aggregates identity member snapshots into one current-holder match', async () => {
+      const previous = await newSession('identity-prev');
+      const current = await newSession('identity-current');
+      await addSnapshots(previous, 3);
+      await addSnapshots(current, 3);
+      const identityId = await createIdentity(current, [previous, current]);
+
+      const matches = await archivedSnapshotCountPerSessionEvaluator.evaluate({ threshold_count: 5 });
+
+      const identityMatches = matches.filter(m => m.dedupeKey === `identity:${identityId}`);
+      expect(identityMatches).toHaveLength(1);
+      expect(identityMatches[0].override).toEqual({
+        job_type: 'session_summary',
+        mode: 'consolidate',
+        session_id: current,
+      });
+      expect(matches.some(m => m.dedupeKey === `session:${previous}`)).toBe(false);
+      expect(matches.some(m => m.dedupeKey === `session:${current}`)).toBe(false);
+    });
+
+    it('skips an identity when any member has a pending summary run', async () => {
+      const previous = await newSession('identity-pending-prev');
+      const current = await newSession('identity-pending-current');
+      await addSnapshots(previous, 3);
+      await addSnapshots(current, 3);
+      const identityId = await createIdentity(current, [previous, current]);
+
+      const job = await client.query<{ id: string }>(
+        `INSERT INTO kdag.jobs (job_type_id, assistant_id, requested_by) VALUES ($1, $2, 'test') RETURNING id`,
+        [jobTypeId, assistantId]
+      );
+      await client.query(
+        `INSERT INTO kdag.job_runs (job_id, status, model) VALUES ($1, 'pending', 'test-model')`,
+        [job.rows[0].id]
+      );
+      const transcriptType = await client.query<{ id: number }>(
+        "SELECT id FROM kdag.input_types WHERE key = 'transcript'"
+      );
+      await client.query(
+        `INSERT INTO kdag.job_inputs (job_id, input_type_id, content, ref_type, ref_id)
+         VALUES ($1, $2, $3, 'session', $4)`,
+        [job.rows[0].id, transcriptType.rows[0].id, 'placeholder', previous]
+      );
+
+      const matches = await archivedSnapshotCountPerSessionEvaluator.evaluate({ threshold_count: 5 });
+      expect(matches.some(m => m.dedupeKey === `identity:${identityId}`)).toBe(false);
     });
 
     it('scope=session filters to one session (DB id)', async () => {

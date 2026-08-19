@@ -46,11 +46,15 @@ FILENAME="khef_${TIMESTAMP}.sql.gz"
 FILEPATH="$BACKUP_DIR/$FILENAME"
 
 echo "Backing up '$DB_NAME' from container '$CONTAINER'..."
-echo "  (excluding kvec.chunks — vectors are regenerable)"
+echo "  (excluding kvec.chunks and session_chunks data — both regenerable:"
+echo "   vectors via re-embed, session chunks via session sync from the JSONL"
+echo "   transcript files. Note: restoring onto a machine without the JSONL"
+echo "   files cannot regenerate session_chunks.)"
 
 docker exec "$CONTAINER" \
   pg_dump -U "$DB_USER" --no-owner --no-acl \
   --exclude-table-data='kvec.chunks' \
+  --exclude-table-data='session_chunks' \
   "$DB_NAME" \
   | gzip > "$FILEPATH"
 

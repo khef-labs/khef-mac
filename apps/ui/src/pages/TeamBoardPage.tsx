@@ -206,7 +206,8 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
   const [showThinking, setShowThinking] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
   const [sortOrder, setSortOrder] = useState<'desc' | 'asc'>('desc')
-  const [viewMode, setViewMode] = useState<ViewMode>('terminal')
+  const [showActiveOnly, setShowActiveOnly] = useState(false)
+  const [viewMode, setViewMode] = useState<ViewMode>('parsed')
   const [rawEntries, setRawEntries] = useState<SessionEntry[]>([])
   const [rawSource, setRawSource] = useState<'original' | 'backup' | undefined>(undefined)
   const [rawFilePath, setRawFilePath] = useState<string | undefined>(undefined)
@@ -740,6 +741,10 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
     () => members.filter(m => m.status === 'active').length,
     [members]
   )
+  const visibleMembers = useMemo(
+    () => (showActiveOnly ? members.filter(m => m.status === 'active') : members),
+    [members, showActiveOnly]
+  )
   const isActiveSession = focusedMember?.status === 'active'
 
 
@@ -781,12 +786,22 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
         <div class={styles.sessionsPanel}>
           <div class={styles.sessionsPanelHeader}>
             <h2>Sessions</h2>
+            <button
+              class={`${styles.filterBtn} ${showActiveOnly ? styles.filterBtnOn : ''}`}
+              onClick={() => setShowActiveOnly(v => !v)}
+              title={showActiveOnly ? 'Showing active sessions only' : 'Show active sessions only'}
+              data-testid="team-board--filter-active"
+            >
+              <Radio size={11} /> Active
+            </button>
             <button class={styles.addBtn} onClick={() => { setShowAddModal(true); setAddSearch('') }}>
               <Plus size={12} /> Add
             </button>
           </div>
           <div class={styles.sessionsList}>
-            {members.map((member, idx) => (
+            {visibleMembers.map((member) => {
+              const idx = members.indexOf(member)
+              return (
               <SessionCard
                 key={member.session_id}
                 member={member}
@@ -803,10 +818,16 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
                 onDrop={handleDropAtIndex}
                 onDragEnd={handleMemberDragEnd}
               />
-            ))}
+              )
+            })}
             {members.length === 0 && (
               <div class={styles.emptyMembers}>
                 No sessions yet. Click "Add" to add sessions.
+              </div>
+            )}
+            {members.length > 0 && visibleMembers.length === 0 && (
+              <div class={styles.emptyMembers}>
+                No active sessions.
               </div>
             )}
           </div>

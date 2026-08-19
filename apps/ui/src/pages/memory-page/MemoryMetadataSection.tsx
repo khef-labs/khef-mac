@@ -1,7 +1,7 @@
-import { Pencil, Copy, Check, Trash2, ChevronDown, RotateCcw, ExternalLink, RefreshCw, History, Unlink, Repeat, Layers, Upload } from 'lucide-preact'
+import { Pencil, Copy, Check, Trash2, ChevronDown, RotateCcw, ExternalLink, RefreshCw, History, Unlink, Repeat, Layers } from 'lucide-preact'
 import { useState, useMemo } from 'preact/hooks'
 import clsx from 'clsx'
-import { TypeBadge, StatusBadge, TagBadge, TagInput, ConfirmModal } from '../../components/ui'
+import { TypeBadge, StatusBadge, TagBadge, TagInput } from '../../components/ui'
 import { TOP_LEVEL_TYPES, getTypeLabel } from '../../lib/memoryTypes'
 import {
   getDiagramScale,
@@ -61,7 +61,6 @@ export function MemoryMetadataSection({
   onOpenManageSnapshots,
 }: Props) {
   const [copiedSeedPath, setCopiedSeedPath] = useState(false)
-  const [showPushConfirm, setShowPushConfirm] = useState(false)
   const projectLabel = (p: Project) => p.display_name || p.name || p.handle
   const sortedProjects = useMemo(
     () => [...projects].sort((a, b) =>
@@ -247,14 +246,6 @@ export function MemoryMetadataSection({
                       title="Pull: snapshot and sync from Google Doc"
                     >
                       <RefreshCw size={12} class={meta.isSyncingExternal ? styles.spinning : ''} />
-                    </button>
-                    <button
-                      class={styles.syncButtonInline}
-                      onClick={() => setShowPushConfirm(true)}
-                      disabled={meta.isPushingExternal || isViewingHistoricalSnapshot}
-                      title="Push: overwrite Google Doc with memory content"
-                    >
-                      <Upload size={12} class={meta.isPushingExternal ? styles.spinning : ''} />
                     </button>
                   </>
                 )}
@@ -661,10 +652,6 @@ export function MemoryMetadataSection({
                         </button>
                         <button class={styles.syncSnapshotButton} onClick={() => meta.handleSyncExternal('snapshot')}
                           disabled={meta.isSyncingExternal || isViewingHistoricalSnapshot} title="Pull: snapshot before syncing"><History size={14} /></button>
-                        <button class={styles.syncButton} onClick={() => setShowPushConfirm(true)}
-                          disabled={meta.isPushingExternal || isViewingHistoricalSnapshot} title="Push: overwrite Google Doc with memory content">
-                          <Upload size={14} class={meta.isPushingExternal ? styles.spinning : ''} />
-                        </button>
                         <button class={styles.unlinkButton} onClick={meta.handleUnlinkExternal}
                           disabled={meta.isSyncingExternal || isViewingHistoricalSnapshot} title="Unlink from external source"><Unlink size={14} /></button>
                         <button class={styles.cloneButton} onClick={meta.handleCloneMemory}
@@ -715,19 +702,6 @@ export function MemoryMetadataSection({
         </div>
       )}
     </div>
-    {showPushConfirm && (
-      <ConfirmModal
-        title="Push to Google Doc?"
-        message={`This will overwrite the linked Google Doc with the current memory content. Any edits made in Google Docs since the last pull will be lost.`}
-        confirmLabel={meta.isPushingExternal ? 'Pushing...' : 'Push'}
-        variant="danger"
-        onConfirm={() => {
-          setShowPushConfirm(false)
-          meta.handlePushToExternal()
-        }}
-        onCancel={() => setShowPushConfirm(false)}
-      />
-    )}
     </>
   )
 }

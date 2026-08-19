@@ -73,6 +73,9 @@ interface UnifiedResult {
     excerpt: string;
     rank: number;
     mode: string;
+    doc_type?: string;
+    snapshot_id?: string;
+    compaction_id?: string;
   }>;
   docs: Array<{
     file_path: string;
@@ -148,7 +151,14 @@ function formatUnifiedResults(data: UnifiedResult): string {
     for (let i = 0; i < data.sessions.length; i++) {
       const s = data.sessions[i];
       const proj = s.project_handle ? `[${s.project_handle}]` : '';
-      lines.push(`${i + 1}. ${proj} ${s.name || s.session_id} (${s.mode}, rank: ${typeof s.rank === 'number' ? s.rank.toFixed(2) : s.rank})`);
+      const docTag = s.doc_type && s.doc_type !== 'session' ? ` {${s.doc_type}}` : '';
+      lines.push(`${i + 1}. ${proj} ${s.name || s.session_id}${docTag} (${s.mode}, rank: ${typeof s.rank === 'number' ? s.rank.toFixed(2) : s.rank})`);
+      if (s.snapshot_id) {
+        lines.push(`   Snapshot: ${s.snapshot_id} (get_session_summary for full content)`);
+      }
+      if (s.compaction_id) {
+        lines.push(`   Compaction: ${s.compaction_id}`);
+      }
       if (s.excerpt) {
         lines.push(`   ${s.excerpt.slice(0, 200).replace(/\n/g, ' ')}`);
       }

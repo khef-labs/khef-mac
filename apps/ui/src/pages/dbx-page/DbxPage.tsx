@@ -6,10 +6,11 @@ import {
   getConnections, getSchemas, getTables, getTableDetail, executeQuery, getTableData,
   getScripts, createScript, updateScript, deleteScript, getQueryHistory, getTableErd, getSchemaErd,
   getFunctions, getSchemaTriggers, getFunctionDetail,
-  getSavedQuery, runSavedQuery, updateSavedQuery,
+  getSavedQuery, getSavedQueryMetabaseSql, runSavedQuery, updateSavedQuery,
+  getSavedQueryFolders, createSavedQueryFolder,
   listSavedQuerySnapshots, createSavedQuerySnapshot, restoreSavedQuerySnapshot,
   type DbxConnection, type DbxQueryResult, type DbxScript, type DbxQueryHistoryEntry,
-  type DbxSavedQuery, type DbxSavedQuerySnapshot,
+  type DbxSavedQuery, type DbxSavedQuerySnapshot, type DbxSavedQueryFolder,
 } from '../../lib/dbx-api'
 import { SavedQueriesPanel } from './SavedQueriesPanel'
 import { ParametersForm } from './ParametersForm'
@@ -26,6 +27,7 @@ import { TableDetailPanel } from './TableDetailPanel'
 import { ConnectionDialog } from './ConnectionDialog'
 import { SaveScriptDialog } from './SaveScriptDialog'
 import { SqlEditor } from './SqlEditor'
+import { useCompletionSchema } from './useCompletionSchema'
 import { SchemaErdPanel } from './SchemaErdPanel'
 import { EditRowDialog } from './EditRowDialog'
 import styles from './DbxPage.module.css'
@@ -148,7 +150,15 @@ export function DbxPage() {
     x: number; y: number;
     kind: 'saved-query' | 'script';
     id: string; name: string; handle?: string | null;
+    connection_id?: string | null; folder_id?: string | null;
   } | null>(null)
+  // "Move to folder…" flyout state: when set, the sidebar context menu swaps
+  // to a folder picker for the right-clicked saved query.
+  const [sidebarContextMove, setSidebarContextMove] = useState<{
+    folders: DbxSavedQueryFolder[]; newName: string;
+  } | null>(null)
+  // Bumped after any folder/move mutation so SavedQueriesPanel refetches.
+  const [savedQueriesReloadKey, setSavedQueriesReloadKey] = useState(0)
   // Adjusted position after measuring the actual menu against the viewport.
   // Starts null so the first paint uses the raw click coords; useLayoutEffect
   // below corrects before the browser draws if the menu would overflow.
@@ -976,8 +986,40 @@ export function DbxPage() {
   const activeDetailTab = activeTab?.kind === 'detail' ? activeTab as DetailViewTab : null
   const activeSchemaErdTab = activeTab?.kind === 'schema-erd' ? activeTab as SchemaErdTab : null
   const activeCodeViewTab = activeTab?.kind === 'code-view' ? activeTab as CodeViewTab : null
+  // Schema-aware autocomplete for the active SQL tab's connection (cached per
+  // connection; null until loaded or on failure → keyword-only completion).
+  const completionSchema = useCompletionSchema(activeSqlTab?.connectionId)
   const tableDetail = activeDetailTab?.tableDetail || null
   const tableData = activeDetailTab?.tableData || null
+  const sidebarActiveConnectionId = activeTab && 'connectionId' in activeTab
+    ? activeTab.connectionId
+    : connections[0]?.id || null
+  const scriptGroups = (() => {
+    const lf = scriptFilter.toLowerCase()
+    const filtered = scripts.filter(s => !lf || s.name.toLowerCase().includes(lf))
+    const grouped = new Map<string, { key: string; label: string; active: boolean; items: DbxScript[] }>()
+    for (const script of filtered) {
+      const key = script.connection_id || '__unlinked__'
+      const existing = grouped.get(key)
+      if (existing) {
+        existing.items.push(script)
+        continue
+      }
+      const connection = script.connection_id ? connections.find(c => c.id === script.connection_id) : null
+      grouped.set(key, {
+        key,
+        label: connection?.name || (script.connection_id ? 'Unknown connection' : 'Unlinked'),
+        active: !!sidebarActiveConnectionId && script.connection_id === sidebarActiveConnectionId,
+        items: [script],
+      })
+    }
+    return Array.from(grouped.values()).sort((a, b) => {
+      if (a.active !== b.active) return a.active ? -1 : 1
+      if (a.key === '__unlinked__') return 1
+      if (b.key === '__unlinked__') return -1
+      return a.label.localeCompare(b.label)
+    })
+  })()
 
   // ─── Render ───
 
@@ -1033,14 +1075,15 @@ export function DbxPage() {
 
         <SavedQueriesPanel
           sessionId={UI_SESSION_ID}
-          activeConnectionId={(() => {
-            const t = tabs.find(t => t.id === activeTabId)
-            return t && 'connectionId' in t ? t.connectionId : connections[0]?.id || null
-          })()}
+          reloadKey={savedQueriesReloadKey}
+          onFoldersChanged={() => setSavedQueriesReloadKey(k => k + 1)}
+          activeConnectionId={sidebarActiveConnectionId}
+          connections={connections}
           onOpen={openSavedQueryInTab}
           onManageAll={() => setLocation('/dbx/saved-queries')}
           onContextMenu={(q, x, y) => setSidebarContext({
             x, y, kind: 'saved-query', id: q.id, name: q.name, handle: q.handle,
+            connection_id: q.connection_id, folder_id: q.folder_id,
           })}
         />
 
@@ -1064,51 +1107,41 @@ export function DbxPage() {
             </div>
           )}
           <div class={styles.scriptsList}>
-            {(() => {
-              const lf = scriptFilter.toLowerCase()
-              const filtered = scripts.filter(s => !lf || s.name.toLowerCase().includes(lf))
-              const grouped = new Map<string, DbxScript[]>()
-              for (const s of filtered) {
-                const key = s.connection_id || '__unlinked__'
-                if (!grouped.has(key)) grouped.set(key, [])
-                grouped.get(key)!.push(s)
-              }
-              if (filtered.length === 0) {
-                return <div style={{ padding: '8px 14px', fontSize: '11px', color: 'var(--muted)' }}>{scripts.length > 0 ? 'No matching scripts' : 'No saved scripts'}</div>
-              }
-              return Array.from(grouped.entries()).map(([connId, items]) => {
-                const connName = connId === '__unlinked__' ? 'Unlinked' : connections.find(c => c.id === connId)?.name || 'Unknown'
-                return (
-                  <div key={connId}>
-                    {grouped.size > 1 && <div class={styles.scriptGroupLabel}>{connName}</div>}
-                    {items.map(s => (
-                      <div
-                        key={s.id}
-                        data-testid={`dbx-script-row--${s.id}`}
-                        class={styles.scriptItem}
-                        onClick={() => openScriptInTab(s)}
-                        onContextMenu={(e) => {
-                          e.preventDefault()
-                          setSidebarContext({
-                            x: (e as MouseEvent).clientX,
-                            y: (e as MouseEvent).clientY,
-                            kind: 'script',
-                            id: s.id,
-                            name: s.name,
-                          })
-                        }}
-                      >
-                        <FileText size={12} />
-                        <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis' }}>{s.name}</span>
-                        <button class={styles.scriptDelete} onClick={(e) => { e.stopPropagation(); setDeletingScript(s) }} title="Delete script">
-                          <X size={11} />
-                        </button>
-                      </div>
-                    ))}
+            {scriptGroups.length === 0 && (
+              <div class={styles.scriptEmpty}>{scripts.length > 0 ? 'No matching scripts' : 'No saved scripts'}</div>
+            )}
+            {scriptGroups.map(group => (
+              <div key={group.key} class={styles.connectionGroup}>
+                <div class={`${styles.connectionGroupLabel} ${group.active ? styles.connectionGroupActive : ''}`}>
+                  <span class={styles.connectionGroupName}>{group.label}</span>
+                  <span class={styles.connectionGroupCount}>{group.items.length}</span>
+                </div>
+                {group.items.map(s => (
+                  <div
+                    key={s.id}
+                    data-testid={`dbx-script-row--${s.id}`}
+                    class={styles.scriptItem}
+                    onClick={() => openScriptInTab(s)}
+                    onContextMenu={(e) => {
+                      e.preventDefault()
+                      setSidebarContext({
+                        x: (e as MouseEvent).clientX,
+                        y: (e as MouseEvent).clientY,
+                        kind: 'script',
+                        id: s.id,
+                        name: s.name,
+                      })
+                    }}
+                  >
+                    <FileText size={12} />
+                    <span class={styles.scriptItemLabel}>{s.name}</span>
+                    <button class={styles.scriptDelete} onClick={(e) => { e.stopPropagation(); setDeletingScript(s) }} title="Delete script">
+                      <X size={11} />
+                    </button>
                   </div>
-                )
-              })
-            })()}
+                ))}
+              </div>
+            ))}
           </div>
         </div>
       </div>
@@ -1167,7 +1200,7 @@ export function DbxPage() {
         {/* Sidebar context menu (saved queries + scripts: copy name / id) */}
         {sidebarContext && (() => {
           const ctx = sidebarContext
-          const close = () => setSidebarContext(null)
+          const close = () => { setSidebarContext(null); setSidebarContextMove(null) }
           const copy = async (text: string, label: string) => {
             try {
               await navigator.clipboard.writeText(text)
@@ -1186,6 +1219,65 @@ export function DbxPage() {
           return (
             <div class={styles.contextOverlay} onClick={close} onContextMenu={e => { e.preventDefault(); close() }}>
               <div ref={sidebarContextRef} data-testid="dbx-sidebar-context-menu" class={styles.contextMenu} style={{ left: `${posX}px`, top: `${posY}px` }} onClick={e => e.stopPropagation()}>
+                {sidebarContextMove ? (() => {
+                  const moveTo = async (folderId: string | null) => {
+                    try {
+                      await updateSavedQuery(ctx.id, { folder_id: folderId })
+                      showToast(folderId ? 'Moved to folder' : 'Moved to Ungrouped', undefined, { variant: 'success' })
+                      setSavedQueriesReloadKey(k => k + 1)
+                    } catch (err: any) {
+                      showToast(`Move failed: ${err?.message || err}`, undefined, { variant: 'error' })
+                    }
+                    close()
+                  }
+                  const createAndMove = async () => {
+                    const name = sidebarContextMove.newName.trim()
+                    if (!name || !ctx.connection_id) return
+                    // Upsert-by-name: a case-insensitive match against the
+                    // connection's folders (including empty ones) moves into
+                    // the existing folder instead of 409ing on create.
+                    const existing = sidebarContextMove.folders.find(
+                      f => f.name.toLowerCase() === name.toLowerCase()
+                    )
+                    if (existing) { await moveTo(existing.id); return }
+                    try {
+                      const { folder } = await createSavedQueryFolder({ connection_id: ctx.connection_id, name })
+                      await moveTo(folder.id)
+                    } catch (err: any) {
+                      showToast(`Folder create failed: ${err?.message || err}`, undefined, { variant: 'error' })
+                      close()
+                    }
+                  }
+                  return (
+                    <>
+                      {sidebarContextMove.folders.map(f => (
+                        <button
+                          key={f.id}
+                          class={styles.contextMenuItem}
+                          disabled={f.id === ctx.folder_id}
+                          onClick={() => moveTo(f.id)}
+                        >
+                          {f.name}{f.id === ctx.folder_id ? ' ✓' : ''}
+                        </button>
+                      ))}
+                      {ctx.folder_id && (
+                        <button class={styles.contextMenuItem} onClick={() => moveTo(null)}>
+                          Ungrouped
+                        </button>
+                      )}
+                      <input
+                        class={styles.contextMenuInput}
+                        placeholder="New folder…"
+                        value={sidebarContextMove.newName}
+                        onInput={e => setSidebarContextMove(m => m ? { ...m, newName: (e.target as HTMLInputElement).value } : m)}
+                        onKeyDown={e => { if (e.key === 'Enter') createAndMove(); if (e.key === 'Escape') close() }}
+                        data-testid="dbx-move-new-folder-input"
+                        autoFocus
+                      />
+                    </>
+                  )
+                })() : (
+                <>
                 <button class={styles.contextMenuItem} onClick={() => copy(ctx.name, 'name')}>
                   Copy name
                 </button>
@@ -1199,6 +1291,42 @@ export function DbxPage() {
                   <button class={styles.contextMenuItem} onClick={() => copy(ctx.handle!, 'handle')}>
                     Copy handle
                   </button>
+                )}
+                {ctx.kind === 'saved-query' && (
+                  <button
+                    class={styles.contextMenuItem}
+                    data-testid="dbx-context-copy-metabase"
+                    onClick={async () => {
+                      try {
+                        const { sql } = await getSavedQueryMetabaseSql(ctx.id)
+                        await copy(sql, 'Metabase SQL')
+                      } catch (err: any) {
+                        showToast(`Copy failed: ${err?.message || err}`, undefined, { variant: 'error' })
+                        close()
+                      }
+                    }}
+                  >
+                    Copy for Metabase
+                  </button>
+                )}
+                {ctx.kind === 'saved-query' && ctx.connection_id && (
+                  <button
+                    class={styles.contextMenuItem}
+                    data-testid="dbx-context-move-to-folder"
+                    onClick={async () => {
+                      try {
+                        const { folders } = await getSavedQueryFolders(ctx.connection_id!)
+                        setSidebarContextMove({ folders, newName: '' })
+                      } catch (err: any) {
+                        showToast(`Load folders failed: ${err?.message || err}`, undefined, { variant: 'error' })
+                        close()
+                      }
+                    }}
+                  >
+                    Move to folder…
+                  </button>
+                )}
+                </>
                 )}
               </div>
             </div>
@@ -1368,6 +1496,7 @@ export function DbxPage() {
                 onCloseTab={() => activeTabId && closeTab(activeTabId)}
                 onGetSelectedText={getter => { getSelectedTextRef.current = getter }}
                 onGetFoldActions={actions => { foldActionsRef.current = actions }}
+                completionSchema={completionSchema}
               />
             </div>
 

@@ -10,6 +10,13 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:
 const NONCE_LEN = 12;
 const TAG_LEN = 16;
 
+/**
+ * Single mask token used everywhere a secret value is redacted on read or in
+ * a stored run record (env var values, request/response headers). Kept in one
+ * place so the UI and API present one consistent style.
+ */
+export const MASK = '*******';
+
 let cachedKey: Buffer | null = null;
 
 function parseKey(raw: string): Buffer {
@@ -76,4 +83,17 @@ export function decryptSecret(blob: Buffer): string {
   const decipher = createDecipheriv('aes-256-gcm', key, nonce);
   decipher.setAuthTag(tag);
   return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+}
+
+/**
+ * Base64 bridges for storing ciphertext inside JSONB (which can't hold BYTEA).
+ * env_vars uses a real BYTEA column and lets `pg` map Buffer↔bytea, but request
+ * header secrets live inside a JSONB array, so the ciphertext must be text.
+ */
+export function encryptSecretB64(plaintext: string): string {
+  return encryptSecret(plaintext).toString('base64');
+}
+
+export function decryptSecretB64(b64: string): string {
+  return decryptSecret(Buffer.from(b64, 'base64'));
 }

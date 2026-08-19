@@ -119,6 +119,30 @@
   }
 }
 
+.filterBtn {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  background: none;
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  padding: 3px 10px;
+  border-radius: 5px;
+  font-size: 11px;
+  cursor: pointer;
+  margin-left: auto;
+  margin-right: 6px;
+
+  &:hover { border-color: var(--accent); color: var(--accent); }
+}
+
+.filterBtnOn {
+  border-color: #22c55e;
+  color: #22c55e;
+
+  &:hover { border-color: #22c55e; color: #22c55e; }
+}
+
 .addBtn {
   display: flex;
   align-items: center;

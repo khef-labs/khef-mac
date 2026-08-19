@@ -536,6 +536,101 @@ DbxScriptsById:
       '404':
         $ref: ../components/responses.yaml#/NotFound
 
+DbxSavedQueryFolders:
+  get:
+    operationId: listDbxSavedQueryFolders
+    tags: [dbx]
+    summary: List saved-query folders
+    description: Folders group saved queries within a connection (connection → folder → saved query, mirroring kapi's collection → folder → request).
+    parameters:
+      - { name: connection_id, in: query, schema: { type: string, format: uuid } }
+    responses:
+      '200':
+        description: Folders ordered by sort_order then name
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                folders:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/DbxSavedQueryFolder'
+  post:
+    operationId: createDbxSavedQueryFolder
+    tags: [dbx]
+    summary: Create a saved-query folder
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [connection_id, name]
+            properties:
+              connection_id: { type: string, format: uuid }
+              name: { type: string }
+              sort_order: { type: integer, default: 0 }
+    responses:
+      '201':
+        description: Created
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                folder:
+                  $ref: '#/components/schemas/DbxSavedQueryFolder'
+      '400':
+        $ref: ../components/responses.yaml#/BadRequest
+      '409':
+        description: A folder with that name already exists for this connection
+
+DbxSavedQueryFoldersById:
+  patch:
+    operationId: updateDbxSavedQueryFolder
+    tags: [dbx]
+    summary: Rename or reorder a saved-query folder
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              name: { type: string }
+              sort_order: { type: integer }
+    responses:
+      '200':
+        description: Updated
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                folder:
+                  $ref: '#/components/schemas/DbxSavedQueryFolder'
+      '400':
+        $ref: ../components/responses.yaml#/BadRequest
+      '404':
+        $ref: ../components/responses.yaml#/NotFound
+      '409':
+        description: Name conflict within the connection
+  delete:
+    operationId: deleteDbxSavedQueryFolder
+    tags: [dbx]
+    summary: Delete a saved-query folder
+    description: Queries filed under the folder are kept — their folder_id is set NULL (back to Ungrouped), never cascaded.
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    responses:
+      '204':
+        description: Deleted
+      '404':
+        $ref: ../components/responses.yaml#/NotFound
+
 DbxSavedQueries:
   get:
     operationId: listDbxSavedQueries
@@ -667,6 +762,31 @@ DbxSavedQueriesById:
     responses:
       '204':
         description: Deleted
+      '404':
+        $ref: ../components/responses.yaml#/NotFound
+
+DbxSavedQueriesByIdMetabase:
+  get:
+    operationId: getDbxSavedQueryMetabaseSql
+    tags: [dbx]
+    summary: Export a saved query as Metabase-ready SQL
+    description: Returns the saved query's SQL with `:name` parameters rewritten to Metabase `{{name}}` template variables, prefixed by a comment header documenting each declared parameter. String literals, comments, dollar-quoted bodies, and `::` casts are never rewritten.
+    parameters: [{ $ref: '#/components/parameters/DbxSavedQueryId' }]
+    responses:
+      '200':
+        description: Metabase-ready SQL and the declared parameters
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                sql:
+                  type: string
+                  description: Comment header + `{{name}}`-rewritten SQL, ready to paste into a Metabase native question.
+                params:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/DbxSavedQueryParam'
       '404':
         $ref: ../components/responses.yaml#/NotFound
 
@@ -1158,6 +1278,7 @@ components:
         is_shared: { type: boolean }
         is_readonly: { type: boolean }
         owner_session_id: { type: string, nullable: true }
+        folder_id: { type: string, format: uuid, nullable: true, description: Folder the query is filed under; null = Ungrouped. }
         current_snapshot: { type: integer, nullable: true }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
@@ -1179,6 +1300,7 @@ components:
         is_shared: { type: boolean, default: false }
         is_readonly: { type: boolean, default: true }
         owner_session_id: { type: string }
+        folder_id: { type: string, format: uuid, nullable: true, description: Must belong to the same connection. }
         params:
           type: array
           items:
@@ -1194,12 +1316,23 @@ components:
         schema_scope: { type: string }
         is_shared: { type: boolean }
         is_readonly: { type: boolean }
+        folder_id: { type: string, format: uuid, nullable: true, description: Set null to move back to Ungrouped. Must belong to the query's connection. }
         params:
           type: array
           description: Replaces all existing param rows when supplied.
           items:
             $ref: '#/components/schemas/DbxSavedQueryParam'
         edited_by: { type: string }
+    DbxSavedQueryFolder:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        connection_id: { type: string, format: uuid }
+        name: { type: string, description: Unique per connection (case-insensitive). }
+        sort_order: { type: integer }
+        query_count: { type: integer, description: Number of saved queries filed under this folder. }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
     DbxRecentSavedQuery:
       type: object
       properties:

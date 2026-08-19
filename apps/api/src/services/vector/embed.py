@@ -35,6 +35,18 @@ def main():
             print(json.dumps({"embeddings": [], "model": model_name, "dimensions": 0}))
             return
 
+        # Validate members before encoding. The tokenizer raises a cryptic
+        # "TextEncodeInput must be Union[...]" on a None/non-string/blank member.
+        # Fail with a clear message instead — and do not drop members, which
+        # would misalign the returned embeddings with the caller's chunk indices.
+        bad = [i for i, t in enumerate(texts) if not isinstance(t, str) or not t.strip()]
+        if bad:
+            preview = bad[:10]
+            raise ValueError(
+                "texts contains empty or non-string members at indices "
+                f"{preview}" + ("..." if len(bad) > len(preview) else "")
+            )
+
         # Import here to avoid slow startup when just checking help
         from sentence_transformers import SentenceTransformer
 

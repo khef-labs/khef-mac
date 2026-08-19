@@ -375,6 +375,11 @@
   width: 100%;
   border-collapse: collapse;
   font-size: 12px;
+  /* Fixed layout so every row honors the header column widths. Without it,
+     auto-sizing lets the Secret/action columns land at different x-positions
+     on a row with a filled value vs the blank "new" row, misaligning the lock
+     icon and the secret checkbox. */
+  table-layout: fixed;
 }
 .kvTable th {
   text-align: left;
@@ -406,6 +411,29 @@
 }
 .kvTable input[type="checkbox"] {
   accent-color: var(--accent, #a855f7);
+}
+/* Secret + action columns: fixed width, centered content (lock icon, secret
+   checkbox, delete button) in both header and body cells. Scoped under
+   .kvTable so these beat the base `.kvTable th { text-align: left }` rule
+   (equal specificity, later in source). vertical-align keeps the control
+   centered against the taller key/value input rows. */
+.kvTable th.kvSecretCol,
+.kvTable td.kvSecretCol {
+  width: 44px;
+  text-align: center;
+  vertical-align: middle;
+}
+.kvTable th.kvActionCol,
+.kvTable td.kvActionCol {
+  width: 36px;
+  text-align: center;
+  vertical-align: middle;
+}
+/* The secret-flag checkbox is a lone control in a centered cell — don't let it
+   stretch, and center it under the SECRET header like the lock icon. */
+.kvTable td.kvSecretCol input[type="checkbox"] {
+  margin: 0 auto;
+  display: block;
 }
 
 .bodyPane {
@@ -1105,6 +1133,11 @@
   border-bottom: 1px solid var(--border);
   vertical-align: middle;
 }
+.varTable td:last-child {
+  text-align: center;
+  padding-left: 2px;
+  padding-right: 2px;
+}
 .varTable input[type="text"],
 .varTable input[type="password"] {
   width: 100%;
@@ -1130,10 +1163,25 @@
 }
 .varSecret {
   color: var(--muted);
-  font-style: italic;
   font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: 11.5px;
+  font-size: 12px;
+  letter-spacing: 1px;
   padding: 4px 6px;
+  user-select: none;
+}
+/* Static secret indicator (not interactive — secret-ness is set at add time) */
+.varSecretIcon {
+  color: var(--accent, #a855f7);
+  vertical-align: middle;
+  /* The global reset (base.css) makes every svg display:block, so the cell's
+     text-align:center never applies to this icon — it sat flush left while
+     the secret checkbox (display:block + auto margins) centered. Center the
+     icon the same way the checkbox is centered. */
+  margin: 0 auto;
+}
+.varSecretNone {
+  color: var(--border);
+  user-select: none;
 }
 .varScroll {
   flex: 1;
@@ -1197,13 +1245,16 @@
   font-size: 12px;
 }
 .varDeleteBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
   background: transparent;
   border: none;
   color: var(--muted);
   cursor: pointer;
-  padding: 2px 6px;
-  border-radius: 3px;
-  font-size: 14px;
+  border-radius: 4px;
   line-height: 1;
 }
 .varDeleteBtn:hover {

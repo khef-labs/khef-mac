@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'preact/hooks'
-import { Edit3, Star, StarOff, Trash2 } from 'lucide-preact'
+import { Copy, Edit3, Star, StarOff, Trash2 } from 'lucide-preact'
 import type { DbxSavedQuery } from '../../lib/dbx-api'
 import styles from './SavedQueryContextMenu.module.css'
 
@@ -8,11 +8,12 @@ interface Props {
   position: { x: number; y: number }
   onOpenInEditor: () => void
   onToggleFavorite: () => void
+  onCopyMetabase: () => void
   onDelete: () => void
   onClose: () => void
 }
 
-export function SavedQueryContextMenu({ query, position, onOpenInEditor, onToggleFavorite, onDelete, onClose }: Props) {
+export function SavedQueryContextMenu({ query, position, onOpenInEditor, onToggleFavorite, onCopyMetabase, onDelete, onClose }: Props) {
   const menuRef = useRef<HTMLDivElement>(null)
 
   // Close on outside click, scroll, or Escape.
@@ -56,6 +57,9 @@ export function SavedQueryContextMenu({ query, position, onOpenInEditor, onToggl
         {query.is_favorite
           ? <><StarOff size={13} class={styles.icon} /> Unmark as favorite</>
           : <><Star size={13} class={styles.icon} /> Mark as favorite</>}
+      </button>
+      <button class={styles.item} data-testid="saved-query-menu--copy-metabase" onClick={() => { onCopyMetabase(); onClose() }}>
+        <Copy size={13} class={styles.icon} /> Copy for Metabase
       </button>
       {query.owner_session_id !== null && (
         <>

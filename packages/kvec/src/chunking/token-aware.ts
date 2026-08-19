@@ -27,9 +27,28 @@ export function estimateTokenCount(text: string, modelName: string = 'default'):
 }
 
 /**
+ * Snap a UTF-16 cut index forward so it never lands between the two halves of
+ * a surrogate pair. Slicing mid-pair produces a lone surrogate — a valid JS
+ * string that survives JSON and Python's str checks but that the HuggingFace
+ * tokenizer rejects with "TextEncodeInput must be Union[...]" because it
+ * cannot be encoded as UTF-8 (DBG-001).
+ */
+export function snapToCodepointBoundary(text: string, index: number): number {
+  if (index <= 0 || index >= text.length) return index;
+  const code = text.charCodeAt(index);
+  const prev = text.charCodeAt(index - 1);
+  if (code >= 0xdc00 && code <= 0xdfff && prev >= 0xd800 && prev <= 0xdbff) {
+    return index + 1;
+  }
+  return index;
+}
+
+/**
  * Token-aware text chunker.
  * Splits text into chunks based on model-specific character-to-token ratios.
  * Ported from chroma-embedded's chunk_utils.py chunk_text_token_aware().
+ * Cut points are snapped to codepoint boundaries so astral-plane characters
+ * (emoji, CJK extensions) are never bisected into lone surrogates.
  */
 export class TokenAwareChunker implements Chunker {
   chunk(text: string, options?: ChunkerOptions): ChunkResult[] {
@@ -46,7 +65,7 @@ export class TokenAwareChunker implements Chunker {
     let index = 0;
 
     while (start < text.length) {
-      const end = start + chunkSizeChars;
+      const end = snapToCodepointBoundary(text, start + chunkSizeChars);
       const chunk = text.slice(start, end);
 
       if (chunk.trim()) {
@@ -59,7 +78,7 @@ export class TokenAwareChunker implements Chunker {
         index++;
       }
 
-      start = end - overlapChars;
+      start = snapToCodepointBoundary(text, end - overlapChars);
       if (start >= text.length) break;
     }
 

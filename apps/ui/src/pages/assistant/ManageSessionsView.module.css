@@ -1,0 +1,375 @@
+.root {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  max-width: var(--page-max-width, 900px);
+  padding: 0 var(--space-4);
+}
+
+.loading {
+  color: var(--muted);
+  padding: var(--space-4);
+}
+
+.empty {
+  color: var(--muted);
+  padding: var(--space-4);
+  font-size: var(--text-sm);
+}
+
+/* Toolbar */
+
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.chips {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.chip {
+  font-size: var(--text-xs);
+  padding: 3px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--muted);
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.chip:hover {
+  color: var(--fg);
+  border-color: var(--muted);
+}
+
+.chipActive {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+}
+
+.chipActive:hover {
+  color: var(--accent-fg);
+  border-color: var(--accent);
+}
+
+.filterWrapper {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.filterIcon {
+  position: absolute;
+  left: 7px;
+  color: var(--muted);
+  pointer-events: none;
+}
+
+.filterInput {
+  font-size: var(--text-xs);
+  padding: 3px 8px 3px 24px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--fg);
+  width: 200px;
+}
+
+.filterInput:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.filterClear {
+  position: absolute;
+  right: 4px;
+  display: flex;
+  align-items: center;
+  padding: 2px;
+  border: none;
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.filterClear:hover {
+  color: var(--fg);
+}
+
+.projectSelect {
+  font-size: var(--text-xs);
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--fg);
+  max-width: 180px;
+}
+
+.iconBtn {
+  display: flex;
+  align-items: center;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.iconBtn:hover:not(:disabled) {
+  color: var(--fg);
+}
+
+.spinning {
+  animation: spin 1s linear infinite;
+}
+
+@keyframes spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+.resultCount {
+  margin-left: auto;
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
+
+/* Table */
+
+.table {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.headerRow,
+.row {
+  display: grid;
+  grid-template-columns: 28px 110px 140px minmax(0, 1fr) 48px 72px;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-3);
+}
+
+.headerRow {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--muted);
+  border-bottom: 1px solid var(--border);
+  padding-top: var(--space-2);
+  padding-bottom: var(--space-2);
+}
+
+.row {
+  font-size: var(--text-xs);
+  border-bottom: 1px solid var(--border);
+}
+
+.row:last-child {
+  border-bottom: none;
+}
+
+.row:hover {
+  background: var(--surface-hover, rgba(255, 255, 255, 0.03));
+}
+
+.rowClickable {
+  cursor: pointer;
+}
+
+/* The checkbox keeps its own affordance inside a clickable row */
+.rowClickable .checkbox {
+  cursor: default;
+}
+
+.rowSelected {
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+
+.checkbox {
+  cursor: pointer;
+  accent-color: var(--accent);
+}
+
+/* Sortable column headers — buttons styled to sit flush in the header grid */
+.sortHeader {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0;
+  border: none;
+  background: none;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.sortHeader:hover {
+  color: var(--fg);
+}
+
+/* .colName / .colProject clip with overflow:hidden — keep the arrow visible */
+.sortHeader svg {
+  flex-shrink: 0;
+}
+
+.sortHeaderActive {
+  color: var(--fg);
+}
+
+/* Right-aligned columns push their label and arrow to the end */
+.sortHeader.colMsgs,
+.sortHeader.colTime {
+  justify-content: flex-end;
+}
+
+.colName {
+  color: var(--fg);
+  font-weight: 500;
+  text-decoration: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+a.colName:hover {
+  color: var(--accent);
+}
+
+.anonName {
+  font-family: var(--font-mono, monospace);
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.colProject {
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.colSummary {
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.summaryEmpty {
+  color: var(--muted);
+  font-style: italic;
+  opacity: 0.6;
+}
+
+.stateQueued {
+  color: var(--muted);
+  font-style: italic;
+}
+
+.stateRunning {
+  color: var(--accent);
+  font-style: italic;
+}
+
+.stateFailed {
+  color: var(--error);
+}
+
+.colMsgs,
+.colTime {
+  color: var(--muted);
+  text-align: right;
+  white-space: nowrap;
+}
+
+/* Footer */
+
+.footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.footerActions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.actionBtn,
+.dangerBtn {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  font-size: var(--text-xs);
+  padding: 5px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--fg);
+  cursor: pointer;
+}
+
+.actionBtn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.dangerBtn:hover:not(:disabled) {
+  border-color: var(--error);
+  color: var(--error);
+}
+
+.actionBtn:disabled,
+.dangerBtn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.progressNote {
+  font-size: var(--text-xs);
+  color: var(--muted);
+  font-style: italic;
+}
+
+.pager {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.pageBtn {
+  font-size: var(--text-xs);
+  padding: 3px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--fg);
+  cursor: pointer;
+}
+
+.pageBtn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.pageInfo {
+  font-size: var(--text-xs);
+  color: var(--muted);
+}

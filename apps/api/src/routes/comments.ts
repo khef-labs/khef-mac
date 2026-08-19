@@ -1,6 +1,7 @@
 import { FastifyPluginAsync } from 'fastify';
 import { query, querySingle } from '../db/client';
 import { Comment, CreateCommentInput, UpdateCommentInput, PaginationMetadata, CommentEntityType } from '../types';
+import { capAnchorText } from '../services/google';
 
 const VALID_STATUSES = ['active', 'orphaned', 'resolved'];
 const VALID_AUTHORS = ['user', 'claude-code', 'codex-cli'];
@@ -146,7 +147,9 @@ const commentRoutes: FastifyPluginAsync = async (fastify) => {
         body.content.trim(),
         author,
         body.parent_comment_id ?? null,
-        body.anchor_text ?? null,
+        // anchor_text is VARCHAR(500); cap it so an over-long excerpt cannot
+        // trip Postgres 22001 (value too long).
+        body.anchor_text ? capAnchorText(body.anchor_text) : null,
         body.anchor_prefix ?? null,
         body.anchor_suffix ?? null,
       ]
@@ -187,7 +190,9 @@ const commentRoutes: FastifyPluginAsync = async (fastify) => {
     }
     if (hasAnchorText) {
       sets.push(`anchor_text = $${idx}`);
-      params.push(body.anchor_text);
+      // anchor_text is VARCHAR(500); cap a non-null excerpt to the column width
+      // so the UPDATE cannot trip Postgres 22001 (value too long).
+      params.push(body.anchor_text ? capAnchorText(body.anchor_text) : body.anchor_text);
       idx++;
     }
     if (hasAnchorPrefix) {

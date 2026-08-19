@@ -3,6 +3,12 @@ export interface KapiKeyValue {
   value: string
   enabled: boolean
   description?: string
+  /** Stable per-entry id (headers) so a secret's ciphertext survives a save
+   *  even though the client only ever sees the value masked. */
+  id?: string
+  /** When true, the value is a secret encrypted at rest on the server (headers).
+   *  The client receives it masked and never holds the plaintext. */
+  is_secret?: boolean
 }
 
 export interface KapiAuthConfig {
@@ -79,6 +85,8 @@ export interface KapiRequest {
   auth_override: KapiAuthConfig | null
   pre_script_content: string
   pre_script_language: KapiScriptLanguage
+  post_script_content: string
+  post_script_language: KapiScriptLanguage
   test_script_content: string
   test_script_language: KapiScriptLanguage
   order_index: number
@@ -128,10 +136,13 @@ export interface KapiRun {
   response_body: string | null
   response_time_ms: number | null
   pre_script_log: string | null
+  post_script_log: string | null
   test_script_log: string | null
   pre_script_error: string | null
+  post_script_error: string | null
   test_script_error: string | null
   pre_script_env_writes: Record<string, string> | null
+  post_script_env_writes: Record<string, string> | null
   test_script_env_writes: Record<string, string> | null
   test_results: KapiTestResult[] | null
   error: string | null

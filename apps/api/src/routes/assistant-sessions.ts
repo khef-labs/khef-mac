@@ -17,7 +17,12 @@ import {
   syncSessionEmbeddings,
   getSessionEmbeddingStatus,
   searchSessions,
+  type SessionSearchTarget,
 } from '../services/session-embeddings';
+import {
+  deleteSessionKvecDocsInBackground,
+  reconcileSessionDocsInBackground,
+} from '../services/summary-embeddings';
 
 interface BaseQuery {
   _basePath?: string; // Override for testing
@@ -174,6 +179,10 @@ const assistantSessionRoutes: FastifyPluginAsync = async (fastify) => {
         [sessionId]
       );
 
+      // Remove the session's kvec docs (transcript + summaries + compactions)
+      // so deleted sessions stop surfacing in semantic search.
+      deleteSessionKvecDocsInBackground([sessionId]);
+
       return reply.code(204).send();
     } catch (err) {
       if (err instanceof ValidationError) {
@@ -216,15 +225,27 @@ const assistantSessionRoutes: FastifyPluginAsync = async (fastify) => {
         overrideBasePath: request.query._basePath,
       });
 
-      // Also delete synced DB records for the deleted session IDs
+      // Also delete synced DB records for the deleted session IDs. Old
+      // sessions may have no JSONL file left on disk (assistant retention
+      // already pruned them), so the DB count is reported separately.
+      let dbDeleted = 0;
       if (sessionIds && sessionIds.length > 0) {
-        await query(
-          `DELETE FROM sessions WHERE session_id = ANY($1::text[])`,
+        const deletedRows = await query<{ session_id: string }>(
+          `DELETE FROM sessions WHERE session_id = ANY($1::text[]) RETURNING session_id`,
           [sessionIds]
         );
+        dbDeleted = deletedRows.length;
       }
 
-      return result;
+      // Remove kvec docs (transcript + summaries + compactions) for everything
+      // that went away — explicit IDs plus any file-scan deletions.
+      const kvecIds = [...new Set([...(sessionIds ?? []), ...result.deleted_ids])];
+      if (kvecIds.length > 0) {
+        deleteSessionKvecDocsInBackground(kvecIds);
+      }
+
+      const { deleted_ids: _deletedIds, ...resultCounts } = result;
+      return { ...resultCounts, db_deleted: dbDeleted };
     } catch (err) {
       if (err instanceof ValidationError) {
         return reply.code(400).send({ error: err.message });
@@ -235,10 +256,13 @@ const assistantSessionRoutes: FastifyPluginAsync = async (fastify) => {
 
   // ── Session Embeddings ────────────────────────────────────────────────
 
-  // POST /sync-embeddings — Trigger session embedding sync
+  // POST /sync-embeddings — Trigger session embedding sync.
+  // include_summaries=true additionally reconciles summary-snapshot and
+  // compaction docs (backfill + drift repair for the summary:/compaction:
+  // documents in the khef-sessions collection).
   fastify.post<{
     Params: { handle: string };
-    Querystring: { projectDir?: string; sessionId?: string; force?: string };
+    Querystring: { projectDir?: string; sessionId?: string; force?: string; include_summaries?: string };
   }>('/sync-embeddings', async (request, reply) => {
     const { handle } = request.params;
     const check = await validateAssistant(handle);
@@ -247,13 +271,24 @@ const assistantSessionRoutes: FastifyPluginAsync = async (fastify) => {
     const projectDir = request.query.projectDir;
     const sessionId = request.query.sessionId;
     const force = request.query.force === 'true';
+    const includeSummaries = request.query.include_summaries === 'true';
 
     // Fire and forget — sync runs in background
     syncSessionEmbeddings(handle, { projectDir, sessionId, force }).catch((err) => {
       fastify.log.error(err, 'Session embedding sync failed');
     });
 
-    return { status: 'started', projectDir: projectDir || 'all', sessionId: sessionId || null, force };
+    if (includeSummaries) {
+      reconcileSessionDocsInBackground('all');
+    }
+
+    return {
+      status: 'started',
+      projectDir: projectDir || 'all',
+      sessionId: sessionId || null,
+      force,
+      include_summaries: includeSummaries,
+    };
   });
 
   // GET /sync-embeddings/status — Get embedding sync status
@@ -272,13 +307,13 @@ const assistantSessionRoutes: FastifyPluginAsync = async (fastify) => {
   // GET /search — Search sessions using keyword or semantic search
   fastify.get<{
     Params: { handle: string };
-    Querystring: { q: string; projectDir?: string; sessionId?: string; excludeSessionId?: string; limit?: string; includeThinking?: string; includeToolCalls?: string; mode?: string };
+    Querystring: { q: string; projectDir?: string; sessionId?: string; sessionName?: string; excludeSessionId?: string; limit?: string; includeThinking?: string; includeToolCalls?: string; mode?: string; target?: string };
   }>('/search', async (request, reply) => {
     const { handle } = request.params;
     const check = await validateAssistant(handle);
     if (!check.valid) return reply.code(check.status!).send({ error: check.error });
 
-    const { q, projectDir, sessionId, excludeSessionId, mode } = request.query;
+    const { q, projectDir, sessionId, sessionName, excludeSessionId, mode, target } = request.query;
     const limit = request.query.limit ? parseInt(request.query.limit, 10) : 10;
     const includeThinking = request.query.includeThinking !== 'false'; // default true
     const includeToolCalls = request.query.includeToolCalls === 'true'; // default false
@@ -290,16 +325,24 @@ const assistantSessionRoutes: FastifyPluginAsync = async (fastify) => {
     // Validate mode
     const searchMode = mode === 'keyword' ? 'keyword' : 'semantic';
 
+    // Validate target (which doc kinds to search)
+    const validTargets = ['transcript', 'summaries', 'compactions', 'all'] as const;
+    const searchTarget = (validTargets as readonly string[]).includes(target || '')
+      ? (target as SessionSearchTarget)
+      : 'transcript';
+
     try {
       const results = await searchSessions(q, {
         assistantHandle: handle,
         projectDir,
         sessionId,
+        sessionName,
         excludeSessionId,
         limit,
         includeThinking,
         includeToolCalls,
         mode: searchMode,
+        target: searchTarget,
       });
       return { results };
     } catch (err) {

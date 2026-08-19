@@ -5,6 +5,60 @@ import type { ToolResult } from "../types.js";
 import { formatActiveSessionsList, formatCurrentSession } from "../formatters/active-sessions.js";
 import { resolveCurrentSession } from "../lib/current-session.js";
 
+function formatAssumeIdentityError(err: unknown): string {
+  const message = String((err as any)?.message ?? err);
+  const jsonStart = message.indexOf("{");
+  if (jsonStart >= 0) {
+    try {
+      const body = JSON.parse(message.slice(jsonStart));
+      if (body?.code === "active_previous_holder") {
+        const previous = body.previous_holder?.session_id;
+        return [
+          body.error,
+          previous ? `Previous holder: ${previous}` : null,
+          "Rerun with confirm_active_previous=true to assume anyway.",
+        ].filter(Boolean).join("\n");
+      }
+      if (body?.error) return body.error;
+    } catch {
+      // Fall through to the raw client error message.
+    }
+  }
+  return message;
+}
+
+function formatTimestamp(value: unknown): string | null {
+  if (!value) return null;
+  const date = new Date(String(value));
+  return Number.isNaN(date.getTime()) ? String(value) : date.toISOString();
+}
+
+function getErrorMessage(err: unknown): string {
+  return String((err as any)?.message ?? err);
+}
+
+function appendInheritedSummary(lines: string[], data: any, err: unknown, counts: any): void {
+  const summary = data?.summary;
+  if (summary?.content) {
+    lines.push("");
+    lines.push("## Latest Inherited Summary");
+    if (summary.source_session_id) {
+      lines.push(`Source session: ${summary.source_session_id}${summary.source_session_nickname ? ` (${summary.source_session_nickname})` : ""}`);
+    }
+    if (summary.id) lines.push(`Snapshot: ${summary.id}`);
+    const generatedAt = formatTimestamp(summary.created_at);
+    if (generatedAt) lines.push(`Generated: ${generatedAt}`);
+    lines.push("");
+    lines.push(summary.content);
+    return;
+  }
+
+  if (err && (counts?.summaries ?? 0) > 0) {
+    lines.push("");
+    lines.push(`Latest inherited summary: unavailable (${getErrorMessage(err)})`);
+  }
+}
+
 export const tools: Tool[] = [
   {
   name: "list_active_sessions",
@@ -61,6 +115,34 @@ export const tools: Tool[] = [
       },
     },
     required: ["nickname"],
+  },
+},
+
+  {
+  name: "assume_session_identity",
+  description:
+    "Make the current or specified physical session the active holder of a named session identity. This is the reversible handoff path for a fresh session to become the new holder of a name like 'hana'. By default, the response also includes the latest inherited session summary for the identity.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      name: {
+        type: "string",
+        description: "Named session identity to assume (e.g., 'hana')",
+      },
+      session_id: {
+        type: "string",
+        description: "Optional session file UUID. Omit to resolve the current session automatically.",
+      },
+      confirm_active_previous: {
+        type: "boolean",
+        description: "Set true to assume the identity even if the previous holder is still active.",
+      },
+      include_inherited_summary: {
+        type: "boolean",
+        description: "Set false to skip reading the latest inherited summary after the identity is assumed. Defaults to true.",
+      },
+    },
+    required: ["name"],
   },
 },
 
@@ -147,6 +229,12 @@ export async function handleTool(
       const sessionId = args.session_id
         ? args.session_id as string
         : (await resolveCurrentSession(client)).session?.session_id;
+      if (!sessionId) {
+        return {
+          content: [{ type: "text", text: "Could not resolve the current session. Provide session_id explicitly or make sure the session heartbeat is registered." }],
+          isError: true,
+        };
+      }
       const result = await client.claimNickname(
         sessionId,
         args.nickname as string
@@ -154,6 +242,60 @@ export async function handleTool(
       const nickname = result?.nickname;
       return {
         content: [{ type: "text", text: nickname ? `Nickname claimed: **${nickname}**` : 'Failed to claim nickname — session may not be registered yet.' }],
+      };
+    }
+
+    case "assume_session_identity": {
+      const sessionId = args.session_id
+        ? args.session_id as string
+        : (await resolveCurrentSession(client)).session?.session_id;
+      if (!sessionId) {
+        return {
+          content: [{ type: "text", text: "Could not resolve the current session. Provide session_id explicitly or make sure the session heartbeat is registered." }],
+          isError: true,
+        };
+      }
+      let result: any;
+      try {
+        result = await client.assumeSessionIdentity(
+          args.name as string,
+          {
+            sessionId,
+            confirmActivePrevious: args.confirm_active_previous as boolean | undefined,
+          }
+        );
+      } catch (err) {
+        return {
+          content: [{ type: "text", text: formatAssumeIdentityError(err) }],
+          isError: true,
+        };
+      }
+      const identity = (result as any)?.identity;
+      const current = (result as any)?.current_holder;
+      const previous = (result as any)?.previous_holder;
+      const counts = (result as any)?.artifact_counts;
+      let inheritedSummary: any = null;
+      let inheritedSummaryError: unknown = null;
+      if (args.include_inherited_summary !== false && current?.session_db_id) {
+        try {
+          inheritedSummary = await client.getSessionSummary(current.session_db_id);
+        } catch (err) {
+          inheritedSummaryError = err;
+        }
+      }
+      const lines = [
+        `Session identity assumed: **${identity?.name ?? args.name}**`,
+        `Current session: ${current?.session_id ?? sessionId}`,
+      ];
+      if (previous?.session_id && previous.session_id !== current?.session_id) {
+        lines.push(`Previous holder: ${previous.session_id}`);
+      }
+      if (counts) {
+        lines.push(`Artifacts: ${counts.summaries ?? 0} summaries, ${counts.compactions ?? 0} compactions`);
+      }
+      appendInheritedSummary(lines, inheritedSummary, inheritedSummaryError, counts);
+      return {
+        content: [{ type: "text", text: lines.join("\n") }],
       };
     }
 

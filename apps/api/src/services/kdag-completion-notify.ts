@@ -425,7 +425,7 @@ function composeLiveMessageBody(c: ComposeBodyInput): string {
 
   if (c.status === 'completed' && c.jobTypeKey === 'session_summary') {
     const who = c.sessionNickname ? `${c.sessionNickname}, ` : '';
-    return `Your session summary just landed (${who}${duration}). Safe to /compact and /rehydrate.`;
+    return `Your session summary just landed (${who}${duration}). Safe to /compact.`;
   }
   const label = c.definitionKey ?? c.jobTypeKey;
   return `${failurePrefix}Kdag job ${label} ${c.status} in ${duration}. View: http://localhost:5174/kdag/jobs/${c.jobId}${errorSuffix}`;

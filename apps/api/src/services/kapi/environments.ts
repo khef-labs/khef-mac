@@ -1,6 +1,6 @@
 import { query, querySingle, getClient } from '../../db/client';
 import { KapiError } from './folders';
-import { decryptSecret, encryptSecret, isSecretKeyConfigured } from './secrets';
+import { decryptSecret, encryptSecret, isSecretKeyConfigured, MASK } from './secrets';
 import type { KapiEnvVar, KapiEnvironment } from './types';
 
 const HANDLE_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
@@ -193,7 +193,7 @@ function redactRow(row: KapiEnvVar & { secret_ciphertext?: Buffer | null }): Red
   const { secret_ciphertext, ...rest } = row;
   return {
     ...rest,
-    value: row.is_secret ? '***redacted***' : (row.value ?? null),
+    value: row.is_secret ? MASK : (row.value ?? null),
   };
 }
 
@@ -267,6 +267,62 @@ export async function upsertEnvVar(
     [environmentId, input.key, storedValue, ciphertext, isSecret, input.description ?? null]
   );
   if (!row) throw new KapiError(500, 'Failed to upsert env var');
+  return redactRow(row);
+}
+
+/**
+ * Write an env var on behalf of a pre/post/test script.
+ *
+ * Unlike `upsertEnvVar`, this never changes the var's classification: if the
+ * key already exists as a secret, the new value is re-encrypted and the
+ * `is_secret` flag and description are preserved. A script writing to a secret
+ * must not silently downgrade it to plaintext (which would expose the value in
+ * the UI and in every subsequent list response). Brand-new keys are created as
+ * plaintext, matching the previous behavior.
+ */
+export async function writeEnvVarFromScript(
+  environmentId: string,
+  key: string,
+  value: string
+): Promise<RedactedEnvVar> {
+  if (!key?.trim()) throw new KapiError(400, 'key is required');
+
+  const existing = await querySingle<{ is_secret: boolean }>(
+    `SELECT is_secret FROM kapi.env_vars WHERE environment_id = $1 AND key = $2`,
+    [environmentId, key]
+  );
+
+  if (existing?.is_secret) {
+    if (!isSecretKeyConfigured()) {
+      throw new KapiError(
+        500,
+        'Cannot update secret — KAPI_SECRET_KEY is not configured. Generate one with: openssl rand -base64 32'
+      );
+    }
+    const row = await querySingle<KapiEnvVar & { secret_ciphertext: Buffer | null }>(
+      `UPDATE kapi.env_vars
+          SET value = NULL,
+              secret_ciphertext = $3,
+              updated_at = NOW()
+        WHERE environment_id = $1 AND key = $2
+        RETURNING *`,
+      [environmentId, key, encryptSecret(value)]
+    );
+    if (!row) throw new KapiError(500, 'Failed to update secret env var');
+    return redactRow(row);
+  }
+
+  const row = await querySingle<KapiEnvVar & { secret_ciphertext: Buffer | null }>(
+    `INSERT INTO kapi.env_vars
+       (environment_id, key, value, secret_ciphertext, is_secret, description)
+     VALUES ($1,$2,$3,NULL,FALSE,NULL)
+     ON CONFLICT (environment_id, key) DO UPDATE SET
+       value = EXCLUDED.value,
+       updated_at = NOW()
+     RETURNING *`,
+    [environmentId, key, value]
+  );
+  if (!row) throw new KapiError(500, 'Failed to write env var');
   return redactRow(row);
 }
 

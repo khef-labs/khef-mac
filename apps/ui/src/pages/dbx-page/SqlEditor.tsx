@@ -5,9 +5,12 @@ import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirro
 import { sql, PostgreSQL } from '@codemirror/lang-sql'
 import { HighlightStyle } from '@codemirror/language'
 import { tags as t } from '@lezer/highlight'
-import { autocompletion, closeBrackets, closeBracketsKeymap } from '@codemirror/autocomplete'
+import { autocompletion, closeBrackets, closeBracketsKeymap, acceptCompletion } from '@codemirror/autocomplete'
 import { syntaxHighlighting, defaultHighlightStyle, bracketMatching, foldGutter, foldKeymap, codeFolding, foldAll, unfoldAll } from '@codemirror/language'
 import styles from './DbxPage.module.css'
+
+/** Schema -> table/view -> column names, fed straight into lang-sql's `schema`. */
+type CompletionSchemaMap = Record<string, Record<string, string[]>>
 
 interface SqlEditorProps {
   value: string
@@ -19,9 +22,27 @@ interface SqlEditorProps {
   onGetFoldActions?: (actions: { foldAll: () => void; unfoldAll: () => void }) => void
   /** When true, the editor is non-editable. Used for snapshot view mode. */
   readOnly?: boolean
+  /** Schema -> table -> columns for autocomplete. Absent → keyword-only completion. */
+  completionSchema?: CompletionSchemaMap | null
+  /** Schema treated as the default for unqualified table/column completion. */
+  defaultSchema?: string
 }
 
-export function SqlEditor({ value, onChange, onRun, onSave, onCloseTab, onGetSelectedText, onGetFoldActions, readOnly }: SqlEditorProps) {
+/**
+ * Build the lang-sql extension. When a completion schema is provided, lang-sql
+ * adds schema-aware table/column completion on top of its keyword completion.
+ * The backend already returns the nested SQLNamespace shape lang-sql wants, so
+ * the map is passed through directly. `defaultSchema` lets unqualified names
+ * (e.g. `memories`) complete against that schema's tables.
+ */
+function buildSqlExtension(completionSchema?: CompletionSchemaMap | null, defaultSchema = 'public') {
+  if (completionSchema && Object.keys(completionSchema).length > 0) {
+    return sql({ dialect: PostgreSQL, schema: completionSchema, defaultSchema })
+  }
+  return sql({ dialect: PostgreSQL })
+}
+
+export function SqlEditor({ value, onChange, onRun, onSave, onCloseTab, onGetSelectedText, onGetFoldActions, readOnly, completionSchema, defaultSchema = 'public' }: SqlEditorProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const viewRef = useRef<EditorView | null>(null)
   const onChangeRef = useRef(onChange)
@@ -40,11 +61,26 @@ export function SqlEditor({ value, onChange, onRun, onSave, onCloseTab, onGetSel
 
   // Compartment lets us reconfigure read-only state without rebuilding the view.
   const readOnlyCompartmentRef = useRef(new Compartment())
+  // Separate compartment for SQL language support so the completion schema can
+  // be swapped in (when it loads / the connection changes) without a rebuild.
+  const sqlCompartmentRef = useRef(new Compartment())
+  // Latest completion-schema props, read inside the once-only setup effect.
+  const completionSchemaRef = useRef(completionSchema)
+  const defaultSchemaRef = useRef(defaultSchema)
+  completionSchemaRef.current = completionSchema
+  defaultSchemaRef.current = defaultSchema
 
   useEffect(() => {
     if (!containerRef.current) return
 
     const runKeymap = keymap.of([
+      {
+        // Accept the highlighted completion on Tab when the popup is open.
+        // acceptCompletion returns false when no completion is active, so Tab
+        // falls through to indentWithTab and indents as usual.
+        key: 'Tab',
+        run: acceptCompletion,
+      },
       {
         key: 'Mod-Enter',
         run: () => { onRunRef.current(); return true },
@@ -160,7 +196,9 @@ export function SqlEditor({ value, onChange, onRun, onSave, onCloseTab, onGetSel
         foldGutter(),
         closeBrackets(),
         autocompletion(),
-        sql({ dialect: PostgreSQL }),
+        sqlCompartmentRef.current.of(
+          buildSqlExtension(completionSchemaRef.current, defaultSchemaRef.current)
+        ),
         theme,
         sqlHighlight,
         syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
@@ -274,6 +312,20 @@ export function SqlEditor({ value, onChange, onRun, onSave, onCloseTab, onGetSel
       ]),
     })
   }, [readOnly])
+
+  // Reconfigure SQL language support when the completion schema (or default
+  // schema) changes — e.g. the schema finishes loading or the tab's connection
+  // switches. Reconfiguring the compartment swaps completion in place without
+  // rebuilding the editor or losing cursor/history state.
+  useEffect(() => {
+    const view = viewRef.current
+    if (!view) return
+    view.dispatch({
+      effects: sqlCompartmentRef.current.reconfigure(
+        buildSqlExtension(completionSchema, defaultSchema)
+      ),
+    })
+  }, [completionSchema, defaultSchema])
 
   return <div ref={containerRef} class={styles.cmEditor} />
 }

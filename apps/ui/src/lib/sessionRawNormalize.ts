@@ -4,6 +4,30 @@
 
 import type { SessionEntry, SessionContentBlock } from '../types'
 
+/**
+ * Extract readable text from a tool_result block's `content`. Claude Code stores
+ * MCP tool results as an array of content items (commonly `[{ type: 'text',
+ * text }]`), so a plain JSON.stringify renders the summary/search/db output as
+ * escaped JSON instead of its actual text. Pull the text out; represent
+ * non-text items (images, tool references) with a short placeholder. Shared by
+ * the Raw transcript renderers in SessionPage and SessionFilePage.
+ */
+export function toolResultText(content: any): string {
+  if (typeof content === 'string') return content
+  if (Array.isArray(content)) {
+    return content
+      .map((item) => {
+        if (typeof item === 'string') return item
+        if (item?.type === 'text') return item.text || ''
+        if (item?.type === 'image') return '[image]'
+        if (item?.type === 'tool_reference') return `[tool: ${item.tool_name || 'unknown'}]`
+        return JSON.stringify(item)
+      })
+      .join('\n')
+  }
+  return content ? JSON.stringify(content, null, 2) : '(no result)'
+}
+
 interface CodexEntry {
   timestamp?: string
   type?: string

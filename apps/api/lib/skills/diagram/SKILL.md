@@ -29,6 +29,7 @@ Create richly styled diagrams as khef `diagram`-type memories using Mermaid, D2,
 | Activity / workflow | **PlantUML** | `skinparam` for global theming |
 | ERD (alt) | **PlantUML** | `entity` blocks with `skinparam` |
 | Gantt / timeline / pie | **Mermaid** | Specialized chart types |
+| Mindmap | **Mermaid** | `mindmap` for hierarchical brainstorms; node shapes via `[ ]` `( )` `(( ))` `{{ }}` `)) ((` `) (` |
 | Block / grid layout | **Mermaid** or **D2** | D2 for styled grids |
 
 ## Color Palette

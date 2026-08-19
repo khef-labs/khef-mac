@@ -5,7 +5,7 @@ import { useToast } from '../components/ui'
 import { useFetch, useDocumentTitle } from '../hooks'
 import { getStatsOverview, getStatsMemory, getStatsUsage, getStatsSystem, getProjects } from '../lib/api'
 import { loadSession, saveSession } from '../lib/store'
-import { TabBar, SortBar } from '../components/ui'
+import { TabBar, SortBar, LoadingMessage } from '../components/ui'
 import type { Tab, SortState } from '../components/ui'
 import type { Project } from '../types/api'
 import styles from './StatsPage.module.css'
@@ -343,6 +343,10 @@ export function StatsPage() {
   const claude_usage = usageQuery.data
   const processes = systemQuery.data?.processes
   const system_processes = systemQuery.data?.system_processes
+  // The System tab fetches lazily (enabled on first open), so its data is
+  // undefined while in flight. Track loading separately from "no data" so the
+  // sub-tabs don't render an empty-state placeholder mid-fetch.
+  const systemLoading = systemQuery.isLoading && !systemQuery.data
   const [typeView, setTypeView] = useState<'treemap' | 'bars'>('treemap')
   const [projectView, setProjectView] = useState<'treemap' | 'bars'>('treemap')
   const [processSort, setProcessSort] = useState<SortState>({ field: 'rss', direction: 'desc' })
@@ -1074,7 +1078,9 @@ export function StatsPage() {
           {/* Khef processes */}
           {systemSubTab === 'khef' && (
             <>
-              {processes && processes.processes.length > 0 ? (
+              {systemLoading ? (
+                <LoadingMessage />
+              ) : processes && processes.processes.length > 0 ? (
                 <div class={styles.section}>
                   <SortBar
                     fields={[{ key: 'name', label: 'Name' }, { key: 'cpu', label: 'CPU' }, { key: 'rss', label: 'Memory' }]}
@@ -1166,7 +1172,9 @@ export function StatsPage() {
           {/* System processes */}
           {systemSubTab === 'system' && (
             <>
-              {system_processes && system_processes.apps.length > 0 ? (
+              {systemLoading ? (
+                <LoadingMessage />
+              ) : system_processes && system_processes.apps.length > 0 ? (
                 <div class={styles.section}>
                   <SortBar
                     fields={[{ key: 'name', label: 'Name' }, { key: 'cpu', label: 'CPU' }, { key: 'rss', label: 'Memory' }]}

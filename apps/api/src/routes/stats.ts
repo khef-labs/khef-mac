@@ -230,6 +230,16 @@ function parseTopMem(value: string): number {
 const footprintCache = new Map<number, { bytes: number; ts: number }>();
 const FOOTPRINT_CACHE_TTL_MS = 30_000;
 
+// `vmmap --summary` takes 0.5-2s on a small process but much longer on large
+// ones (a 20+GB VM can take several seconds). With many PIDs refined at once,
+// contention pushes each call well past a tight budget, so use a generous
+// per-call timeout and cap how many run concurrently. Without the cap, a
+// Promise.all over 20 PIDs spawned 20 vmmap subprocesses that starved each
+// other, every call timed out, refinement came back empty, and the page fell
+// back to the inflated raw RSS (e.g. a VM showing 23GB instead of ~8GB).
+const FOOTPRINT_TIMEOUT_MS = 15_000;
+const FOOTPRINT_CONCURRENCY = 4;
+
 function pruneFootprintCache(aliveRows: ProcessRow[]): void {
   const alive = new Set(aliveRows.map((r) => r.pid));
   for (const pid of footprintCache.keys()) {
@@ -250,7 +260,7 @@ export async function getPhysFootprint(pid: number): Promise<number | null> {
 
 async function fetchFootprint(pid: number): Promise<number | null> {
   try {
-    const { stdout } = await execFileAsync('vmmap', ['--summary', String(pid)], { timeout: 3000 });
+    const { stdout } = await execFileAsync('vmmap', ['--summary', String(pid)], { timeout: FOOTPRINT_TIMEOUT_MS });
     const m = stdout.match(/^\s*Physical footprint:\s+([\d.]+[BKMGT]?)\s*$/m);
     return m ? parseTopMem(m[1]) : null;
   } catch {
@@ -279,15 +289,37 @@ async function refineWithPhysFootprint<T extends ProcessGroup>(apps: T[], topN: 
     }
   }
 
-  await Promise.all(
-    toFetch.map(async (pid) => {
+  // Bounded worker pool: at most FOOTPRINT_CONCURRENCY vmmap calls in flight at
+  // once. A plain Promise.all over every PID starved the calls under contention.
+  let cursor = 0;
+  let failures = 0;
+  async function worker() {
+    while (cursor < toFetch.length) {
+      const pid = toFetch[cursor++];
       const bytes = await fetchFootprint(pid);
       if (bytes != null) {
         refined.set(pid, bytes);
         footprintCache.set(pid, { bytes, ts: now });
+      } else {
+        failures++;
       }
-    })
+    }
+  }
+  await Promise.all(
+    Array.from({ length: Math.min(FOOTPRINT_CONCURRENCY, toFetch.length) }, () => worker())
   );
+
+  // Surface the silent-fallback failure mode: when every vmmap call failed, the
+  // page would otherwise quietly show un-refined (inflated) RSS with no signal.
+  if (toFetch.length > 0 && refined.size === 0) {
+    console.warn(
+      `[stats] phys_footprint refinement failed for all ${toFetch.length} PID(s) ` +
+      `(vmmap timeout ${FOOTPRINT_TIMEOUT_MS}ms, concurrency ${FOOTPRINT_CONCURRENCY}); ` +
+      `falling back to raw RSS — process memory may read high.`
+    );
+  } else if (failures > 0) {
+    console.warn(`[stats] phys_footprint refinement failed for ${failures}/${toFetch.length} PID(s); those fall back to raw RSS.`);
+  }
 
   if (refined.size === 0) return apps;
 

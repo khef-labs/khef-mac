@@ -51,6 +51,13 @@ function parseTiers(raw: string | null): Tier[] {
 }
 
 let interval: NodeJS.Timeout | null = null;
+const suppressedCompactionBySession = new Map<string, string>();
+
+interface LatestCompaction {
+  id: string;
+  session_id: string;
+  compacted_at: string | null;
+}
 
 function getContextWindowSize(model: string | null): number | null {
   if (!model) return null;
@@ -99,6 +106,45 @@ function notificationId(sessionId: string): string {
   return `session.context.${sessionId}`;
 }
 
+function metaString(meta: Record<string, unknown> | undefined, key: string): string | null {
+  const value = meta?.[key];
+  return typeof value === 'string' && value.length > 0 ? value : null;
+}
+
+function isNewCompactionForExistingAlert(
+  latest: LatestCompaction | undefined,
+  existing: ReturnType<typeof getNotification> | undefined
+): boolean {
+  if (!latest || !existing) return false;
+
+  const existingCompactionId = metaString(existing.meta, 'latest_compaction_id');
+  if (existingCompactionId) return existingCompactionId !== latest.id;
+
+  // Alerts created before this metadata existed can still be invalidated by a
+  // compaction that happened after the alert was first raised.
+  if (!latest.compacted_at) return false;
+  const compactedAt = Date.parse(latest.compacted_at);
+  const alertCreatedAt = Date.parse(existing.created_at);
+  return Number.isFinite(compactedAt) && Number.isFinite(alertCreatedAt) && compactedAt > alertCreatedAt;
+}
+
+async function getLatestCompactions(sessionDbIds: string[]): Promise<Map<string, LatestCompaction>> {
+  if (sessionDbIds.length === 0) return new Map();
+
+  const rows = await query<LatestCompaction>(
+    `SELECT DISTINCT ON (session_id)
+        id::text AS id,
+        session_id::text AS session_id,
+        COALESCE(event_at, created_at)::text AS compacted_at
+      FROM session_compactions
+      WHERE session_id = ANY($1::uuid[])
+      ORDER BY session_id, COALESCE(event_at, created_at) DESC, created_at DESC`,
+    [sessionDbIds]
+  );
+
+  return new Map(rows.map((row) => [row.session_id, row]));
+}
+
 async function tick(): Promise<void> {
   const enabled = await getBooleanSetting('session.context.watch.enabled', true);
   if (!enabled) return;
@@ -114,8 +160,16 @@ async function tick(): Promise<void> {
   }
 
   const liveIds = new Set<string>();
+  const activeSessionIds = new Set<string>();
+  let latestCompactions = new Map<string, LatestCompaction>();
+  try {
+    latestCompactions = await getLatestCompactions(sessions.map((s) => s.id));
+  } catch (err) {
+    log.warn({ err }, 'failed to load latest session compactions');
+  }
 
   for (const s of sessions) {
+    activeSessionIds.add(s.session_id);
     const tokens = s.context_window_tokens ? parseInt(s.context_window_tokens, 10) : null;
     const max = getContextWindowSize(s.model);
     if (!tokens || !max || tokens <= 0) continue;
@@ -123,19 +177,38 @@ async function tick(): Promise<void> {
     const ratio = tokens / max;
     const tier = highestTierCrossed(ratio, tiers);
     const id = notificationId(s.session_id);
+    const latestCompaction = latestCompactions.get(s.id);
+    const latestCompactionId = latestCompaction?.id ?? null;
 
     if (!tier) {
       // Below lowest tier — clear any stale notification (e.g. after compact)
       clearNotification(id);
+      suppressedCompactionBySession.delete(s.session_id);
       continue;
     }
-
-    liveIds.add(id);
 
     // Escalation: if already dismissed at a lower tier, clear so a fresh raise
     // surfaces the new (higher) severity. Dismiss on the same or higher tier
     // stays silent.
     const existing = getNotification(id);
+    if (isNewCompactionForExistingAlert(latestCompaction, existing)) {
+      clearNotification(id);
+      if (latestCompactionId) {
+        suppressedCompactionBySession.set(s.session_id, latestCompactionId);
+      }
+      continue;
+    }
+
+    const suppressedCompactionId = suppressedCompactionBySession.get(s.session_id);
+    if (latestCompactionId && suppressedCompactionId) {
+      if (suppressedCompactionId !== latestCompactionId) {
+        suppressedCompactionBySession.set(s.session_id, latestCompactionId);
+      }
+      continue;
+    }
+
+    liveIds.add(id);
+
     if (existing?.dismissed) {
       const dismissedTier = Number(existing.dismissed_meta?.tier ?? 0);
       if (tier.threshold > dismissedTier) {
@@ -163,6 +236,8 @@ async function tick(): Promise<void> {
         tier: tier.threshold,
         tier_label: tier.label,
         model: s.model,
+        latest_compaction_id: latestCompactionId,
+        latest_compaction_at: latestCompaction?.compacted_at ?? null,
       },
     });
   }
@@ -172,6 +247,12 @@ async function tick(): Promise<void> {
     if (n.kind !== 'session.context') continue;
     if (!liveIds.has(n.id)) {
       clearNotification(n.id);
+    }
+  }
+
+  for (const sessionId of suppressedCompactionBySession.keys()) {
+    if (!activeSessionIds.has(sessionId)) {
+      suppressedCompactionBySession.delete(sessionId);
     }
   }
 }
@@ -189,4 +270,12 @@ export function stopSessionContextWatcher(): void {
     interval = null;
     log.info('session context watcher stopped');
   }
+}
+
+export async function __runSessionContextWatcherTickForTest(): Promise<void> {
+  await tick();
+}
+
+export function __resetSessionContextWatcherStateForTest(): void {
+  suppressedCompactionBySession.clear();
 }

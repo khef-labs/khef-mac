@@ -6,7 +6,13 @@
  * Id-scoped reads/updates/deletes:  /api/kapi/{folders,requests,scripts,environments,runs}/:id
  */
 
-import { FastifyInstance, FastifyPluginAsync, FastifyReply } from 'fastify';
+import {
+  FastifyInstance,
+  FastifyPluginAsync,
+  FastifyReply,
+  FastifyRequest,
+  preHandlerHookHandler,
+} from 'fastify';
 import {
   KapiError,
   createFolder,
@@ -64,6 +70,34 @@ function handleError(err: unknown, reply: FastifyReply): FastifyReply {
     return reply.status(err.statusCode).send({ error: err.message });
   }
   throw err;
+}
+
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Build a preHandler that rejects an id-scoped path param that isn't a UUID
+ * with a clean 400 before the route body (and any DB call) runs. Without this,
+ * a missing/garbage id (e.g. the string "undefined" produced by an MCP client
+ * that dropped its argument) reaches `WHERE id = $1` against a `uuid` column
+ * and Postgres throws a 500 ("invalid input syntax for type uuid").
+ *
+ * Centralized here (rather than inline per handler) so new id-scoped routes
+ * opt in with a single `preHandler: uuidParam('environment id')` line and the
+ * validation can't drift. NOTE: do NOT apply this to collection routes — those
+ * accept a handle OR a UUID.
+ */
+function uuidParam(label = 'id', param = 'id'): preHandlerHookHandler {
+  return (request: FastifyRequest, reply: FastifyReply, done) => {
+    const value = (request.params as Record<string, string>)[param];
+    if (!UUID_RE.test(value)) {
+      reply
+        .status(400)
+        .send({ error: `Invalid ${label}: expected a UUID, got ${JSON.stringify(value)}` });
+      return;
+    }
+    done();
+  };
 }
 
 /**
@@ -226,18 +260,25 @@ const kapiRoutes: FastifyPluginAsync = async (fastify: FastifyInstance) => {
   });
 
   // ---------- Folders (id-scoped) ----------
-  fastify.get<{ Params: { id: string } }>('/folders/:id', async (request, reply) => {
-    try {
-      const folder = await getFolderById(request.params.id);
-      if (!folder) return reply.status(404).send({ error: 'Folder not found' });
-      return { folder };
-    } catch (err) {
-      return handleError(err, reply);
+  const folderIdGuard = { preHandler: uuidParam('folder id') };
+
+  fastify.get<{ Params: { id: string } }>(
+    '/folders/:id',
+    folderIdGuard,
+    async (request, reply) => {
+      try {
+        const folder = await getFolderById(request.params.id);
+        if (!folder) return reply.status(404).send({ error: 'Folder not found' });
+        return { folder };
+      } catch (err) {
+        return handleError(err, reply);
+      }
     }
-  });
+  );
 
   fastify.patch<{ Params: { id: string }; Body: UpdateFolderInput }>(
     '/folders/:id',
+    folderIdGuard,
     async (request, reply) => {
       try {
         const folder = await updateFolder(request.params.id, request.body);
@@ -248,18 +289,23 @@ const kapiRoutes: FastifyPluginAsync = async (fastify: FastifyInstance) => {
     }
   );
 
-  fastify.delete<{ Params: { id: string } }>('/folders/:id', async (request, reply) => {
-    try {
-      await deleteFolder(request.params.id);
-      return reply.status(204).send();
-    } catch (err) {
-      return handleError(err, reply);
+  fastify.delete<{ Params: { id: string } }>(
+    '/folders/:id',
+    folderIdGuard,
+    async (request, reply) => {
+      try {
+        await deleteFolder(request.params.id);
+        return reply.status(204).send();
+      } catch (err) {
+        return handleError(err, reply);
+      }
     }
-  });
+  );
 
   // ---------- Requests (nested under folder) ----------
   fastify.get<{ Params: { id: string } }>(
     '/folders/:id/requests',
+    folderIdGuard,
     async (request, reply) => {
       try {
         const folder = await getFolderById(request.params.id);
@@ -274,7 +320,7 @@ const kapiRoutes: FastifyPluginAsync = async (fastify: FastifyInstance) => {
   fastify.post<{
     Params: { id: string };
     Body: Omit<CreateRequestInput, 'folder_id'>;
-  }>('/folders/:id/requests', async (request, reply) => {
+  }>('/folders/:id/requests', folderIdGuard, async (request, reply) => {
     try {
       const folder = await getFolderById(request.params.id);
       if (!folder) return reply.status(404).send({ error: 'Folder not found' });
@@ -285,18 +331,25 @@ const kapiRoutes: FastifyPluginAsync = async (fastify: FastifyInstance) => {
     }
   });
 
-  fastify.get<{ Params: { id: string } }>('/requests/:id', async (request, reply) => {
-    try {
-      const req = await getRequestById(request.params.id);
-      if (!req) return reply.status(404).send({ error: 'Request not found' });
-      return { request: req };
-    } catch (err) {
-      return handleError(err, reply);
+  const requestIdGuard = { preHandler: uuidParam('request id') };
+
+  fastify.get<{ Params: { id: string } }>(
+    '/requests/:id',
+    requestIdGuard,
+    async (request, reply) => {
+      try {
+        const req = await getRequestById(request.params.id);
+        if (!req) return reply.status(404).send({ error: 'Request not found' });
+        return { request: req };
+      } catch (err) {
+        return handleError(err, reply);
+      }
     }
-  });
+  );
 
   fastify.patch<{ Params: { id: string }; Body: UpdateRequestInput }>(
     '/requests/:id',
+    requestIdGuard,
     async (request, reply) => {
       try {
         const updated = await updateRequest(request.params.id, request.body);
@@ -307,28 +360,39 @@ const kapiRoutes: FastifyPluginAsync = async (fastify: FastifyInstance) => {
     }
   );
 
-  fastify.delete<{ Params: { id: string } }>('/requests/:id', async (request, reply) => {
-    try {
-      await deleteRequest(request.params.id);
-      return reply.status(204).send();
-    } catch (err) {
-      return handleError(err, reply);
+  fastify.delete<{ Params: { id: string } }>(
+    '/requests/:id',
+    requestIdGuard,
+    async (request, reply) => {
+      try {
+        await deleteRequest(request.params.id);
+        return reply.status(204).send();
+      } catch (err) {
+        return handleError(err, reply);
+      }
     }
-  });
+  );
 
   // ---------- Environments (id-scoped) ----------
-  fastify.get<{ Params: { id: string } }>('/environments/:id', async (request, reply) => {
-    try {
-      const env = await getEnvironmentById(request.params.id);
-      if (!env) return reply.status(404).send({ error: 'Environment not found' });
-      return { environment: env };
-    } catch (err) {
-      return handleError(err, reply);
+  const envIdGuard = { preHandler: uuidParam('environment id') };
+
+  fastify.get<{ Params: { id: string } }>(
+    '/environments/:id',
+    envIdGuard,
+    async (request, reply) => {
+      try {
+        const env = await getEnvironmentById(request.params.id);
+        if (!env) return reply.status(404).send({ error: 'Environment not found' });
+        return { environment: env };
+      } catch (err) {
+        return handleError(err, reply);
+      }
     }
-  });
+  );
 
   fastify.patch<{ Params: { id: string }; Body: UpdateEnvironmentInput }>(
     '/environments/:id',
+    envIdGuard,
     async (request, reply) => {
       try {
         const environment = await updateEnvironment(request.params.id, request.body);
@@ -339,17 +403,22 @@ const kapiRoutes: FastifyPluginAsync = async (fastify: FastifyInstance) => {
     }
   );
 
-  fastify.delete<{ Params: { id: string } }>('/environments/:id', async (request, reply) => {
-    try {
-      await deleteEnvironment(request.params.id);
-      return reply.status(204).send();
-    } catch (err) {
-      return handleError(err, reply);
+  fastify.delete<{ Params: { id: string } }>(
+    '/environments/:id',
+    envIdGuard,
+    async (request, reply) => {
+      try {
+        await deleteEnvironment(request.params.id);
+        return reply.status(204).send();
+      } catch (err) {
+        return handleError(err, reply);
+      }
     }
-  });
+  );
 
   fastify.post<{ Params: { id: string } }>(
     '/environments/:id/activate',
+    envIdGuard,
     async (request, reply) => {
       try {
         const environment = await activateEnvironment(request.params.id);
@@ -363,6 +432,7 @@ const kapiRoutes: FastifyPluginAsync = async (fastify: FastifyInstance) => {
   // Env vars
   fastify.get<{ Params: { id: string } }>(
     '/environments/:id/vars',
+    envIdGuard,
     async (request, reply) => {
       try {
         const env = await getEnvironmentById(request.params.id);
@@ -376,6 +446,7 @@ const kapiRoutes: FastifyPluginAsync = async (fastify: FastifyInstance) => {
 
   fastify.post<{ Params: { id: string }; Body: UpsertEnvVarInput }>(
     '/environments/:id/vars',
+    envIdGuard,
     async (request, reply) => {
       try {
         const env = await getEnvironmentById(request.params.id);
@@ -390,6 +461,7 @@ const kapiRoutes: FastifyPluginAsync = async (fastify: FastifyInstance) => {
 
   fastify.delete<{ Params: { id: string; key: string } }>(
     '/environments/:id/vars/:key',
+    envIdGuard,
     async (request, reply) => {
       try {
         await deleteEnvVar(request.params.id, request.params.key);
@@ -403,7 +475,7 @@ const kapiRoutes: FastifyPluginAsync = async (fastify: FastifyInstance) => {
   fastify.patch<{
     Params: { id: string; key: string };
     Body: { new_key: string };
-  }>('/environments/:id/vars/:key/rename', async (request, reply) => {
+  }>('/environments/:id/vars/:key/rename', envIdGuard, async (request, reply) => {
     try {
       const envVar = await renameEnvVar(
         request.params.id,
@@ -419,8 +491,13 @@ const kapiRoutes: FastifyPluginAsync = async (fastify: FastifyInstance) => {
   // ---------- Runner ----------
   fastify.post<{
     Params: { id: string };
-    Body: { allow_insecure_tls?: boolean; max_redirects?: number; timeout_ms?: number };
-  }>('/requests/:id/run', async (request, reply) => {
+    Body: {
+      allow_insecure_tls?: boolean;
+      max_redirects?: number;
+      timeout_ms?: number;
+      environment_id?: string | null;
+    };
+  }>('/requests/:id/run', requestIdGuard, async (request, reply) => {
     // Abort any in-flight upstream call (and sandbox fetches) when the
     // client disconnects. We listen on reply.raw (ServerResponse), not
     // request.raw — request.raw.close fires at normal end-of-request too.
@@ -440,15 +517,19 @@ const kapiRoutes: FastifyPluginAsync = async (fastify: FastifyInstance) => {
     }
   });
 
-  fastify.get<{ Params: { id: string } }>('/runs/:id', async (request, reply) => {
-    try {
-      const run = await getRun(request.params.id);
-      if (!run) return reply.status(404).send({ error: 'Run not found' });
-      return { run };
-    } catch (err) {
-      return handleError(err, reply);
+  fastify.get<{ Params: { id: string } }>(
+    '/runs/:id',
+    { preHandler: uuidParam('run id') },
+    async (request, reply) => {
+      try {
+        const run = await getRun(request.params.id);
+        if (!run) return reply.status(404).send({ error: 'Run not found' });
+        return { run };
+      } catch (err) {
+        return handleError(err, reply);
+      }
     }
-  });
+  );
 };
 
 export default kapiRoutes;

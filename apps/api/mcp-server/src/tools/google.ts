@@ -50,27 +50,6 @@ export const tools: Tool[] = [
       required: ["doc_url", "project_id"],
     },
   },
-  {
-    name: "push_to_google_doc",
-    description:
-      "Push khef memory content back to its linked Google Doc (reverse sync). Replaces the Google Doc body with the memory's current content. The memory must have external-source-id metadata linking it to a Google Doc. Updates the last-synced timestamp on success.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        memory_id: {
-          type: "string",
-          description: "Memory ID (UUID) to push to Google Docs",
-        },
-        mode: {
-          type: "string",
-          enum: ["html", "workspace"],
-          description:
-            "Push mode: 'html' (Drive API media upload, works everywhere) or 'workspace' (Docs API batchUpdate with native formatting). Defaults to google.workspace setting.",
-        },
-      },
-      required: ["memory_id"],
-    },
-  },
 ];
 
 export async function handleTool(
@@ -114,62 +93,6 @@ export async function handleTool(
           {
             type: "text",
             text: formatMemory(result.memory),
-          },
-        ],
-      };
-    }
-
-    case "push_to_google_doc": {
-      const memoryId = args.memory_id as string;
-
-      // Check Google availability first
-      const status = (await client.getGoogleStatus()) as {
-        available: boolean;
-        reason?: string;
-      };
-      if (!status.available) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: `Google integration unavailable: ${status.reason || "gcloud not authenticated"}. Run: gcloud auth login --enable-gdrive-access`,
-            },
-          ],
-          isError: true,
-        };
-      }
-
-      // Get the memory to find its linked Google Doc ID
-      const memory = (await client.getGlobalMemory(memoryId)) as {
-        memory: { id: string; title: string; metadata?: Record<string, string> };
-      };
-
-      const docId =
-        memory.memory.metadata?.["external-source-id"];
-
-      if (!docId) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: "This memory has no linked Google Doc (missing external-source-id metadata). Import it via import_google_doc first.",
-            },
-          ],
-          isError: true,
-        };
-      }
-
-      const result = (await client.pushToGoogleDoc(docId, memoryId, args.mode as string | undefined)) as {
-        success: boolean;
-        doc: { docId: string; title: string; url: string };
-        synced_at: string;
-      };
-
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Pushed to Google Doc: ${result.doc.title}\nURL: ${result.doc.url}\nSynced at: ${result.synced_at}`,
           },
         ],
       };

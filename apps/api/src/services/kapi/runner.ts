@@ -2,18 +2,22 @@
  * kapi request runner.
  *
  * Variable interpolation + pre-script hook + undici fetch with manual redirect
- * handling + test-script hook + insert into kapi.runs. Pre/test scripts run
- * inside an isolated-vm sandbox (see sandbox.ts). Env var writes from scripts
- * are persisted back to the active environment between runs.
+ * handling + post-script and test-script hooks + insert into kapi.runs.
+ * Pre/post/test scripts run inside an isolated-vm sandbox (see sandbox.ts).
+ * Env var writes from scripts are persisted back to the active environment
+ * between runs. Post scripts run after the response and before the test
+ * script — the slot for side effects like extracting a response value into
+ * an env var; test scripts stay the assertion slot.
  */
 
 import { Agent, request as undiciRequest } from 'undici';
 import { query, querySingle } from '../../db/client';
 import { KapiError } from './folders';
-import { resolveEnvValues, upsertEnvVar } from './environments';
-import { getRequestById } from './requests';
+import { resolveEnvValues, writeEnvVarFromScript } from './environments';
+import { getRequestRawById } from './requests';
 import { getFolderById } from './folders';
-import { runPreScript, runTestScript, type TestResult } from './sandbox';
+import { decryptSecretB64, MASK } from './secrets';
+import { runPreScript, runPostScript, runTestScript, type TestResult } from './sandbox';
 import type {
   KapiAuthConfig,
   KapiHttpMethod,
@@ -24,6 +28,22 @@ import type {
 
 const MAX_BODY_CAPTURE = 1_000_000; // 1 MB
 const DEFAULT_TIMEOUT_MS = 30_000;
+
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Guard an id-scoped lookup: reject a missing / malformed id with a clean 400
+ * before it reaches Postgres. Without this, `undefined` (or any non-UUID
+ * string) flows into `WHERE id = $1` against a `uuid` column and surfaces as a
+ * raw 500 ("invalid input syntax for type uuid \"undefined\"").
+ */
+function assertUuid(id: string | undefined | null, label = 'id'): string {
+  if (typeof id !== 'string' || !UUID_RE.test(id)) {
+    throw new KapiError(400, `Invalid ${label}: expected a UUID, got ${JSON.stringify(id)}`);
+  }
+  return id;
+}
 
 const secureAgent = new Agent();
 const insecureAgent = new Agent({ connect: { rejectUnauthorized: false } });
@@ -107,8 +127,12 @@ function buildUrl(
 
 function redactHeaders(headers: KapiKeyValue[]): KapiKeyValue[] {
   return headers.map((h) => {
-    if (SECRET_HEADER_PATTERNS.some((re) => re.test(h.key))) {
-      return { ...h, value: '***redacted***' };
+    // Mask when the header is explicitly flagged secret OR its name looks
+    // sensitive. The is_secret path covers custom names (e.g. X-My-Token) that
+    // no pattern matches, so a decrypted secret never lands in the run record.
+    // Also drop any ciphertext that rode along on the entry.
+    if (h.is_secret || SECRET_HEADER_PATTERNS.some((re) => re.test(h.key))) {
+      return { ...h, value: MASK, secret_ciphertext: undefined };
     }
     return h;
   });
@@ -118,7 +142,7 @@ function redactResponseHeaders(
   headers: Array<[string, string]>
 ): Array<[string, string]> {
   return headers.map(([k, v]) =>
-    SECRET_HEADER_PATTERNS.some((re) => re.test(k)) ? [k, '***redacted***'] : [k, v]
+    SECRET_HEADER_PATTERNS.some((re) => re.test(k)) ? [k, MASK] : [k, v]
   );
 }
 
@@ -129,6 +153,14 @@ interface RunOptions {
   max_redirects?: number;
   /** Override timeout in ms. */
   timeout_ms?: number;
+  /**
+   * Run against a specific environment instead of the collection's active one.
+   * Must belong to the same collection as the request. When omitted, the
+   * collection's `is_active = TRUE` environment is used (the UI-selected env).
+   * This lets a caller probe a non-active env without flipping the global
+   * active-env state.
+   */
+  environment_id?: string | null;
   /**
    * Aborts the upstream undici call and sandbox fetches. Wire this from the
    * Fastify route's request.raw `close` event so client disconnects stop
@@ -146,21 +178,45 @@ export async function runSavedRequest(
   requestId: string,
   options: RunOptions = {}
 ): Promise<RunResult> {
-  const req = await getRequestById(requestId);
+  // Raw fetch: secret header values arrive as ciphertext and must be decrypted
+  // before send. getRequestById would return them blanked.
+  const req = await getRequestRawById(requestId);
   if (!req) throw new KapiError(404, 'Request not found');
   const folder = await getFolderById(req.folder_id);
   if (!folder) throw new KapiError(404, 'Folder not found');
 
-  const activeEnv = await querySingle<{ id: string; collection_id: string }>(
-    `SELECT id, collection_id FROM kapi.environments
-     WHERE collection_id = $1 AND is_active = TRUE
-     LIMIT 1`,
-    [folder.collection_id]
-  );
-  const envVars = activeEnv ? await resolveEnvValues(activeEnv.id) : {};
+  // Resolve which environment to run against. An explicit environment_id
+  // override wins over the collection's active env — validated to belong to
+  // the same collection so a caller can't borrow another collection's vars.
+  let runEnv: { id: string; collection_id: string } | null;
+  if (options.environment_id != null) {
+    assertUuid(options.environment_id, 'environment_id');
+    runEnv = await querySingle<{ id: string; collection_id: string }>(
+      `SELECT id, collection_id FROM kapi.environments WHERE id = $1`,
+      [options.environment_id]
+    );
+    if (!runEnv) throw new KapiError(404, 'Environment not found');
+    if (runEnv.collection_id !== folder.collection_id) {
+      throw new KapiError(
+        400,
+        'environment_id belongs to a different collection than the request'
+      );
+    }
+  } else {
+    runEnv = await querySingle<{ id: string; collection_id: string }>(
+      `SELECT id, collection_id FROM kapi.environments
+       WHERE collection_id = $1 AND is_active = TRUE
+       LIMIT 1`,
+      [folder.collection_id]
+    );
+  }
+  const envVars = runEnv ? await resolveEnvValues(runEnv.id) : {};
 
   const preScript: InlineScript | null = req.pre_script_content
     ? { content: req.pre_script_content, language: req.pre_script_language }
+    : null;
+  const postScript: InlineScript | null = req.post_script_content
+    ? { content: req.post_script_content, language: req.post_script_language }
     : null;
   const testScript: InlineScript | null = req.test_script_content
     ? { content: req.test_script_content, language: req.test_script_language }
@@ -189,11 +245,20 @@ export async function runSavedRequest(
     value: interpolate(q.value ?? '', envVars),
   }));
 
+  // Decrypt secret header values before send. Keep the is_secret flag on the
+  // entry so the stored run record (redactHeaders) masks it — the decrypted
+  // value only ever exists on the wire, never in kapi.runs.resolved_headers.
+  const resolvedHeaders = req.headers.map((h) =>
+    h.is_secret && h.secret_ciphertext
+      ? { ...h, value: decryptSecretB64(h.secret_ciphertext), secret_ciphertext: undefined }
+      : h
+  );
+
   return executeAndRecord({
     collectionId: folder.collection_id,
     requestId: req.id,
     folderId: folder.id,
-    environmentId: activeEnv?.id ?? null,
+    environmentId: runEnv?.id ?? null,
     method: req.method,
     url: interpolate(
       buildUrl(folder.base_url, req.path, interpolatedQueryParams),
@@ -202,7 +267,7 @@ export async function runSavedRequest(
     headers: applyAuth(
       req.auth_override ?? folder.default_auth,
       envVars,
-      req.headers
+      resolvedHeaders
     ).map((h) => ({
       ...h,
       value: interpolate(h.value ?? '', envVars),
@@ -210,6 +275,7 @@ export async function runSavedRequest(
     body: req.body_type === 'none' ? null : interpolate(req.body_content, envVars),
     envValues: envVars,
     preScript,
+    postScript,
     testScript,
     options: resolvedOptions,
   });
@@ -243,6 +309,7 @@ export async function runAdHoc(input: AdHocRunInput): Promise<RunResult> {
     body: input.body ? interpolate(input.body, envVars) : null,
     envValues: envVars,
     preScript: null,
+    postScript: null,
     testScript: null,
     options: input.options ?? {},
   });
@@ -264,6 +331,7 @@ interface ExecuteInput {
   body: string | null;
   envValues: Record<string, string>;
   preScript: InlineScript | null;
+  postScript: InlineScript | null;
   testScript: InlineScript | null;
   options: RunOptions;
 }
@@ -346,6 +414,43 @@ async function executeAndRecord(input: ExecuteInput): Promise<RunResult> {
 
   const elapsedMs = Date.now() - startedAt;
 
+  const responseHeadersObj: Record<string, string> = {};
+  for (const [k, v] of responseHeaders ?? []) responseHeadersObj[k] = v;
+  const sandboxRequest = {
+    method,
+    url,
+    headers: kvArrayToHeadersObject(headers),
+    body,
+  };
+
+  // --- Post script (side effects: extract response values into env vars) ---
+  // Runs after the response and before the test script. Its env snapshot
+  // includes the pre-script's writes so a chained value survives the run.
+  let postScriptLog: string | null = null;
+  let postScriptError: string | null = null;
+  let postScriptEnvWrites: Record<string, string> | null = null;
+
+  if (
+    input.postScript &&
+    input.postScript.language === 'javascript' &&
+    responseStatus !== null
+  ) {
+    const post = await runPostScript(input.postScript.content, {
+      request: sandboxRequest,
+      response: {
+        status: responseStatus,
+        headers: responseHeadersObj,
+        body: responseBody,
+      },
+      env: { ...input.envValues, ...(preScriptEnvWrites ?? {}) },
+      allowInsecureTls: input.options.allow_insecure_tls,
+      signal: input.options.signal,
+    });
+    postScriptEnvWrites = post.env_writes ?? null;
+    postScriptLog = post.log || null;
+    postScriptError = post.error;
+  }
+
   // --- Test script ---
   let testScriptLog: string | null = null;
   let testScriptError: string | null = null;
@@ -357,21 +462,20 @@ async function executeAndRecord(input: ExecuteInput): Promise<RunResult> {
     input.testScript.language === 'javascript' &&
     responseStatus !== null
   ) {
-    const responseHeadersObj: Record<string, string> = {};
-    for (const [k, v] of responseHeaders ?? []) responseHeadersObj[k] = v;
     const test = await runTestScript(input.testScript.content, {
-      request: {
-        method,
-        url,
-        headers: kvArrayToHeadersObject(headers),
-        body,
-      },
+      request: sandboxRequest,
       response: {
         status: responseStatus,
         headers: responseHeadersObj,
         body: responseBody,
       },
-      env: input.envValues,
+      // The test script sees earlier scripts' writes so it can assert on a
+      // value the post script just extracted.
+      env: {
+        ...input.envValues,
+        ...(preScriptEnvWrites ?? {}),
+        ...(postScriptEnvWrites ?? {}),
+      },
       allowInsecureTls: input.options.allow_insecure_tls,
       signal: input.options.signal,
     });
@@ -381,19 +485,19 @@ async function executeAndRecord(input: ExecuteInput): Promise<RunResult> {
     testResults = test.test_results;
   }
 
-  // --- Persist env writes to the active environment (plaintext only) ---
+  // --- Persist env writes to the active environment ---
+  // A script write preserves the var's existing classification: writing to a
+  // key that is already a secret re-encrypts it rather than downgrading it to
+  // plaintext. See writeEnvVarFromScript.
   const mergedEnvWrites: Record<string, string> = {
     ...(preScriptEnvWrites ?? {}),
+    ...(postScriptEnvWrites ?? {}),
     ...(testScriptEnvWrites ?? {}),
   };
   if (input.environmentId && Object.keys(mergedEnvWrites).length > 0) {
     for (const [key, value] of Object.entries(mergedEnvWrites)) {
       try {
-        await upsertEnvVar(input.environmentId, {
-          key,
-          value,
-          is_secret: false,
-        });
+        await writeEnvVarFromScript(input.environmentId, key, value);
       } catch {
         // Swallow — don't fail the run because a script tried to write an
         // invalid key. The error lives in the script log if the caller needs
@@ -411,11 +515,11 @@ async function executeAndRecord(input: ExecuteInput): Promise<RunResult> {
        (collection_id, request_id, folder_id, environment_id,
         resolved_method, resolved_url, resolved_headers, resolved_body,
         response_status, response_headers, response_body, response_time_ms,
-        pre_script_log, test_script_log,
-        pre_script_error, test_script_error,
-        pre_script_env_writes, test_script_env_writes,
+        pre_script_log, post_script_log, test_script_log,
+        pre_script_error, post_script_error, test_script_error,
+        pre_script_env_writes, post_script_env_writes, test_script_env_writes,
         test_results, error)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
      RETURNING *`,
     [
       input.collectionId,
@@ -431,10 +535,13 @@ async function executeAndRecord(input: ExecuteInput): Promise<RunResult> {
       responseBody,
       elapsedMs,
       preScriptLog,
+      postScriptLog,
       testScriptLog,
       preScriptError,
+      postScriptError,
       testScriptError,
       preScriptEnvWrites ? JSON.stringify(preScriptEnvWrites) : null,
+      postScriptEnvWrites ? JSON.stringify(postScriptEnvWrites) : null,
       testScriptEnvWrites ? JSON.stringify(testScriptEnvWrites) : null,
       testResults ? JSON.stringify(testResults) : null,
       topLevelError || null,
@@ -503,5 +610,6 @@ export async function listRuns(
 }
 
 export async function getRun(id: string): Promise<KapiRun | null> {
+  assertUuid(id, 'run id');
   return querySingle<KapiRun>(`SELECT * FROM kapi.runs WHERE id = $1`, [id]);
 }

@@ -10,10 +10,22 @@ export class KhefClient {
     if (options?.body) {
       headers["Content-Type"] = "application/json";
     }
-    const response = await fetch(url, {
-      ...options,
-      headers,
-    });
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        ...options,
+        headers,
+      });
+    } catch (err: any) {
+      // A network-level failure (ECONNREFUSED, DNS, etc.) throws here instead of
+      // returning a response — most commonly the khef API not running on the
+      // configured port. Surface the base URL so the cause is obvious rather than
+      // a bare "fetch failed".
+      throw new Error(
+        `khef API unreachable at ${this.baseUrl} (${err?.cause?.code || err?.message || "connection failed"}). ` +
+        `Is the API running, and is KHEF_API_URL pointing at the right port?`
+      );
+    }
 
     if (!response.ok) {
       const error = await response.text();
@@ -654,6 +666,27 @@ export class KhefClient {
     });
   }
 
+  async getSessionIdentity(name: string) {
+    return this.request(`/api/session-identities/${encodeURIComponent(name)}`);
+  }
+
+  async getSessionIdentityBySession(sessionId: string) {
+    return this.request(`/api/session-identities/by-session/${encodeURIComponent(sessionId)}`);
+  }
+
+  async assumeSessionIdentity(
+    name: string,
+    options: { sessionId: string; confirmActivePrevious?: boolean }
+  ) {
+    return this.request(`/api/session-identities/${encodeURIComponent(name)}/assume`, {
+      method: 'POST',
+      body: JSON.stringify({
+        session_id: options.sessionId,
+        confirm_active_previous: options.confirmActivePrevious === true,
+      }),
+    });
+  }
+
   /**
    * Look up the most-recent session that holds a given nickname. Returns
    * `{ session }` or `{ session: null }` when no session matches. Used by the
@@ -1168,12 +1201,13 @@ export class KhefClient {
   // Session embedding methods
   async syncSessionEmbeddings(
     assistantHandle: string,
-    options?: { projectDir?: string; sessionId?: string; force?: boolean }
+    options?: { projectDir?: string; sessionId?: string; force?: boolean; includeSummaries?: boolean }
   ) {
     const params = new URLSearchParams();
     if (options?.projectDir) params.set('projectDir', options.projectDir);
     if (options?.sessionId) params.set('sessionId', options.sessionId);
     if (options?.force) params.set('force', 'true');
+    if (options?.includeSummaries) params.set('include_summaries', 'true');
     const qs = params.toString() ? `?${params}` : '';
     return this.request(`/api/assistants/${assistantHandle}/sessions/sync-embeddings${qs}`, {
       method: 'POST',
@@ -1189,7 +1223,7 @@ export class KhefClient {
 
   async searchSessions(
     query: string,
-    options?: { assistantHandle?: string; projectDir?: string; sessionId?: string; excludeSessionId?: string; limit?: number; includeThinking?: boolean; includeToolCalls?: boolean; mode?: 'keyword' | 'semantic' | 'fulltext' }
+    options?: { assistantHandle?: string; projectDir?: string; sessionId?: string; sessionName?: string; excludeSessionId?: string; limit?: number; includeThinking?: boolean; includeToolCalls?: boolean; mode?: 'keyword' | 'semantic' | 'fulltext'; target?: 'transcript' | 'summaries' | 'compactions' | 'all' }
   ) {
     // Fulltext mode uses PostgreSQL-based session search
     if (options?.mode === 'fulltext') {
@@ -1198,6 +1232,7 @@ export class KhefClient {
       if (options?.assistantHandle) params.set('assistant', options.assistantHandle);
       if (options?.projectDir) params.set('project', options.projectDir);
       if (options?.sessionId) params.set('session_id', options.sessionId);
+      if (options?.sessionName) params.set('session_name', options.sessionName);
       if (options?.excludeSessionId) params.set('exclude_session_id', options.excludeSessionId);
       if (options?.limit) params.set('limit', String(options.limit));
       return this.request(`/api/sessions/search?${params}`);
@@ -1208,11 +1243,13 @@ export class KhefClient {
     params.set('q', query);
     if (options?.projectDir) params.set('projectDir', options.projectDir);
     if (options?.sessionId) params.set('sessionId', options.sessionId);
+    if (options?.sessionName) params.set('sessionName', options.sessionName);
     if (options?.excludeSessionId) params.set('excludeSessionId', options.excludeSessionId);
     if (options?.limit) params.set('limit', String(options.limit));
     if (options?.includeThinking === false) params.set('includeThinking', 'false');
     if (options?.includeToolCalls === true) params.set('includeToolCalls', 'true');
     if (options?.mode) params.set('mode', options.mode);
+    if (options?.target) params.set('target', options.target);
     const handle = options?.assistantHandle || 'claude-code';
     return this.request(`/api/assistants/${handle}/sessions/search?${params}`);
   }
@@ -1761,6 +1798,18 @@ export class KhefClient {
     return this.request(`/api/dbx/saved-queries${params}`);
   }
 
+  async listSavedQueryFolders(connectionId?: string) {
+    const params = connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : '';
+    return this.request(`/api/dbx/saved-query-folders${params}`);
+  }
+
+  async createSavedQueryFolder(input: { connection_id: string; name: string; sort_order?: number }) {
+    return this.request('/api/dbx/saved-query-folders', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  }
+
   async getSavedQuery(id: string, sessionId?: string) {
     const params = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : '';
     return this.request(`/api/dbx/saved-queries/${id}${params}`);
@@ -1776,6 +1825,7 @@ export class KhefClient {
     is_shared?: boolean;
     is_readonly?: boolean;
     owner_session_id?: string;
+    folder_id?: string | null;
     params?: Array<{
       name: string;
       value_type?: 'text' | 'number' | 'bool' | 'enum';
@@ -1800,6 +1850,7 @@ export class KhefClient {
     schema_scope?: string;
     is_shared?: boolean;
     is_readonly?: boolean;
+    folder_id?: string | null;
     params?: Array<{
       name: string;
       value_type?: 'text' | 'number' | 'bool' | 'enum';
@@ -2236,12 +2287,6 @@ export class KhefClient {
     return this.request('/api/google/status');
   }
 
-  async pushToGoogleDoc(docId: string, memoryId: string, mode?: string) {
-    return this.request(`/api/google/docs/${encodeURIComponent(docId)}/push`, {
-      method: 'POST',
-      body: JSON.stringify({ memory_id: memoryId, mode }),
-    });
-  }
 
   async importGoogleDoc(
     docId: string,
@@ -2419,7 +2464,12 @@ export class KhefClient {
       name: string;
       method: string;
       path?: string;
-      headers?: Array<{ key: string; value: string; enabled?: boolean }>;
+      headers?: Array<{
+        key: string;
+        value: string;
+        enabled?: boolean;
+        is_secret?: boolean;
+      }>;
       query_params?: Array<{ key: string; value: string; enabled?: boolean }>;
       body_type?: string;
       body_content?: string;
@@ -2452,6 +2502,7 @@ export class KhefClient {
   async runKapiRequest(
     requestId: string,
     options?: {
+      environment_id?: string;
       allow_insecure_tls?: boolean;
       timeout_ms?: number;
     }

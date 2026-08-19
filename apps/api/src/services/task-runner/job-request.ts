@@ -20,7 +20,9 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { query, querySingle } from '../../db/client';
 import { executeJob, hasPoolCapacity } from '../kdag-executor';
+import { getStringSetting } from '../settings';
 import { logger } from '../../lib/logger';
+import { getSessionIdentityScopeForSession } from '../session-identities';
 
 const log = logger.child({ component: 'kdag-job-request' });
 
@@ -236,6 +238,9 @@ async function prepareJob(body: KdagJobRequestBody): Promise<PreparedJob> {
       throw new KdagJobRequestError(404, 'Session not found');
     }
 
+    const identityScope = await getSessionIdentityScopeForSession(session.id);
+    const identityMemberIds = identityScope?.members.map((member) => member.session_db_id) ?? [session.id];
+
     const existingRun = await querySingle<{ id: string; status: string }>(
       `SELECT jr.id, jr.status FROM kdag.job_runs jr
        JOIN kdag.jobs j ON j.id = jr.job_id
@@ -245,14 +250,14 @@ async function prepareJob(body: KdagJobRequestBody): Promise<PreparedJob> {
        WHERE jt.key = 'session_summary'
          AND it.key = 'transcript'
          AND ji.ref_type = 'session'
-         AND ji.ref_id = $1
+         AND ji.ref_id = ANY($1::uuid[])
          AND jr.status IN ('pending', 'running')
        LIMIT 1`,
-      [session.id]
+      [identityMemberIds]
     );
     if (existingRun) {
       throw new KdagJobRequestError(409,
-        `A ${existingRun.status} summary run already exists for this session`,
+        `A ${existingRun.status} summary run already exists for this ${identityScope ? 'session identity' : 'session'}`,
         { run_id: existingRun.id }
       );
     }
@@ -274,57 +279,123 @@ async function prepareJob(body: KdagJobRequestBody): Promise<PreparedJob> {
         throw new KdagJobRequestError(400, 'snapshot_ids must contain at least 2 ids');
       }
 
-      let snapshots: Array<{ id: string; content: string; assistant_handle: string | null; created_at: string; chunk_count: number | null }>;
+      let snapshots: Array<{
+        id: string;
+        content: string;
+        assistant_handle: string | null;
+        created_at: string;
+        chunk_count: number | null;
+        source_session_id: string;
+        source_session_file_uuid: string;
+      }>;
 
       if (useExplicit) {
-        snapshots = await query<{ id: string; content: string; assistant_handle: string | null; created_at: string; chunk_count: number | null }>(
-          `SELECT sss.id, sss.content, a.handle as assistant_handle, sss.created_at, sss.chunk_count
-           FROM session_summary_snapshots sss
-           LEFT JOIN kdag.job_runs jr ON jr.id = sss.job_run_id
-           LEFT JOIN kdag.jobs j ON j.id = jr.job_id
-           LEFT JOIN assistants a ON a.id = j.assistant_id
-           WHERE sss.id = ANY($1::uuid[])
-             AND sss.session_id = $2
-             AND sss.trashed_at IS NULL
-           ORDER BY sss.created_at ASC`,
-          [explicitIds, session.id]
-        );
+        snapshots = identityScope
+          ? await query<typeof snapshots[number]>(
+              `SELECT sss.id,
+                      sss.content,
+                      a.handle as assistant_handle,
+                      sss.created_at,
+                      sss.chunk_count,
+                      COALESCE(sss.source_session_id, sss.session_id)::text AS source_session_id,
+                      src.session_id AS source_session_file_uuid
+                 FROM session_summary_snapshots sss
+                 JOIN sessions src ON src.id = COALESCE(sss.source_session_id, sss.session_id)
+                 LEFT JOIN kdag.job_runs jr ON jr.id = sss.job_run_id
+                 LEFT JOIN kdag.jobs j ON j.id = jr.job_id
+                 LEFT JOIN assistants a ON a.id = j.assistant_id
+                WHERE sss.id = ANY($1::uuid[])
+                  AND (sss.identity_id = $2 OR (sss.identity_id IS NULL AND sss.session_id = ANY($3::uuid[])))
+                  AND sss.trashed_at IS NULL
+                ORDER BY sss.created_at ASC`,
+              [explicitIds, identityScope.identity.id, identityMemberIds]
+            )
+          : await query<typeof snapshots[number]>(
+              `SELECT sss.id,
+                      sss.content,
+                      a.handle as assistant_handle,
+                      sss.created_at,
+                      sss.chunk_count,
+                      COALESCE(sss.source_session_id, sss.session_id)::text AS source_session_id,
+                      src.session_id AS source_session_file_uuid
+                 FROM session_summary_snapshots sss
+                 JOIN sessions src ON src.id = COALESCE(sss.source_session_id, sss.session_id)
+                 LEFT JOIN kdag.job_runs jr ON jr.id = sss.job_run_id
+                 LEFT JOIN kdag.jobs j ON j.id = jr.job_id
+                 LEFT JOIN assistants a ON a.id = j.assistant_id
+                WHERE sss.id = ANY($1::uuid[])
+                  AND sss.session_id = $2
+                  AND sss.trashed_at IS NULL
+                ORDER BY sss.created_at ASC`,
+              [explicitIds, session.id]
+            );
 
         if (snapshots.length !== explicitIds!.length) {
           // Surface the missing ids so the client can correct its selection
-          // (UI should keep them in sync, but stale state happens).
+          // (UI should keep them in sync, but stale state happens). In identity
+          // scope, "foreign" means outside the named identity's member set.
           const returned = new Set(snapshots.map(s => s.id));
           const missing = explicitIds!.filter(id => !returned.has(id));
           throw new KdagJobRequestError(400,
-            `One or more snapshot_ids are invalid for this session (missing, trashed, or foreign): ${missing.join(', ')}`
+            `One or more snapshot_ids are invalid for this ${identityScope ? 'session identity' : 'session'} (missing, trashed, or foreign): ${missing.join(', ')}`
           );
         }
       } else {
-        snapshots = await query<{ id: string; content: string; assistant_handle: string | null; created_at: string; chunk_count: number | null }>(
-          `SELECT sss.id, sss.content, a.handle as assistant_handle, sss.created_at, sss.chunk_count
-           FROM session_summary_snapshots sss
-           LEFT JOIN kdag.job_runs jr ON jr.id = sss.job_run_id
-           LEFT JOIN kdag.jobs j ON j.id = jr.job_id
-           LEFT JOIN assistants a ON a.id = j.assistant_id
-           WHERE sss.session_id = $1
-             AND sss.trashed_at IS NULL
-           ORDER BY sss.created_at ASC`,
-          [session.id]
-        );
+        snapshots = identityScope
+          ? await query<typeof snapshots[number]>(
+              `SELECT sss.id,
+                      sss.content,
+                      a.handle as assistant_handle,
+                      sss.created_at,
+                      sss.chunk_count,
+                      COALESCE(sss.source_session_id, sss.session_id)::text AS source_session_id,
+                      src.session_id AS source_session_file_uuid
+                 FROM session_summary_snapshots sss
+                 JOIN sessions src ON src.id = COALESCE(sss.source_session_id, sss.session_id)
+                 LEFT JOIN kdag.job_runs jr ON jr.id = sss.job_run_id
+                 LEFT JOIN kdag.jobs j ON j.id = jr.job_id
+                 LEFT JOIN assistants a ON a.id = j.assistant_id
+                WHERE (sss.identity_id = $1 OR (sss.identity_id IS NULL AND sss.session_id = ANY($2::uuid[])))
+                  AND sss.trashed_at IS NULL
+                ORDER BY sss.created_at ASC`,
+              [identityScope.identity.id, identityMemberIds]
+            )
+          : await query<typeof snapshots[number]>(
+              `SELECT sss.id,
+                      sss.content,
+                      a.handle as assistant_handle,
+                      sss.created_at,
+                      sss.chunk_count,
+                      COALESCE(sss.source_session_id, sss.session_id)::text AS source_session_id,
+                      src.session_id AS source_session_file_uuid
+                 FROM session_summary_snapshots sss
+                 JOIN sessions src ON src.id = COALESCE(sss.source_session_id, sss.session_id)
+                 LEFT JOIN kdag.job_runs jr ON jr.id = sss.job_run_id
+                 LEFT JOIN kdag.jobs j ON j.id = jr.job_id
+                 LEFT JOIN assistants a ON a.id = j.assistant_id
+                WHERE sss.session_id = $1
+                  AND sss.trashed_at IS NULL
+                ORDER BY sss.created_at ASC`,
+              [session.id]
+            );
       }
 
       const compactions = useExplicit
         ? []
-        : await query<{ chunk_index: number; content: string }>(
-            `SELECT chunk_index, content
-               FROM session_chunks
-               WHERE session_id = $1
+        : await query<{ chunk_index: number; content: string; source_session_id: string; source_session_file_uuid: string }>(
+            `SELECT sc.chunk_index,
+                    sc.content,
+                    sc.session_id::text AS source_session_id,
+                    s.session_id AS source_session_file_uuid
+               FROM session_chunks sc
+               JOIN sessions s ON s.id = sc.session_id
+               WHERE sc.session_id = ANY($1::uuid[])
                  AND (
-                   content LIKE 'User: This session is being continued%'
-                   OR content LIKE '%[Tool: context_compaction]%'
+                   sc.content LIKE 'User: This session is being continued%'
+                   OR sc.content LIKE '%[Tool: context_compaction]%'
                  )
-               ORDER BY chunk_index ASC`,
-            [session.id]
+               ORDER BY s.created_at ASC, sc.chunk_index ASC`,
+            [identityScope ? identityMemberIds : [session.id]]
           );
 
       if (snapshots.length + compactions.length < 2) {
@@ -334,19 +405,20 @@ async function prepareJob(body: KdagJobRequestBody): Promise<PreparedJob> {
       const snapshotParts = snapshots.map((snap, i) => {
         const date = new Date(snap.created_at).toISOString();
         const who = snap.assistant_handle || 'unknown';
-        return `## Summary Snapshot ${i + 1} (${who}, ${date})\n\n${snap.content}`;
+        return `## Summary Snapshot ${i + 1} (${who}, ${date}, source ${snap.source_session_file_uuid})\n\n${snap.content}`;
       });
 
       const compactionParts = compactions.map((comp, i) => {
-        return `## Compaction ${i + 1} (chunk ${comp.chunk_index})\n\n${comp.content}`;
+        return `## Compaction ${i + 1} (source ${comp.source_session_file_uuid}, chunk ${comp.chunk_index})\n\n${comp.content}`;
       });
 
       const joined = [...compactionParts, ...snapshotParts].join('\n\n---\n\n');
 
-      const sessionLabel = session.name || session.session_id;
+      const sessionLabel = identityScope?.identity.name || session.name || session.session_id;
       const metaLines: string[] = [];
       if (session.nickname) metaLines.push(`Session Nickname: ${session.nickname}`);
-      metaLines.push(`Session: ${sessionLabel}`);
+      metaLines.push(`${identityScope ? 'Session Identity' : 'Session'}: ${sessionLabel}`);
+      if (identityScope) metaLines.push(`Current Physical Session ID: ${session.session_id}`);
       metaLines.push(`Summary snapshot count: ${snapshots.length}`);
       metaLines.push(`Compaction count: ${compactions.length}`);
       if (useExplicit) metaLines.push('Selection: explicit (compactions excluded)');
@@ -392,11 +464,31 @@ async function prepareJob(body: KdagJobRequestBody): Promise<PreparedJob> {
         (acc, s) => (s.chunk_count !== null && s.chunk_count > acc ? s.chunk_count : acc),
         0
       );
+      const maxCurrentHolderSnapshotBoundary = snapshots.reduce(
+        (acc, s) => (
+          s.source_session_id === session.id &&
+          s.chunk_count !== null &&
+          s.chunk_count > acc
+            ? s.chunk_count
+            : acc
+        ),
+        0
+      );
       const maxCompactionBoundary = compactions.reduce(
         (acc, c) => (c.chunk_index + 1 > acc ? c.chunk_index + 1 : acc),
         0
       );
-      const consolidateBoundary = Math.max(maxSnapshotBoundary, maxCompactionBoundary);
+      const maxCurrentHolderCompactionBoundary = compactions.reduce(
+        (acc, c) => (
+          c.source_session_id === session.id && c.chunk_index + 1 > acc
+            ? c.chunk_index + 1
+            : acc
+        ),
+        0
+      );
+      const consolidateBoundary = identityScope
+        ? Math.max(maxCurrentHolderSnapshotBoundary, maxCurrentHolderCompactionBoundary)
+        : Math.max(maxSnapshotBoundary, maxCompactionBoundary);
       inputs.push({
         typeKey: 'summary_input_chunk_count',
         content: String(consolidateBoundary),
@@ -408,18 +500,48 @@ async function prepareJob(body: KdagJobRequestBody): Promise<PreparedJob> {
       let existingSummary: string | null = null;
       let chunkOffset = 0;
       if (isIncremental) {
-        const summaryRow = await querySingle<{ content: string; chunk_count: number | null }>(
-          `SELECT sss.content, sss.chunk_count
-           FROM session_summaries ss
-           JOIN session_summary_snapshots sss ON sss.id = ss.current_snapshot_id
-           WHERE ss.session_id = $1`,
-          [session.id]
-        );
+        let summaryRow: { content: string; chunk_count: number | null; source_session_id: string | null } | null = null;
+        if (identityScope) {
+          summaryRow = await querySingle<{ content: string; chunk_count: number | null; source_session_id: string | null }>(
+            `SELECT sss.content,
+                    sss.chunk_count,
+                    COALESCE(sss.source_session_id, sss.session_id) AS source_session_id
+               FROM session_identity_summaries sis
+               JOIN session_summary_snapshots sss ON sss.id = sis.current_snapshot_id
+              WHERE sis.identity_id = $1
+                AND sss.trashed_at IS NULL`,
+            [identityScope.identity.id]
+          );
+          if (!summaryRow) {
+            summaryRow = await querySingle<{ content: string; chunk_count: number | null; source_session_id: string | null }>(
+              `SELECT sss.content,
+                      sss.chunk_count,
+                      COALESCE(sss.source_session_id, sss.session_id) AS source_session_id
+                 FROM session_summaries ss
+                 JOIN session_summary_snapshots sss ON sss.id = ss.current_snapshot_id
+                WHERE ss.session_id = ANY($1::uuid[])
+                  AND sss.trashed_at IS NULL
+                ORDER BY ss.updated_at DESC
+                LIMIT 1`,
+              [identityMemberIds]
+            );
+          }
+        } else {
+          summaryRow = await querySingle<{ content: string; chunk_count: number | null; source_session_id: string | null }>(
+            `SELECT sss.content,
+                    sss.chunk_count,
+                    COALESCE(sss.source_session_id, sss.session_id) AS source_session_id
+             FROM session_summaries ss
+             JOIN session_summary_snapshots sss ON sss.id = ss.current_snapshot_id
+             WHERE ss.session_id = $1`,
+            [session.id]
+          );
+        }
         if (!summaryRow) {
           throw new KdagJobRequestError(400, 'No existing summary to update. Use full mode.');
         }
         existingSummary = summaryRow.content;
-        if (summaryRow.chunk_count !== null) {
+        if (summaryRow.chunk_count !== null && summaryRow.source_session_id === session.id) {
           chunkOffset = summaryRow.chunk_count;
         }
       }
@@ -692,6 +814,40 @@ export async function createKdagJobFromRequest(
  *
  * Throws KdagJobRequestError(429) if the queue itself is full (>20 entries).
  */
+/**
+ * Resolve the model a run should use when the request carries none.
+ *
+ * Summary work (job type `session_summary`, or the `consolidate-session-summaries`
+ * definition) falls back to the `summary.defaultModel` setting so the summary
+ * model is configurable independently of the claude CLI's own default
+ * (summary-default-model-setting). The fallback applies only when the job's
+ * assistant is claude-code — passing a claude model id to codex/gemini would
+ * break those runs. Blank setting or non-summary job → undefined (the CLI
+ * resolves its own default, today's behavior).
+ *
+ * Precedence at every call site: explicit request model → this fallback → CLI
+ * default. Resolved BEFORE the kdag.job_runs insert so queued runs inherit it
+ * from job_runs.model like any explicit model.
+ */
+export async function resolveSummaryModelFallback(jobId: string): Promise<string | undefined> {
+  const row = await querySingle<{ job_type_key: string; definition_key: string | null; assistant_handle: string | null }>(
+    `SELECT jt.key AS job_type_key, jd.key AS definition_key, a.handle AS assistant_handle
+     FROM kdag.jobs j
+     JOIN kdag.job_types jt ON jt.id = j.job_type_id
+     LEFT JOIN kdag.job_definitions jd ON jd.id = j.definition_id
+     LEFT JOIN assistants a ON a.id = j.assistant_id
+     WHERE j.id = $1`,
+    [jobId]
+  );
+  if (!row) return undefined;
+  const isSummaryJob =
+    row.job_type_key === 'session_summary' || row.definition_key === 'consolidate-session-summaries';
+  if (!isSummaryJob) return undefined;
+  if (row.assistant_handle && row.assistant_handle !== 'claude-code') return undefined;
+  const configured = (await getStringSetting('summary.defaultModel', '')).trim();
+  return configured || undefined;
+}
+
 export async function createAndRunKdagJobFromRequest(
   body: KdagJobRequestBody,
   opts: RunOptions = {},
@@ -707,6 +863,9 @@ export async function createAndRunKdagJobFromRequest(
 }> {
   const shouldQueue = opts.queue !== false;
   const created = await createKdagJobFromRequest(body, launchContext, notifyTarget);
+
+  // Explicit request model wins; summary jobs fall back to summary.defaultModel.
+  const model = body.model || (await resolveSummaryModelFallback(created.jobId)) || null;
 
   if (!hasPoolCapacity()) {
     if (!shouldQueue) {
@@ -725,7 +884,7 @@ export async function createAndRunKdagJobFromRequest(
       `INSERT INTO kdag.job_runs (job_id, status, model, cli_flags)
        VALUES ($1, 'queued', $2, $3)
        RETURNING id`,
-      [created.jobId, body.model || null, body.cli_flags ? JSON.stringify(body.cli_flags) : null]
+      [created.jobId, model, body.cli_flags ? JSON.stringify(body.cli_flags) : null]
     );
     await query(
       `INSERT INTO kdag.job_queue (job_id, run_id, step_timeout_ms, batch_delay_ms, is_retry)
@@ -747,11 +906,11 @@ export async function createAndRunKdagJobFromRequest(
     `INSERT INTO kdag.job_runs (job_id, status, model, cli_flags)
      VALUES ($1, 'pending', $2, $3)
      RETURNING id`,
-    [created.jobId, body.model || null, body.cli_flags ? JSON.stringify(body.cli_flags) : null]
+    [created.jobId, model, body.cli_flags ? JSON.stringify(body.cli_flags) : null]
   );
 
   executeJob(created.jobId, {
-    model: body.model,
+    model: model || undefined,
     cliFlags: body.cli_flags,
     stepTimeoutMs: opts.stepTimeoutMs,
     batchDelayMs: opts.batchDelayMs,

@@ -871,12 +871,13 @@ export function bulkDeleteSessions(
     sessionIds?: string[];
     overrideBasePath?: string;
   }
-): { deleted: number; freed_bytes: number } {
+): { deleted: number; freed_bytes: number; deleted_ids: string[] } {
   const basePath = getSessionsBasePath(handle, options.overrideBasePath);
-  if (!basePath) return { deleted: 0, freed_bytes: 0 };
+  if (!basePath) return { deleted: 0, freed_bytes: 0, deleted_ids: [] };
 
   let deleted = 0;
   let freedBytes = 0;
+  const deletedIds: string[] = [];
 
   // Determine which project directories to scan
   let projectDirs: string[];
@@ -890,7 +891,7 @@ export function bulkDeleteSessions(
         .filter(e => e.isDirectory())
         .map(e => e.name);
     } catch {
-      return { deleted: 0, freed_bytes: 0 };
+      return { deleted: 0, freed_bytes: 0, deleted_ids: [] };
     }
   }
 
@@ -929,6 +930,7 @@ export function bulkDeleteSessions(
         if (result) {
           deleted++;
           freedBytes += result.freed_bytes;
+          deletedIds.push(sessionId);
         }
       } catch {
         // Skip files that fail to delete
@@ -936,5 +938,5 @@ export function bulkDeleteSessions(
     }
   }
 
-  return { deleted, freed_bytes: freedBytes };
+  return { deleted, freed_bytes: freedBytes, deleted_ids: deletedIds };
 }

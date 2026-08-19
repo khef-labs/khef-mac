@@ -18,13 +18,15 @@ function formatDate(dateStr: string | undefined): string {
 export function formatSessionSearchResults(data: any, args: Record<string, unknown>): string {
   const lines: string[] = [];
   const mode = (args.mode as string) || 'semantic';
+  const target = (args.target as string) || 'transcript';
   const query = args.q as string || '';
 
   // Handle different response shapes (fulltext vs vector modes)
   const results = data.results || data.sessions || [];
   const total = data.pagination?.total_count ?? data.total ?? results.length;
 
-  lines.push(`# Session Search: "${query}" (mode: ${mode}, ${results.length} results, ${total} total)`);
+  const targetPart = target !== 'transcript' ? `, target: ${target}` : '';
+  lines.push(`# Session Search: "${query}" (mode: ${mode}${targetPart}, ${results.length} results, ${total} total)`);
   lines.push('');
 
   if (results.length === 0) {
@@ -38,14 +40,22 @@ export function formatSessionSearchResults(data: any, args: Record<string, unkno
     const project = r.project_handle || r.project_dir || r.project || '';
     const date = formatDate(r.date || r.session_date || r.created_at);
     const sessionId = r.session_id || r.id || '';
+    const docTag = r.doc_type && r.doc_type !== 'session' ? ` {${r.doc_type}}` : '';
 
     const projectTag = project ? `[${project}]` : '';
     const datePart = date ? ` ${date}` : '';
 
-    lines.push(`${i + 1}. ${projectTag}${datePart}${score}`);
+    lines.push(`${i + 1}. ${projectTag}${datePart}${docTag}${score}`);
 
     if (sessionId) {
-      lines.push(`   Session: ${sessionId}`);
+      const nickPart = r.nickname ? ` (${r.nickname})` : '';
+      lines.push(`   Session: ${sessionId}${nickPart}`);
+    }
+    if (r.snapshot_id) {
+      lines.push(`   Snapshot: ${r.snapshot_id}`);
+    }
+    if (r.compaction_id) {
+      lines.push(`   Compaction: ${r.compaction_id}`);
     }
 
     // Summary or content excerpt
@@ -67,7 +77,11 @@ export function formatSessionSearchResults(data: any, args: Record<string, unkno
   }
 
   lines.push('');
-  lines.push('Tip: Use get_session_by_id(session_id) to get full session details.');
+  if (target === 'summaries') {
+    lines.push('Tip: Use get_session_summary(session_uuid) for the full summary, or get_session_by_id(session_id) for session details.');
+  } else {
+    lines.push('Tip: Use get_session_by_id(session_id) to get full session details.');
+  }
 
   return lines.join('\n').trimEnd();
 }

@@ -12,6 +12,7 @@ import {
   KdagJobRequestBody,
   KdagJobRequestError,
   createKdagJobFromRequest,
+  resolveSummaryModelFallback,
 } from '../services/task-runner/job-request';
 
 const log = logger.child({ component: 'kdag-jobs' });
@@ -122,6 +123,11 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
       await query('UPDATE kdag.jobs SET assistant_id = $1 WHERE id = $2', [assistant.id, id]);
     }
 
+    // Explicit request model wins; summary jobs fall back to summary.defaultModel.
+    // Resolved after the assistant switch so the claude-code-only guard sees the
+    // assistant that will actually run.
+    const model = body.model || (await resolveSummaryModelFallback(id)) || null;
+
     if (!hasPoolCapacity()) {
       if (!shouldQueue) {
         return reply.status(409).send({ error: 'Worker pool is full' });
@@ -139,7 +145,7 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
         `INSERT INTO kdag.job_runs (job_id, status, model, cli_flags)
          VALUES ($1, 'queued', $2, $3)
          RETURNING id`,
-        [id, body.model || null, body.cli_flags ? JSON.stringify(body.cli_flags) : null]
+        [id, model, body.cli_flags ? JSON.stringify(body.cli_flags) : null]
       );
       // Insert into persistent queue
       await query(
@@ -157,7 +163,7 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
     }
 
     // Start execution in the background — don't await
-    executeJob(id, { model: body.model, cliFlags: body.cli_flags, stepTimeoutMs: body.step_timeout_ms, batchDelayMs: body.batch_delay_ms }).catch(err => {
+    executeJob(id, { model: model || undefined, cliFlags: body.cli_flags, stepTimeoutMs: body.step_timeout_ms, batchDelayMs: body.batch_delay_ms }).catch(err => {
       log.error({ jobId: id, err: err.message }, 'Unhandled job execution error');
     });
 
@@ -649,6 +655,9 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
       await query('UPDATE kdag.jobs SET assistant_id = $1 WHERE id = $2', [assistant.id, id]);
     }
 
+    // Explicit request model wins; summary jobs fall back to summary.defaultModel.
+    const model = body.model || (await resolveSummaryModelFallback(id)) || null;
+
     if (!hasPoolCapacity()) {
       if (!shouldQueue) {
         return reply.status(409).send({ error: 'Worker pool is full' });
@@ -666,7 +675,7 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
         `INSERT INTO kdag.job_runs (job_id, status, model)
          VALUES ($1, 'queued', $2)
          RETURNING id`,
-        [id, body.model || null]
+        [id, model]
       );
       // Insert into persistent queue
       await query(
@@ -684,7 +693,7 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
     }
 
     // Start retry in the background
-    retryJobRun(id, failedRun.id, { model: body.model, stepTimeoutMs: body.step_timeout_ms, batchDelayMs: body.batch_delay_ms }).catch(err => {
+    retryJobRun(id, failedRun.id, { model: model || undefined, stepTimeoutMs: body.step_timeout_ms, batchDelayMs: body.batch_delay_ms }).catch(err => {
       log.error({ jobId: id, runId: failedRun.id, err: err.message }, 'Unhandled job retry error');
     });
 
@@ -754,6 +763,9 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
       );
     }
 
+    // Explicit request model wins; summary jobs fall back to summary.defaultModel.
+    const model = body.model || (await resolveSummaryModelFallback(id)) || null;
+
     if (!hasPoolCapacity()) {
       if (!shouldQueue) {
         return reply.status(409).send({ error: 'Worker pool is full' });
@@ -769,7 +781,7 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
         `INSERT INTO kdag.job_runs (job_id, status, model)
          VALUES ($1, 'queued', $2)
          RETURNING id`,
-        [id, body.model || null]
+        [id, model]
       );
       await query(
         `INSERT INTO kdag.job_queue (job_id, run_id, step_timeout_ms, batch_delay_ms, from_step, from_batch)
@@ -786,7 +798,7 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
     }
 
     // Start rerun in the background
-    rerunJobFromStep(id, body.from_step, { model: body.model, stepTimeoutMs: body.step_timeout_ms, batchDelayMs: body.batch_delay_ms, fromBatch: body.from_batch }).catch(err => {
+    rerunJobFromStep(id, body.from_step, { model: model || undefined, stepTimeoutMs: body.step_timeout_ms, batchDelayMs: body.batch_delay_ms, fromBatch: body.from_batch }).catch(err => {
       log.error({ jobId: id, fromStep: body.from_step, err: err.message }, 'Unhandled job rerun error');
     });
 

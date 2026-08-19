@@ -1,5 +1,10 @@
 import { describe, it, expect } from 'vitest';
-import { parseGoogleDocId, parseGoogleDocTabId } from '../../src/services/google';
+import {
+  parseGoogleDocId,
+  parseGoogleDocTabId,
+  capAnchorText,
+  ANCHOR_TEXT_MAX_LEN,
+} from '../../src/services/google';
 
 describe('google-doc-url', () => {
   describe('parseGoogleDocId', () => {
@@ -66,6 +71,26 @@ describe('google-doc-url', () => {
       expect(
         parseGoogleDocTabId('https://docs.google.com/document/d/abc/edit?tab=foo')
       ).toBeNull();
+    });
+  });
+
+  describe('capAnchorText', () => {
+    it('leaves text at or under the column width untouched', () => {
+      const short = 'a short quote';
+      expect(capAnchorText(short)).toBe(short);
+    });
+
+    it('keeps text exactly at the limit intact', () => {
+      const exact = 'x'.repeat(ANCHOR_TEXT_MAX_LEN);
+      expect(capAnchorText(exact)).toHaveLength(ANCHOR_TEXT_MAX_LEN);
+      expect(capAnchorText(exact)).toBe(exact);
+    });
+
+    it('truncates an over-long quote to the column width', () => {
+      const long = 'y'.repeat(ANCHOR_TEXT_MAX_LEN + 250);
+      const capped = capAnchorText(long);
+      expect(capped).toHaveLength(ANCHOR_TEXT_MAX_LEN);
+      expect(capped).toBe('y'.repeat(ANCHOR_TEXT_MAX_LEN));
     });
   });
 });

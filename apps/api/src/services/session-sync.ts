@@ -6,16 +6,29 @@
 
 import { workerLogger } from '../lib/logger';
 import * as fs from 'fs';
+import { createHash } from 'crypto';
 
 const log = workerLogger.child({ component: 'session-sync' });
 import * as path from 'path';
 import * as os from 'os';
 import * as readline from 'readline';
 import pool, { query, querySingle } from '../db/client';
+import { reconcileSessionDocsInBackground } from './summary-embeddings';
+
+/** md5 of a UTF-8 string, matching Postgres `md5(content)` for chunk diffing. */
+function md5(content: string): string {
+  return createHash('md5').update(content, 'utf8').digest('hex');
+}
 
 const CHUNK_TARGET_SIZE = 2000; // Target characters per chunk
 const CHUNK_MIN_SIZE = 500;    // Don't create tiny trailing chunks
 const BATCH_SIZE = 20;         // Max sessions to process per sync cycle
+// Periodic self-heal for incremental (tail) syncing: every time a session file
+// crosses a multiple of this many bytes, do a full re-parse instead of a tail
+// parse so any accumulated drift in the persisted offsets is corrected. 512 KB
+// balances "rare enough to keep the O(tail) win" against "frequent enough to
+// bound drift" without needing a separate sync-counter column (DBG-002 Phase 2).
+const SELF_HEAL_BYTES = 512 * 1024;
 
 // Tools whose results we want preserved in session chunks (most results are stripped for size).
 const WHITELISTED_TOOL_RESULTS = new Set<string>([
@@ -85,13 +98,13 @@ export interface SessionSyncResult {
   chunks_created: number;
 }
 
-interface ParsedMessage {
+export interface ParsedMessage {
   role: 'user' | 'assistant';
   content: string;
   timestamp?: Date;
 }
 
-interface UsageStats {
+export interface UsageStats {
   model: string | null;
   totalInputTokens: number;
   totalOutputTokens: number;
@@ -100,7 +113,7 @@ interface UsageStats {
   contextWindowTokens: number; // last turn's context fill (input + cache_creation + cache_read)
 }
 
-interface ParsedSession {
+export interface ParsedSession {
   sessionId: string;
   name?: string;
   summary?: string;
@@ -111,6 +124,85 @@ interface ParsedSession {
   fileSize: number;
   filePath: string;
   usage: UsageStats;
+}
+
+/**
+ * Prior state carried into a resumable (tail) parse so the parse can begin at a
+ * byte offset instead of offset 0 and still produce output identical to a full
+ * parse. Empty for a full parse.
+ *
+ * - `messageCountBefore` / prior usage totals: the state accumulated before the
+ *   tail's starting record, as stored on the sessions row at the last sync.
+ * - `toolUseIdToName`: the tool_use id → name map from before the tail, so a
+ *   whitelisted tool_result in the tail can resolve a tool_use that appeared
+ *   earlier. When resuming from chunk_boundary_offset the tool_use is usually in
+ *   the re-read span, but the caller still passes the prior map and applies a
+ *   fallback guard if any whitelisted tool_result can't be resolved.
+ */
+export interface ResumeState {
+  messageCountBefore: number;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  totalCacheCreationTokens: number;
+  totalCacheReadTokens: number;
+  contextWindowTokens: number;
+  model: string | null;
+  startedAt?: Date;
+  endedAt?: Date;
+  summary?: string;
+}
+
+/**
+ * Options controlling a resumable parse.
+ * - `startByte`: byte offset to begin reading (0 = whole file).
+ * - `usageFromByte`: only accumulate usage token deltas from records whose start
+ *   offset is at or past this. The span [startByte, usageFromByte) is re-read for
+ *   chunk CONTENT only — its usage was already counted into the stored totals at
+ *   the previous sync, so counting it again would double-count the trailing chunk.
+ * - `prior`: prior accumulated state (see ResumeState).
+ */
+export interface ParseOptions {
+  startByte?: number;
+  usageFromByte?: number;
+  prior?: ResumeState;
+}
+
+/**
+ * A parse result plus per-message byte offsets. `messageOffsets[i]` is the byte
+ * start of the JSONL record that produced `messages[i]` — used to compute the
+ * next chunk_boundary_offset for tail syncing. On a resumed parse, `messages`
+ * already includes the prior message-count baseline as a numeric offset (the
+ * first `prior.messageCountBefore` entries are NOT re-materialized; only tail
+ * messages are present, with their real offsets).
+ */
+export interface ParsedSessionWithOffsets extends ParsedSession {
+  /** Byte start offset of each message in `messages` (same length/order). */
+  messageOffsets: number[];
+  /** Total messages in the whole file (prior baseline + tail), for the sessions row. */
+  totalMessageCount: number;
+  /** True if a whitelisted tool_result referenced a tool_use not seen in this parse span. */
+  unresolvedWhitelistedResult: boolean;
+  /**
+   * Byte offset just past the last SUCCESSFULLY-PARSED record. Persisted as
+   * synced_bytes instead of stat.size at parse start: if the file was caught
+   * mid-append, its final partial record fails JSON.parse and is excluded here,
+   * so the recorded watermark lands on a clean record boundary. That makes the
+   * next tail parse's usage gate exact — the completed record re-appears wholly
+   * past this watermark and is counted then, with no under- or over-count.
+   */
+  lastConsumedOffset: number;
+}
+
+function emptyResumeState(): ResumeState {
+  return {
+    messageCountBefore: 0,
+    totalInputTokens: 0,
+    totalOutputTokens: 0,
+    totalCacheCreationTokens: 0,
+    totalCacheReadTokens: 0,
+    contextWindowTokens: 0,
+    model: null,
+  };
 }
 
 interface SessionChunk {
@@ -128,6 +220,75 @@ interface SessionChunk {
 }
 
 // ── Parsing ─────────────────────────────────────────────────────────
+
+/**
+ * One JSONL record read from a file, with its exact byte position. `startOffset`
+ * is the absolute byte offset of the record's first byte; `endOffset` is the
+ * offset just past its terminating newline (i.e. the start of the next record).
+ * Byte offsets — not character offsets — so multi-byte UTF-8 content stays exact
+ * and the offsets can be persisted and seeked to.
+ */
+interface JsonlRecord {
+  text: string;
+  startOffset: number;
+  endOffset: number;
+}
+
+/**
+ * Read newline-delimited JSON records from `filePath` starting at byte offset
+ * `startByte`, yielding each record with its byte range. Splits on the raw `\n`
+ * byte (0x0A) over Buffers so byte offsets are exact regardless of UTF-8 width.
+ *
+ * A trailing fragment with no terminating newline IS yielded (a complete JSONL
+ * file's last record has no trailing newline). Correctness is enforced by the
+ * caller's `JSON.parse` — an incomplete record still being written fails to parse
+ * and is skipped. Its `endOffset` is EOF, which equals the `synced_bytes` the
+ * caller records; once more is appended the record gains its newline and re-parses
+ * cleanly from the chunk_boundary_offset on the next sync.
+ *
+ * `startByte` is assumed to sit on a record boundary (offset 0, or a persisted
+ * chunk_boundary_offset produced by this same reader). The caller falls back to
+ * a full parse if a record at that offset fails to JSON.parse.
+ */
+async function* readJsonlRecords(
+  filePath: string,
+  startByte: number
+): AsyncGenerator<JsonlRecord> {
+  const stream = fs.createReadStream(filePath, { start: startByte });
+  const NL = 0x0a;
+  let carry: Buffer = Buffer.alloc(0);
+  let cursor = startByte; // absolute byte offset of carry[0]
+
+  for await (const rawChunk of stream) {
+    const chunk = rawChunk as Buffer;
+    let buf = carry.length ? Buffer.concat([carry, chunk]) : chunk;
+    let searchFrom = 0;
+    let nl: number;
+    while ((nl = buf.indexOf(NL, searchFrom)) !== -1) {
+      const lineBuf = buf.subarray(searchFrom, nl);
+      const recStart = cursor + searchFrom;
+      const recEnd = cursor + nl + 1; // past the newline
+      const text = lineBuf.toString('utf-8');
+      if (text.trim()) {
+        yield { text, startOffset: recStart, endOffset: recEnd };
+      }
+      searchFrom = nl + 1;
+    }
+    // Keep the unterminated remainder for the next chunk.
+    carry = buf.subarray(searchFrom);
+    cursor += searchFrom;
+  }
+
+  // Yield the final unterminated record (a complete JSONL file ends without a
+  // trailing newline). endOffset is EOF. If this record is actually incomplete
+  // (mid-append), JSON.parse in the caller rejects it and it is skipped.
+  if (carry.length) {
+    const text = carry.toString('utf-8');
+    if (text.trim()) {
+      yield { text, startOffset: cursor, endOffset: cursor + carry.length };
+    }
+  }
+}
 
 /**
  * Extract session ID from filename.
@@ -159,31 +320,55 @@ function extractSessionId(filename: string, structure: 'project' | 'date'): { se
 
 /**
  * Parse a Claude Code session file.
+ *
+ * Resumable: with `opts.startByte` the parse begins at a byte offset instead of
+ * offset 0, carrying `opts.prior` state so the result is identical to a full
+ * parse of the whole file (the crux of DBG-002 Phase 2's incremental sync). With
+ * no options it parses the whole file exactly as before. `opts.usageFromByte`
+ * gates token accumulation so records re-read only for chunk content (already
+ * counted at the last sync) don't double-count.
  */
-export async function parseClaudeSession(filePath: string): Promise<ParsedSession> {
+export async function parseClaudeSession(
+  filePath: string,
+  opts: ParseOptions = {}
+): Promise<ParsedSessionWithOffsets> {
   const stat = fs.statSync(filePath);
-  const stream = fs.createReadStream(filePath, { encoding: 'utf-8' });
-  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+  const startByte = opts.startByte ?? 0;
+  const usageFromByte = opts.usageFromByte ?? 0;
+  const prior = opts.prior ?? emptyResumeState();
 
   const messages: ParsedMessage[] = [];
-  let summary: string | undefined;
-  let startedAt: Date | undefined;
-  let endedAt: Date | undefined;
+  const messageOffsets: number[] = [];
+  let summary: string | undefined = prior.summary;
+  let startedAt: Date | undefined = prior.startedAt;
+  let endedAt: Date | undefined = prior.endedAt;
   const modelCounts = new Map<string, number>();
-  let totalInputTokens = 0;
-  let totalOutputTokens = 0;
-  let totalCacheCreationTokens = 0;
-  let totalCacheReadTokens = 0;
-  let lastContextWindowTokens = 0;
-  // Track tool_use id -> tool name across the whole session so we can look up
-  // the originating tool when a tool_result block appears on a later user message.
+  // Seed usage totals from prior so a tail parse adds its deltas on top.
+  let totalInputTokens = prior.totalInputTokens;
+  let totalOutputTokens = prior.totalOutputTokens;
+  let totalCacheCreationTokens = prior.totalCacheCreationTokens;
+  let totalCacheReadTokens = prior.totalCacheReadTokens;
+  let lastContextWindowTokens = prior.contextWindowTokens;
+  // Track tool_use id -> tool name so a tool_result can look up its originating
+  // tool. On a tail parse this starts empty and is populated from the re-read
+  // span; a whitelisted tool_result whose tool_use predates the span flips
+  // `unresolvedWhitelistedResult`, telling the caller to fall back to a full parse.
   const toolUseIdToName = new Map<string, string>();
+  let unresolvedWhitelistedResult = false;
+  // endOffset of the last record that parsed cleanly — the persisted watermark.
+  let lastConsumedOffset = startByte;
 
-  for await (const line of rl) {
-    if (!line.trim()) continue;
-
+  for await (const rec of readJsonlRecords(filePath, startByte)) {
+    // Gate on endOffset, not startOffset: if a prior sync recorded synced_bytes
+    // mid-record (file caught during an append), the now-completed record starts
+    // BEFORE that watermark but ends past it — endOffset > usageFromByte counts it
+    // exactly once, while records already fully counted end at/before the watermark.
+    const accrueUsage = rec.endOffset > usageFromByte;
     try {
-      const entry = JSON.parse(line);
+      const entry = JSON.parse(rec.text);
+      // Only advance the watermark on a clean parse, so a trailing partial record
+      // (mid-append) leaves synced_bytes on the last good boundary.
+      lastConsumedOffset = rec.endOffset;
 
       // Track timestamps
       if (entry.timestamp) {
@@ -204,8 +389,10 @@ export async function parseClaudeSession(filePath: string): Promise<ParsedSessio
       const message = entry.message;
       if (!message?.content) continue;
 
-      // Track usage from assistant messages
-      if (entry.type === 'assistant' && message.usage) {
+      // Track usage from assistant messages. Gated on accrueUsage so records in
+      // the [startByte, usageFromByte) content-only span (already summed into the
+      // stored totals last sync) don't get counted twice.
+      if (accrueUsage && entry.type === 'assistant' && message.usage) {
         const u = message.usage;
         totalInputTokens += (u.input_tokens || 0);
         totalOutputTokens += (u.output_tokens || 0);
@@ -272,7 +459,13 @@ export async function parseClaudeSession(filePath: string): Promise<ParsedSessio
           // Preserve tool results for whitelisted tools (e.g., live message reads).
           if (block.type === 'tool_result' && block.tool_use_id) {
             const toolName = toolUseIdToName.get(block.tool_use_id);
-            if (toolName && WHITELISTED_TOOL_RESULTS.has(toolName)) {
+            if (toolName === undefined) {
+              // tool_use for this result was not in the parsed span. On a full
+              // parse this can't happen for a real pair; on a tail parse it means
+              // the tool_use predates startByte — we can't tell if it was
+              // whitelisted, so flag for a full-parse fallback to be safe.
+              if (startByte > 0) unresolvedWhitelistedResult = true;
+            } else if (WHITELISTED_TOOL_RESULTS.has(toolName)) {
               const resultText = extractToolResultText(block.content);
               if (resultText) {
                 textParts.push(`[Tool Result: ${toolName}] ${resultText}`);
@@ -289,6 +482,7 @@ export async function parseClaudeSession(filePath: string): Promise<ParsedSessio
           content,
           timestamp: entry.timestamp ? new Date(entry.timestamp) : undefined,
         });
+        messageOffsets.push(rec.startOffset);
       }
     } catch {
       // Skip unparseable lines
@@ -298,7 +492,8 @@ export async function parseClaudeSession(filePath: string): Promise<ParsedSessio
   const filename = path.basename(filePath);
   const { sessionId } = extractSessionId(filename, 'project');
 
-  // Determine primary model (most frequent)
+  // Determine primary model (most frequent). On a tail parse, fold in the prior
+  // model so a tail with no assistant turns keeps the established model.
   let primaryModel: string | null = null;
   let maxCount = 0;
   for (const [model, count] of modelCounts) {
@@ -307,6 +502,7 @@ export async function parseClaudeSession(filePath: string): Promise<ParsedSessio
       maxCount = count;
     }
   }
+  if (primaryModel === null) primaryModel = prior.model;
 
   return {
     sessionId,
@@ -324,6 +520,10 @@ export async function parseClaudeSession(filePath: string): Promise<ParsedSessio
       totalCacheReadTokens,
       contextWindowTokens: lastContextWindowTokens,
     },
+    messageOffsets,
+    totalMessageCount: prior.messageCountBefore + messages.length,
+    unresolvedWhitelistedResult,
+    lastConsumedOffset,
   };
 }
 
@@ -333,6 +533,60 @@ export interface CodexSessionMeta {
   startedAt: Date | null;
   filePath: string;
   mtime: Date;
+}
+
+/**
+ * Read the Claude Code agent-view marker from a session JSONL, if present.
+ *
+ * Claude Code v2.1's agent view (the `claude agents` grid / background sessions)
+ * writes an `{"type":"agent-name","agentName":"..."}` record near the top of the
+ * transcript — and every switch/dispatch in that grid spawns a NEW session_id +
+ * new file carrying the same agentName. These are not terminal-attached
+ * interactive sessions; auto-nicknaming each one produces a churn of throwaway
+ * nicknames (torie → gerda → sue → …) for what the user experiences as one task.
+ *
+ * Returns the agentName when the marker is found in the head-of-file window,
+ * else null (a normal interactive session). Scans only a head-of-file window so
+ * this is cheap to call at nickname-assignment time.
+ *
+ * The marker's position is not fixed: CC writes it as early as line 2 (grid
+ * dispatch) or as deep as ~line 29 (sessions with a longer metadata preamble),
+ * interleaved after the first message. The default 40-line window covers the
+ * observed spread with margin while staying a cheap head read.
+ */
+export async function readClaudeAgentName(
+  filePath: string,
+  opts?: { maxLines?: number }
+): Promise<string | null> {
+  const maxLines = opts?.maxLines ?? 40;
+
+  let stream: fs.ReadStream;
+  try {
+    stream = fs.createReadStream(filePath, { encoding: 'utf-8' });
+  } catch {
+    return null; // file gone / unreadable — treat as non-agent
+  }
+  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+
+  let scanned = 0;
+  try {
+    for await (const line of rl) {
+      if (scanned++ >= maxLines) break;
+      if (!line.trim()) continue;
+      try {
+        const entry = JSON.parse(line);
+        if (entry?.type === 'agent-name' && typeof entry.agentName === 'string' && entry.agentName.trim()) {
+          return entry.agentName.trim();
+        }
+      } catch {
+        // Malformed JSON line — skip and keep scanning the head window
+      }
+    }
+  } finally {
+    rl.close();
+    stream.destroy();
+  }
+  return null;
 }
 
 /**
@@ -384,23 +638,34 @@ export async function readCodexSessionMeta(
 /**
  * Parse a Codex CLI session file.
  */
-export async function parseCodexSession(filePath: string): Promise<ParsedSession> {
+export async function parseCodexSession(
+  filePath: string,
+  opts: ParseOptions = {}
+): Promise<ParsedSessionWithOffsets> {
   const stat = fs.statSync(filePath);
-  const stream = fs.createReadStream(filePath, { encoding: 'utf-8' });
-  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+  const startByte = opts.startByte ?? 0;
+  const usageFromByte = opts.usageFromByte ?? 0;
+  const prior = opts.prior ?? emptyResumeState();
 
   const messages: ParsedMessage[] = [];
+  const messageOffsets: number[] = [];
   let sessionIdFromMeta: string | undefined;
   let projectPath: string | undefined;
-  let startedAt: Date | undefined;
-  let endedAt: Date | undefined;
+  let startedAt: Date | undefined = prior.startedAt;
+  let endedAt: Date | undefined = prior.endedAt;
   const modelCounts = new Map<string, number>();
-  let totalInputTokens = 0;
-  let totalOutputTokens = 0;
-  let totalCacheCreationTokens = 0;
-  let totalCacheReadTokens = 0;
-  let lastContextWindowTokens = 0;
+  let totalInputTokens = prior.totalInputTokens;
+  let totalOutputTokens = prior.totalOutputTokens;
+  let totalCacheCreationTokens = prior.totalCacheCreationTokens;
+  let totalCacheReadTokens = prior.totalCacheReadTokens;
+  let lastContextWindowTokens = prior.contextWindowTokens;
   const toolUseIdToName = new Map<string, string>();
+  let unresolvedWhitelistedResult = false;
+  // Byte offset of the record currently being processed, so addMessage can stamp
+  // each message's origin for the tail-sync chunk_boundary_offset computation.
+  let currentOffset = 0;
+  // endOffset of the last cleanly-parsed record — the persisted synced_bytes.
+  let lastConsumedOffset = startByte;
 
   const addMessage = (role: 'user' | 'assistant', content: string, timestamp?: string) => {
     const trimmed = content.trim();
@@ -412,6 +677,7 @@ export async function parseCodexSession(filePath: string): Promise<ParsedSession
       content: trimmed,
       timestamp: timestamp ? new Date(timestamp) : undefined,
     });
+    messageOffsets.push(currentOffset);
   };
 
   const extractCodexContent = (content: unknown): string => {
@@ -464,11 +730,15 @@ export async function parseCodexSession(filePath: string): Promise<ParsedSession
     }
   };
 
-  for await (const line of rl) {
-    if (!line.trim()) continue;
+  for await (const rec of readJsonlRecords(filePath, startByte)) {
+    currentOffset = rec.startOffset;
+    // Gate on endOffset (see the Claude parser) so a record whose prior sync was
+    // caught mid-append is counted exactly once on the sync that completes it.
+    const accrueUsage = rec.endOffset > usageFromByte;
 
     try {
-      const entry = JSON.parse(line);
+      const entry = JSON.parse(rec.text);
+      lastConsumedOffset = rec.endOffset;
 
       // Track timestamps
       if (entry.timestamp) {
@@ -526,10 +796,13 @@ export async function parseCodexSession(filePath: string): Promise<ParsedSession
         }
 
         if (payload.type === 'function_call_output' || payload.type === 'custom_tool_call_output') {
-          const toolName = typeof payload.call_id === 'string'
-            ? toolUseIdToName.get(payload.call_id)
-            : undefined;
-          if (toolName && WHITELISTED_TOOL_RESULTS.has(toolName)) {
+          const hasCallId = typeof payload.call_id === 'string';
+          const toolName = hasCallId ? toolUseIdToName.get(payload.call_id) : undefined;
+          if (hasCallId && toolName === undefined && startByte > 0) {
+            // The originating call predates the tail span — can't tell if it was
+            // whitelisted. Flag for a full-parse fallback so chunk content matches.
+            unresolvedWhitelistedResult = true;
+          } else if (toolName && WHITELISTED_TOOL_RESULTS.has(toolName)) {
             const resultText = extractToolResultText(payload.output);
             if (resultText) {
               addMessage('user', `[Tool Result: ${toolName}] ${resultText}`, entry.timestamp);
@@ -542,7 +815,10 @@ export async function parseCodexSession(filePath: string): Promise<ParsedSession
       }
 
       if (entry.type === 'event_msg' && entry.payload?.type === 'token_count') {
-        trackTokenUsage(entry.payload.info);
+        // token_count carries cumulative totals. On a tail parse, apply only
+        // snapshots past usageFromByte — an older snapshot in the content-only
+        // re-read span would regress the stored totals below their true value.
+        if (accrueUsage) trackTokenUsage(entry.payload.info);
         continue;
       }
 
@@ -556,8 +832,10 @@ export async function parseCodexSession(filePath: string): Promise<ParsedSession
         const role = entry.role as 'user' | 'assistant';
         if (!['user', 'assistant'].includes(role)) continue;
 
-        // Track usage from assistant messages
-        if (role === 'assistant' && entry.usage) {
+        // Track usage from assistant messages (legacy per-turn additive format).
+        // Gated so a re-read record already summed at the last sync isn't counted
+        // twice.
+        if (accrueUsage && role === 'assistant' && entry.usage) {
           const u = entry.usage;
           totalInputTokens += (u.input_tokens || 0);
           totalOutputTokens += (u.output_tokens || 0);
@@ -599,7 +877,9 @@ export async function parseCodexSession(filePath: string): Promise<ParsedSession
             }
             if (c.type === 'tool_result' && c.tool_use_id) {
               const toolName = toolUseIdToName.get(c.tool_use_id);
-              if (toolName && WHITELISTED_TOOL_RESULTS.has(toolName)) {
+              if (toolName === undefined) {
+                if (startByte > 0) unresolvedWhitelistedResult = true;
+              } else if (WHITELISTED_TOOL_RESULTS.has(toolName)) {
                 const resultText = extractToolResultText(c.content);
                 if (resultText) {
                   parts.push(`[Tool Result: ${toolName}] ${resultText}`);
@@ -622,7 +902,8 @@ export async function parseCodexSession(filePath: string): Promise<ParsedSession
   const filename = path.basename(filePath);
   const { sessionId, name } = extractSessionId(filename, 'date');
 
-  // Determine primary model (most frequent)
+  // Determine primary model (most frequent); fold in prior model for a tail
+  // parse with no new model-bearing records.
   let primaryModel: string | null = null;
   let maxCount = 0;
   for (const [model, count] of modelCounts) {
@@ -631,6 +912,7 @@ export async function parseCodexSession(filePath: string): Promise<ParsedSession
       maxCount = count;
     }
   }
+  if (primaryModel === null) primaryModel = prior.model;
 
   return {
     sessionId: sessionIdFromMeta ?? sessionId,
@@ -649,6 +931,10 @@ export async function parseCodexSession(filePath: string): Promise<ParsedSession
       totalCacheReadTokens,
       contextWindowTokens: lastContextWindowTokens,
     },
+    messageOffsets,
+    totalMessageCount: prior.messageCountBefore + messages.length,
+    unresolvedWhitelistedResult,
+    lastConsumedOffset,
   };
 }
 
@@ -745,6 +1031,136 @@ export function chunkMessages(messages: ParsedMessage[]): SessionChunk[] {
   return chunks;
 }
 
+/**
+ * The chunk write plan handed to upsertSession: the chunks to reconcile (with
+ * GLOBAL chunk_index values), the index below which stored chunks are left
+ * untouched, the total message count for the session row, and the byte offsets
+ * to persist for the next tail sync.
+ */
+export interface ChunkPlan {
+  chunks: SessionChunk[];
+  /** Stored chunks with chunk_index < this are prefix-stable and never touched. */
+  tailStartIndex: number;
+  /** Total messages across the whole file (prior baseline + this parse). */
+  totalMessageCount: number;
+  /** File size at this sync — persisted as synced_bytes. */
+  syncedBytes: number;
+  /** Byte offset of the first message of the trailing chunk — persisted for the next tail parse. NULL if unknown. */
+  chunkBoundaryOffset: number | null;
+}
+
+/**
+ * Byte offset of the first message of the LAST chunk in `chunks`, given the
+ * per-message byte offsets. This becomes the next sync's chunk_boundary_offset:
+ * the tail parse seeks here to rebuild the trailing (still-growable) chunk plus
+ * whatever was appended after it. `messageOffsets[i]` is the byte start of
+ * message i (0-based over the messages that produced `chunks`, in order).
+ *
+ * `chunks[k].messageCount` sums to the message count; walking those counts finds
+ * the first message index of the last chunk. Returns null when offsets are
+ * unavailable (a plain ParsedSession with no offsets) — the caller then leaves
+ * the boundary NULL, forcing a full parse next time (safe, just not incremental).
+ */
+export function chunkBoundaryOffset(
+  chunks: SessionChunk[],
+  messageOffsets: number[] | undefined
+): number | null {
+  if (!messageOffsets || chunks.length === 0) return null;
+  let firstMsgOfLast = 0;
+  for (let k = 0; k < chunks.length - 1; k++) {
+    firstMsgOfLast += chunks[k].messageCount;
+  }
+  if (firstMsgOfLast >= messageOffsets.length) return null;
+  return messageOffsets[firstMsgOfLast];
+}
+
+/**
+ * Build a full-parse chunk plan: chunk every message from index 0, boundary at
+ * the last chunk. Used when a session is new or a tail parse isn't eligible.
+ */
+export function buildFullChunkPlan(parsed: ParsedSession): ChunkPlan {
+  const chunks = chunkMessages(parsed.messages);
+  const withOffsets = parsed as Partial<ParsedSessionWithOffsets>;
+  // Watermark at the last cleanly-parsed record, not stat.size — see
+  // ParsedSessionWithOffsets.lastConsumedOffset. Fall back to fileSize for a
+  // plain ParsedSession (no reader offsets, e.g. the diff-upsert unit tests).
+  const syncedBytes = withOffsets.lastConsumedOffset ?? parsed.fileSize;
+  return {
+    chunks,
+    tailStartIndex: 0,
+    totalMessageCount: parsed.messages.length,
+    syncedBytes,
+    chunkBoundaryOffset: chunkBoundaryOffset(chunks, withOffsets.messageOffsets),
+  };
+}
+
+/**
+ * Build a tail chunk plan: `tailParsed.messages` are the messages from
+ * chunk_boundary_offset onward (the trailing stored chunk plus new appends).
+ * Re-chunk them locally, then rebase the local indices by `tailStartIndex` so
+ * they line up with the stored global indices. Everything below tailStartIndex
+ * is prefix-stable and omitted from the plan.
+ */
+export function buildTailChunkPlan(
+  tailParsed: ParsedSessionWithOffsets,
+  tailStartIndex: number,
+  priorMessageCount: number
+): ChunkPlan {
+  const local = chunkMessages(tailParsed.messages);
+  const rebased = local.map((c) => ({ ...c, chunkIndex: c.chunkIndex + tailStartIndex }));
+  return {
+    chunks: rebased,
+    tailStartIndex,
+    totalMessageCount: priorMessageCount + tailParsed.messages.length,
+    // Watermark at the last cleanly-parsed record (mid-append safe), not stat.size.
+    syncedBytes: tailParsed.lastConsumedOffset,
+    chunkBoundaryOffset: chunkBoundaryOffset(rebased, tailParsed.messageOffsets),
+  };
+}
+
+/**
+ * Compute the minimal set of chunk writes needed to turn the currently-stored
+ * chunks (keyed by chunk_index → md5 hash of content) into `newChunks`.
+ *
+ * Pure and side-effect free so the append/shrink/mid-edit cases can be unit
+ * tested without a database. For a plain append this returns just the trailing
+ * (previously-partial) chunk plus the brand-new ones, instead of the whole
+ * session — the crux of the DBG-002 hot-path fix.
+ *
+ * `existingHashes` maps chunk_index to the md5 of that row's content, exactly
+ * as `md5(content)` returns in Postgres. `hashOf` must produce the same digest
+ * for a given string (callers pass a Node crypto md5). Returns the indices to
+ * upsert (hash differs or index absent) and the indices to delete (stored rows
+ * whose chunk_index is not in the new set — the shrink/merge case).
+ *
+ * Index-set based (not `idx >= count`) so it works for both a full plan (new
+ * indices 0..N-1) and a tail plan (new indices tailStartIndex..tailStartIndex+M-1
+ * with `existingHashes` scoped to that same range). In the full case the two are
+ * equivalent; the set form is what makes tail rebasing correct.
+ */
+export function diffSessionChunks(
+  newChunks: SessionChunk[],
+  existingHashes: Map<number, string>,
+  hashOf: (content: string) => string
+): { upsertIndices: number[]; deleteIndices: number[] } {
+  const upsertIndices: number[] = [];
+  const newIndexSet = new Set<number>();
+  for (const chunk of newChunks) {
+    newIndexSet.add(chunk.chunkIndex);
+    const prior = existingHashes.get(chunk.chunkIndex);
+    if (prior === undefined || prior !== hashOf(chunk.content)) {
+      upsertIndices.push(chunk.chunkIndex);
+    }
+  }
+
+  const deleteIndices: number[] = [];
+  for (const idx of existingHashes.keys()) {
+    if (!newIndexSet.has(idx)) deleteIndices.push(idx);
+  }
+
+  return { upsertIndices, deleteIndices };
+}
+
 interface DetectedCompaction {
   chunkIndex: number;
   kind: 'continuation' | 'context_compaction';
@@ -791,18 +1207,81 @@ async function getAssistantId(handle: string): Promise<string | null> {
 }
 
 /**
- * Get existing session by assistant and session ID.
+ * Existing-session row used to decide full vs. tail sync and to seed the resume
+ * state for a tail parse. The offset/token columns are read as strings by pg and
+ * coerced here.
+ */
+interface ExistingSession {
+  id: string;
+  file_size: number;
+  synced_bytes: number | null;
+  chunk_boundary_offset: number | null;
+  message_count: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_cache_creation_tokens: number;
+  total_cache_read_tokens: number;
+  context_window_tokens: number;
+  model: string | null;
+  started_at: Date | null;
+  ended_at: Date | null;
+  summary: string | null;
+}
+
+function toInt(v: string | number | null | undefined): number {
+  if (v === null || v === undefined) return 0;
+  const n = typeof v === 'number' ? v : parseInt(v, 10);
+  return Number.isFinite(n) ? n : 0;
+}
+
+/**
+ * Get existing session by assistant and session ID, including the fields needed
+ * to seed an incremental (tail) parse.
  */
 async function getExistingSession(
   assistantId: string,
   sessionId: string
-): Promise<{ id: string; file_size: number } | null> {
-  const result = await querySingle<{ id: string; file_size: string }>(
-    'SELECT id, file_size FROM sessions WHERE assistant_id = $1 AND session_id = $2',
+): Promise<ExistingSession | null> {
+  const result = await querySingle<{
+    id: string;
+    file_size: string;
+    synced_bytes: string | null;
+    chunk_boundary_offset: string | null;
+    message_count: string;
+    total_input_tokens: string;
+    total_output_tokens: string;
+    total_cache_creation_tokens: string;
+    total_cache_read_tokens: string;
+    context_window_tokens: string;
+    model: string | null;
+    started_at: Date | null;
+    ended_at: Date | null;
+    summary: string | null;
+  }>(
+    `SELECT id, file_size, synced_bytes, chunk_boundary_offset, message_count,
+            total_input_tokens, total_output_tokens, total_cache_creation_tokens,
+            total_cache_read_tokens, context_window_tokens, model,
+            started_at, ended_at, summary
+       FROM sessions WHERE assistant_id = $1 AND session_id = $2`,
     [assistantId, sessionId]
   );
   if (!result) return null;
-  return { id: result.id, file_size: parseInt(result.file_size, 10) };
+  return {
+    id: result.id,
+    file_size: toInt(result.file_size),
+    synced_bytes: result.synced_bytes === null ? null : toInt(result.synced_bytes),
+    chunk_boundary_offset: result.chunk_boundary_offset === null ? null : toInt(result.chunk_boundary_offset),
+    message_count: toInt(result.message_count),
+    total_input_tokens: toInt(result.total_input_tokens),
+    total_output_tokens: toInt(result.total_output_tokens),
+    total_cache_creation_tokens: toInt(result.total_cache_creation_tokens),
+    total_cache_read_tokens: toInt(result.total_cache_read_tokens),
+    context_window_tokens: toInt(result.context_window_tokens),
+    model: result.model,
+    started_at: result.started_at,
+    ended_at: result.ended_at,
+    summary: result.summary,
+  };
 }
 
 /**
@@ -855,15 +1334,20 @@ export function matchProject(filePath: string, projectMap: Map<string, string>, 
 }
 
 /**
- * Upsert a session and its chunks.
+ * Upsert a session and its chunks. Exported for integration tests that verify
+ * the diff-aware chunk write and reconcile gating (DBG-002).
  */
-async function upsertSession(
+export async function upsertSession(
   assistantId: string,
   parsed: ParsedSession,
-  projectId: string | null
-): Promise<{ isNew: boolean; chunksCreated: number }> {
+  projectId: string | null,
+  plan?: ChunkPlan
+): Promise<{ isNew: boolean; chunksCreated: number; chunksWritten: number }> {
   const existing = await getExistingSession(assistantId, parsed.sessionId);
-  const chunks = chunkMessages(parsed.messages);
+  // Full-parse plan by default (also the path the integration tests exercise);
+  // syncOneSessionFile passes a tail plan when incremental sync is eligible.
+  const effectivePlan = plan ?? buildFullChunkPlan(parsed);
+  const chunks = effectivePlan.chunks;
   const compactions = detectCompactions(chunks);
 
   const client = await pool.connect();
@@ -899,13 +1383,21 @@ async function upsertSession(
           total_cache_creation_tokens = $13,
           total_cache_read_tokens = $14,
           context_window_tokens = $15,
+          synced_bytes = $17,
+          chunk_boundary_offset = $18,
           updated_at = NOW()
         WHERE id = $16`,
         [
           projectId,
           parsed.name,
           parsed.summary,
-          parsed.messages.length,
+          effectivePlan.totalMessageCount,
+          // file_size = true EOF (stat.size) for the polled-syncer skip gate
+          // (existing.file_size === stat.size). Distinct from synced_bytes, the
+          // usage watermark, which is the last cleanly-parsed record's endOffset.
+          // Decoupling them stops a file with permanent trailing garbage (a
+          // crashed session) from re-syncing every poll cycle forever, since its
+          // watermark stays < stat.size but file_size now matches stat.size.
           parsed.fileSize,
           parsed.filePath,
           parsed.startedAt,
@@ -918,13 +1410,11 @@ async function upsertSession(
           parsed.usage.totalCacheReadTokens,
           parsed.usage.contextWindowTokens,
           existing.id,
+          effectivePlan.syncedBytes,
+          effectivePlan.chunkBoundaryOffset,
         ]
       );
       sessionDbId = existing.id;
-
-      // Delete old chunks (and compactions, regenerated below from the re-parse)
-      await client.query('DELETE FROM session_chunks WHERE session_id = $1', [sessionDbId]);
-      await client.query('DELETE FROM session_compactions WHERE session_id = $1', [sessionDbId]);
     } else {
       // Insert new session
       const result = await client.query<{ id: string }>(
@@ -932,8 +1422,9 @@ async function upsertSession(
           session_id, assistant_id, project_id, name, summary,
           message_count, file_size, file_path, started_at, ended_at, nickname,
           model, total_input_tokens, total_output_tokens,
-          total_cache_creation_tokens, total_cache_read_tokens, context_window_tokens
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+          total_cache_creation_tokens, total_cache_read_tokens, context_window_tokens,
+          synced_bytes, chunk_boundary_offset
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
         RETURNING id`,
         [
           parsed.sessionId,
@@ -941,7 +1432,9 @@ async function upsertSession(
           projectId,
           parsed.name,
           parsed.summary,
-          parsed.messages.length,
+          effectivePlan.totalMessageCount,
+          // file_size = true EOF for the skip gate; synced_bytes = usage watermark.
+          // See the UPDATE branch above for why these must be distinct.
           parsed.fileSize,
           parsed.filePath,
           parsed.startedAt,
@@ -953,37 +1446,124 @@ async function upsertSession(
           parsed.usage.totalCacheCreationTokens,
           parsed.usage.totalCacheReadTokens,
           parsed.usage.contextWindowTokens,
+          effectivePlan.syncedBytes,
+          effectivePlan.chunkBoundaryOffset,
         ]
       );
       sessionDbId = result.rows[0].id;
       isNew = true;
     }
 
-    // Insert chunks
-    for (const chunk of chunks) {
+    // Diff-aware chunk write. For an existing session, only touch chunk rows
+    // whose content actually changed (the trailing partial chunk on a plain
+    // append) plus brand-new indices, and delete indices past the new count.
+    // A brand-new session has no stored chunks, so every chunk is an insert.
+    // This is the crux of the DBG-002 fix: a 1-message append to an 8,600-chunk
+    // session now writes ~1 row instead of rewriting all 8,600.
+    // On a tail plan, only chunks at/after tailStartIndex are in play; the
+    // earlier chunks are prefix-stable and must not be loaded, diffed, or pruned.
+    const tailStartIndex = effectivePlan.tailStartIndex;
+    let existingHashes = new Map<number, string>();
+    if (existing) {
+      const hashRows = await client.query<{ chunk_index: number; h: string }>(
+        `SELECT chunk_index, md5(content) AS h FROM session_chunks WHERE session_id = $1 AND chunk_index >= $2`,
+        [sessionDbId, tailStartIndex]
+      );
+      for (const row of hashRows.rows) {
+        existingHashes.set(Number(row.chunk_index), row.h);
+      }
+    }
+
+    const { upsertIndices, deleteIndices } = diffSessionChunks(chunks, existingHashes, md5);
+    const chunksByIndex = new Map(chunks.map((c) => [c.chunkIndex, c]));
+
+    if (deleteIndices.length > 0) {
       await client.query(
-        `INSERT INTO session_chunks (session_id, chunk_index, content, message_count)
-        VALUES ($1, $2, $3, $4)`,
-        [sessionDbId, chunk.chunkIndex, chunk.content, chunk.messageCount]
+        `DELETE FROM session_chunks WHERE session_id = $1 AND chunk_index = ANY($2::int[])`,
+        [sessionDbId, deleteIndices]
       );
     }
 
-    // Insert compaction events detected among the chunks. These rows back the
+    // Batch the chunk upserts into multi-row INSERTs. A steady-state append
+    // touches 1-3 chunks, but the FIRST sync of a large or pre-existing session
+    // (e.g. daveen: ~222k chunks) upserts every index — one round-trip per chunk
+    // would be ~60s in a single transaction, which on a strained box times out or
+    // drops mid-transaction, rolls back, and never reaches the offset-persist step
+    // (DBG-002: permanent NULL offsets + full re-parse every change). Batching
+    // collapses that to a few hundred round-trips.
+    const CHUNK_UPSERT_BATCH = 500;
+    for (let start = 0; start < upsertIndices.length; start += CHUNK_UPSERT_BATCH) {
+      const slice = upsertIndices.slice(start, start + CHUNK_UPSERT_BATCH);
+      const values: string[] = [];
+      const params: unknown[] = [sessionDbId];
+      let p = 2;
+      for (const idx of slice) {
+        const chunk = chunksByIndex.get(idx)!;
+        values.push(`($1, $${p++}, $${p++}, $${p++})`);
+        params.push(chunk.chunkIndex, chunk.content, chunk.messageCount);
+      }
+      await client.query(
+        `INSERT INTO session_chunks (session_id, chunk_index, content, message_count)
+        VALUES ${values.join(', ')}
+        ON CONFLICT (session_id, chunk_index)
+        DO UPDATE SET content = EXCLUDED.content, message_count = EXCLUDED.message_count`,
+        params
+      );
+    }
+
+    const chunksWritten = upsertIndices.length + deleteIndices.length;
+
+    // Upsert compaction events detected among the chunks. These rows back the
     // Compactions tab on the session Summaries page (each row is a /compact
     // continuation or Codex context-compaction marker, with its real event_at).
-    // Re-derived from the chunks on every full re-parse, so the DELETE above
-    // plus this re-INSERT keep them current.
+    // Instead of the old delete-all/reinsert, upsert by (session_id, chunk_index)
+    // and prune any stored row in the re-chunked range whose chunk_index is NOT
+    // in the freshly detected set. Pruning only rows past chunks.length is not
+    // enough: chunkMessages merges a sub-CHUNK_MIN_SIZE trailing fragment into the
+    // previous chunk, so a marker sitting merged in chunk N-1 today can move to
+    // its own chunk N once that fragment grows — leaving a stale row that
+    // ON CONFLICT DO NOTHING would never correct (a duplicate on the Compactions
+    // tab / in kvec). Deleting every index outside the detected set fixes the shift.
+    //
+    // CRITICAL for tail syncs: the prune is scoped to chunk_index >= tailStartIndex.
+    // Under a tail parse `detected` only covers the re-chunked tail, so an
+    // unscoped `!= ALL(detected)` would delete every pre-tail compaction row on
+    // each sync. Scoping keeps old markers (below the tail) intact. On a full plan
+    // tailStartIndex is 0, so this reduces to the whole-session prune, and an empty
+    // detected set still deletes all in-range rows (`x != ALL('{}')` is vacuously
+    // true). `compactionsChanged` gates the reconcile-into-kvec below.
+    let compactionsChanged = false;
+
+    const detectedIndices = compactions.map((c) => c.chunkIndex);
+    const prunedCompactions = await client.query(
+      `DELETE FROM session_compactions
+        WHERE session_id = $1 AND chunk_index >= $3 AND chunk_index != ALL($2::int[])`,
+      [sessionDbId, detectedIndices, tailStartIndex]
+    );
+    if ((prunedCompactions.rowCount ?? 0) > 0) compactionsChanged = true;
+
     for (const compaction of compactions) {
-      await client.query(
+      const res = await client.query(
         `INSERT INTO session_compactions (session_id, chunk_index, kind, content, event_at)
         VALUES ($1, $2, $3, $4, $5)
         ON CONFLICT (session_id, chunk_index) DO NOTHING`,
         [sessionDbId, compaction.chunkIndex, compaction.kind, compaction.content, compaction.eventAt ?? null]
       );
+      if ((res.rowCount ?? 0) > 0) compactionsChanged = true;
     }
 
     await client.query('COMMIT');
-    return { isNew, chunksCreated: chunks.length };
+
+    // Mirror compaction records into kvec for semantic search, but only when the
+    // compaction set actually changed — a steady stream of appends to a
+    // compaction-bearing session must not fire a reconcile on every sync (the
+    // per-sync DB churn added in bd0693e0). Fire-and-forget: sync must never
+    // fail because the embed sidecar is down.
+    if (compactionsChanged) {
+      reconcileSessionDocsInBackground(sessionDbId);
+    }
+
+    return { isNew, chunksCreated: chunks.length, chunksWritten };
   } catch (err) {
     await client.query('ROLLBACK');
     throw err;
@@ -1151,6 +1731,8 @@ export interface SingleFileSyncResult {
   skipped: boolean;
   isNew: boolean;
   chunksCreated: number;
+  /** Chunk rows actually written (upserted + deleted) this sync — for logging. */
+  chunksWritten: number;
   messageDelta: number;
   tokenInputDelta: number;
   tokenOutputDelta: number;
@@ -1190,6 +1772,7 @@ export async function syncOneSessionFile(
       skipped: true,
       isNew: false,
       chunksCreated: 0,
+      chunksWritten: 0,
       messageDelta: 0,
       tokenInputDelta: 0,
       tokenOutputDelta: 0,
@@ -1204,10 +1787,112 @@ export async function syncOneSessionFile(
     };
   }
 
+  // ── Decide full vs. incremental (tail) parse ──────────────────────
+  // Tail-eligible when we have a prior sync with persisted offsets, the file
+  // GREW (not shrank/rewrote), and we are not on a periodic self-heal tick.
+  const priorTokensRow = existing
+    ? {
+        input: existing.total_input_tokens,
+        output: existing.total_output_tokens,
+        cacheCreation: existing.total_cache_creation_tokens,
+        cacheRead: existing.total_cache_read_tokens,
+      }
+    : null;
+  const priorMessageCount = existing ? existing.message_count : 0;
+
+  const grew = existing !== null && stat.size > existing.file_size;
+  const haveOffsets =
+    existing !== null &&
+    existing.synced_bytes !== null &&
+    existing.chunk_boundary_offset !== null &&
+    stat.size > existing.synced_bytes &&
+    stat.size >= existing.chunk_boundary_offset;
+  // Periodic self-heal: force a full parse each time the file crosses a
+  // SELF_HEAL_BYTES boundary, so any accumulated drift is corrected without a
+  // separate counter column.
+  const crossesSelfHeal =
+    existing !== null &&
+    existing.synced_bytes !== null &&
+    Math.floor(stat.size / SELF_HEAL_BYTES) !== Math.floor(existing.synced_bytes / SELF_HEAL_BYTES);
+  const wantTail = grew && haveOffsets && !crossesSelfHeal;
+
   const parseStart = Date.now();
-  const parsed = config.structure === 'project'
-    ? await parseClaudeSession(filePath)
-    : await parseCodexSession(filePath);
+  let parsed: ParsedSessionWithOffsets;
+  let plan: ChunkPlan | undefined;
+  let usedTail = false;
+
+  if (wantTail && existing) {
+    // tailStartIndex = the last stored chunk index (the trailing, growable one).
+    const maxIdxRow = await querySingle<{ max_idx: number | null }>(
+      'SELECT MAX(chunk_index) AS max_idx FROM session_chunks WHERE session_id = $1',
+      [existing.id]
+    );
+    const tailStartIndex = maxIdxRow?.max_idx ?? null;
+    if (tailStartIndex !== null) {
+      const prior: ResumeState = {
+        messageCountBefore: existing.message_count,
+        totalInputTokens: existing.total_input_tokens,
+        totalOutputTokens: existing.total_output_tokens,
+        totalCacheCreationTokens: existing.total_cache_creation_tokens,
+        totalCacheReadTokens: existing.total_cache_read_tokens,
+        contextWindowTokens: existing.context_window_tokens,
+        model: existing.model,
+        startedAt: existing.started_at ?? undefined,
+        endedAt: existing.ended_at ?? undefined,
+        summary: existing.summary ?? undefined,
+      };
+      // messageCountBefore is the count of messages BEFORE the trailing chunk's
+      // first message (i.e. excluding the trailing chunk itself, which the tail
+      // re-parses). Derive it from stored chunk message_counts below tailStartIndex.
+      const priorBeforeRow = await querySingle<{ c: string | null }>(
+        'SELECT SUM(message_count) AS c FROM session_chunks WHERE session_id = $1 AND chunk_index < $2',
+        [existing.id, tailStartIndex]
+      );
+      const messagesBeforeTail = toInt(priorBeforeRow?.c ?? 0);
+      prior.messageCountBefore = messagesBeforeTail;
+
+      try {
+        const tailParsed = config.structure === 'project'
+          ? await parseClaudeSession(filePath, {
+              startByte: existing.chunk_boundary_offset!,
+              usageFromByte: existing.synced_bytes!,
+              prior,
+            })
+          : await parseCodexSession(filePath, {
+              startByte: existing.chunk_boundary_offset!,
+              usageFromByte: existing.synced_bytes!,
+              prior,
+            });
+        // Fall back to a full parse if a whitelisted tool_result in the tail
+        // referenced a tool_use before the boundary (chunk content could differ),
+        // or if the tail produced no messages at the boundary (offset stale).
+        if (!tailParsed.unresolvedWhitelistedResult && tailParsed.messages.length > 0) {
+          parsed = tailParsed;
+          plan = buildTailChunkPlan(tailParsed, tailStartIndex, messagesBeforeTail);
+          usedTail = true;
+        } else {
+          parsed = config.structure === 'project'
+            ? await parseClaudeSession(filePath)
+            : await parseCodexSession(filePath);
+        }
+      } catch {
+        // Any tail-parse failure (unreadable offset, bad JSONL at boundary) →
+        // full re-parse.
+        parsed = config.structure === 'project'
+          ? await parseClaudeSession(filePath)
+          : await parseCodexSession(filePath);
+      }
+    } else {
+      parsed = config.structure === 'project'
+        ? await parseClaudeSession(filePath)
+        : await parseCodexSession(filePath);
+    }
+  } else {
+    parsed = config.structure === 'project'
+      ? await parseClaudeSession(filePath)
+      : await parseCodexSession(filePath);
+  }
+
   const parseMs = Date.now() - parseStart;
   const sessionId = parsed.sessionId;
 
@@ -1218,6 +1903,7 @@ export async function syncOneSessionFile(
         skipped: true,
         isNew: false,
         chunksCreated: 0,
+        chunksWritten: 0,
         messageDelta: 0,
         tokenInputDelta: 0,
         tokenOutputDelta: 0,
@@ -1233,14 +1919,18 @@ export async function syncOneSessionFile(
     }
   }
 
-  const priorMessageCount = await getSessionMessageCount(assistantId, sessionId);
-  const priorTokens = await getSessionTokenTotals(assistantId, sessionId);
+  const priorTokens = priorTokensRow ?? { input: 0, output: 0 };
 
-  if (parsed.messages.length === 0) {
+  // A full parse has parsed.messages = all messages; a tail parse has only the
+  // tail. Use the plan's totalMessageCount for the true count either way.
+  const effectiveMessageCount = usedTail && plan ? plan.totalMessageCount : parsed.messages.length;
+
+  if (effectiveMessageCount === 0) {
     return {
       skipped: true,
       isNew: false,
       chunksCreated: 0,
+      chunksWritten: 0,
       messageDelta: 0,
       tokenInputDelta: 0,
       tokenOutputDelta: 0,
@@ -1257,47 +1947,25 @@ export async function syncOneSessionFile(
 
   const projectId = matchProject(filePath, projectMap, parsed.projectPath);
   const upsertStart = Date.now();
-  const { isNew, chunksCreated } = await upsertSession(assistantId, parsed, projectId);
+  const { isNew, chunksCreated, chunksWritten } = await upsertSession(assistantId, parsed, projectId, plan);
   const upsertMs = Date.now() - upsertStart;
 
   return {
     skipped: false,
     isNew,
     chunksCreated,
-    messageDelta: parsed.messages.length - priorMessageCount,
+    chunksWritten,
+    messageDelta: effectiveMessageCount - priorMessageCount,
     tokenInputDelta: parsed.usage.totalInputTokens - priorTokens.input,
     tokenOutputDelta: parsed.usage.totalOutputTokens - priorTokens.output,
     parseMs,
     upsertMs,
     sessionId,
     projectId,
-    messageCount: parsed.messages.length,
+    messageCount: effectiveMessageCount,
     model: parsed.usage.model,
     startedAt: parsed.startedAt ? parsed.startedAt.toISOString() : null,
     endedAt: parsed.endedAt ? parsed.endedAt.toISOString() : null,
-  };
-}
-
-async function getSessionMessageCount(assistantId: string, sessionId: string): Promise<number> {
-  const row = await querySingle<{ message_count: string }>(
-    'SELECT message_count FROM sessions WHERE assistant_id = $1 AND session_id = $2',
-    [assistantId, sessionId]
-  );
-  return row ? parseInt(row.message_count, 10) : 0;
-}
-
-async function getSessionTokenTotals(
-  assistantId: string,
-  sessionId: string
-): Promise<{ input: number; output: number }> {
-  const row = await querySingle<{ total_input_tokens: string; total_output_tokens: string }>(
-    'SELECT total_input_tokens, total_output_tokens FROM sessions WHERE assistant_id = $1 AND session_id = $2',
-    [assistantId, sessionId]
-  );
-  if (!row) return { input: 0, output: 0 };
-  return {
-    input: parseInt(row.total_input_tokens, 10) || 0,
-    output: parseInt(row.total_output_tokens, 10) || 0,
   };
 }
 

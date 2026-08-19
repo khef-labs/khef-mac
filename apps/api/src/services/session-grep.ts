@@ -14,6 +14,7 @@ import { query, querySingle } from '../db/client';
 import { SESSION_PATHS, findClaudeSessions, findCodexSessions } from './session-sync';
 import { resolveProjectDir } from './sessions';
 import { workerLogger } from '../lib/logger';
+import { getSessionIdentityScopeByName, SessionIdentityValidationError } from './session-identities';
 
 const log = workerLogger.child({ component: 'session-grep' });
 
@@ -74,9 +75,25 @@ async function resolveFiles(opts: GrepOptions): Promise<{ files: string[]; scope
   }
 
   if (opts.nickname) {
+    const normalizedNickname = opts.nickname.toLowerCase().trim();
+    let identityScope = null;
+    try {
+      identityScope = await getSessionIdentityScopeByName(normalizedNickname);
+    } catch (err) {
+      if (!(err instanceof SessionIdentityValidationError)) throw err;
+    }
+
+    if (identityScope?.members.length) {
+      const files = identityScope.members
+        .map(member => member.file_path)
+        .filter(p => p && fs.existsSync(p));
+      if (files.length === 0) throw new Error(`No on-disk session files for identity: ${opts.nickname}`);
+      return { files, scope: `identity=${identityScope.identity.normalized_name} (${files.length} files)` };
+    }
+
     const rows = await query<{ file_path: string }>(
       `SELECT file_path FROM sessions WHERE nickname = $1 AND file_path IS NOT NULL ORDER BY started_at ASC NULLS LAST`,
-      [opts.nickname.toLowerCase().trim()]
+      [normalizedNickname]
     );
     const files = rows.map(r => r.file_path).filter(p => fs.existsSync(p));
     if (files.length === 0) throw new Error(`No on-disk session files for nickname: ${opts.nickname}`);

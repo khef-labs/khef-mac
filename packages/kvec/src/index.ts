@@ -37,10 +37,13 @@ export type {
   IngestContentOptions,
 } from './types';
 
+// Re-export value helpers
+export { isEmbeddableChunk } from './types';
+
 // Re-export implementations
 export { PgVectorStorage } from './storage/pgvector';
-export { PythonSidecarProvider } from './embeddings/python-sidecar';
-export { TokenAwareChunker, estimateTokenCount, getCharPerTokenRatio } from './chunking/token-aware';
+export { PythonSidecarProvider, TransientEmbedError, isTransientEmbedError } from './embeddings/python-sidecar';
+export { TokenAwareChunker, estimateTokenCount, getCharPerTokenRatio, snapToCodepointBoundary } from './chunking/token-aware';
 export { MarkdownChunker } from './chunking/markdown';
 export { ASTSidecarChunker } from './chunking/ast-sidecar';
 export { Collection } from './collection';

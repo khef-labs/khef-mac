@@ -4,7 +4,7 @@ import { Clock, FileText, User, Bot, X, ChevronLeft, ChevronRight, Sparkles, Che
 import { getSession, getActiveSessions, terminateActiveSession, getSessionSummary, getSessionSummarySnapshot, createKdagJob, runKdagJob, retryKdagJob, getKdagJob, updateSessionSummary, exportSessionSummary, deleteSessionSummarySnapshot, deleteSessionSummary, patchSession, bulkDeleteSessions, sendLiveMessage, triggerSessionSync, getSessionRaw, getSessionLiveMemory, type SessionLiveMemory } from '../lib/api'
 import { CodeEditor } from '../components/editor/CodeEditor'
 import { renderMarkdown } from '../lib/markdown'
-import { normalizeRawEntries } from '../lib/sessionRawNormalize'
+import { normalizeRawEntries, toolResultText } from '../lib/sessionRawNormalize'
 import {
   getSessionNavContext,
   updateSessionNavIndex,
@@ -13,6 +13,7 @@ import {
   getSessionPositionInfo,
 } from '../lib/sessionNavContext'
 import { loadSession, saveSession } from '../lib/store'
+import { getSettings } from '../lib/settings'
 import { AssistantBadge, CopyButton, ConfirmModal, useToast, LoadingMessage, VirtualList } from '../components/ui'
 import { useDocumentTitle } from '../hooks'
 import { ArchiveBadge, ChatInput, SessionTerminal, SessionToolbar } from '../components/session'
@@ -236,6 +237,9 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
   const [summarySaving, setSummarySaving] = useState(false)
   const [renderedSummary, setRenderedSummary] = useState('')
   const [renderedSummaryDraft, setRenderedSummaryDraft] = useState('')
+  // Parsed-view: markdown-rendered HTML for prose segments, keyed by raw
+  // segment content (renderMarkdown is pure, so identical content dedupes).
+  const [parsedHtml, setParsedHtml] = useState<Map<string, string>>(new Map())
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
   // Snapshot selector state
@@ -653,9 +657,11 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
           project_name: session.project?.name ?? null,
           assistant_handle: session.assistant?.handle ?? '',
         },
+        identity: summaryData?.identity ?? null,
         summary: null,
         snapshots: summaryData?.snapshots || [],
         job: { id: job.id, run_id: null, status: 'running' as KdagJobStatus, error: null, duration_ms: null, created_at: job.created_at, step_progress: null },
+        batches: summaryData?.batches ?? { total: 0, new: 0 },
       })
       void refreshSummary(session.id)
     } catch (err: any) {
@@ -978,6 +984,8 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
   const displayedAssistant = isViewingOldSnapshot ? snapshotAssistant : summaryData?.summary?.assistant_handle
   const displayedSnapshotId = isViewingOldSnapshot ? viewingSnapshotId : summaryData?.summary?.id
   const snapshotsList = summaryData?.snapshots || []
+  const identity = summaryData?.identity ?? null
+  const identityCurrentHolder = identity?.members.find(member => member.is_current) ?? null
 
   // Keyboard navigation
   useEffect(() => {
@@ -1060,6 +1068,38 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
       (segment.toolName?.toLowerCase().includes(query) ?? false)
     )
   }, [chunks, searchQuery, sortOrder, showUser, showAssistant, showThinking, showTools, showBashOnly, showCommandsOnly])
+
+  // Parsed view only: pre-render markdown for prose segments (user, assistant,
+  // thinking) into an HTML map. Tool blocks stay as raw <pre> — markdown would
+  // mangle command output/JSON. Rendering is async, so we build the map in an
+  // effect and look it up synchronously inside the virtualized renderItem.
+  useEffect(() => {
+    if (viewMode !== 'parsed') return
+    let active = true
+    const pending = allSegments.filter(
+      seg =>
+        (seg.role === 'user' || seg.role === 'assistant' || seg.role === 'thinking') &&
+        !parsedHtml.has(seg.content)
+    )
+    if (pending.length === 0) return
+    // Dedupe by content so identical segments render once.
+    const uniqueContents = Array.from(new Set(pending.map(seg => seg.content)))
+    Promise.all(
+      uniqueContents.map(content =>
+        renderMarkdown(content)
+          .then(html => [content, html] as const)
+          .catch(() => [content, content] as const)
+      )
+    ).then(pairs => {
+      if (!active) return
+      setParsedHtml(prev => {
+        const next = new Map(prev)
+        for (const [content, html] of pairs) next.set(content, html)
+        return next
+      })
+    })
+    return () => { active = false }
+  }, [viewMode, allSegments, parsedHtml])
 
   if (isLoading) {
     return (
@@ -1243,6 +1283,24 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
               <Trash2 size={14} />
             </button>
           </div>
+          {identity && (
+            <div class={styles.identityStrip} data-testid="session-page--identity-strip">
+              <span class={styles.identityLabel}>Identity</span>
+              <strong>{identity.name}</strong>
+              <span class={styles.identityMeta}>
+                {identity.members.length} session{identity.members.length === 1 ? '' : 's'}
+              </span>
+              {identityCurrentHolder && (
+                <Link
+                  href={`/sessions/${identityCurrentHolder.session_id}`}
+                  class={styles.identityLink}
+                  title="Open current holder"
+                >
+                  current {identityCurrentHolder.nickname || identityCurrentHolder.session_id.slice(0, 8)}
+                </Link>
+              )}
+            </div>
+          )}
         </div>
       </header>
 
@@ -1642,7 +1700,14 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
                       </>
                     )}
                   </div>
-                  <div class={styles.segmentContent}>{segment.content}</div>
+                  {parsedHtml.has(segment.content) ? (
+                    <div
+                      class={clsx('khef-content', styles.segmentContent, styles.segmentMarkdown)}
+                      dangerouslySetInnerHTML={{ __html: parsedHtml.get(segment.content)! }}
+                    />
+                  ) : (
+                    <div class={styles.segmentContent}>{segment.content}</div>
+                  )}
                 </div>
               )
             }}
@@ -1728,9 +1793,7 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
                     if (block.type === 'tool_result') {
                       if (!showTools) return null
                       const isExpanded = allExpanded !== null ? allExpanded : toggledBlocks.has(blockKey)
-                      const resultStr = typeof block.content === 'string'
-                        ? block.content
-                        : block.content ? JSON.stringify(block.content, null, 2) : '(no result)'
+                      const resultStr = toolResultText(block.content)
                       return (
                         <div key={blockKey} class={styles.toolBlock}>
                           <button
@@ -1870,7 +1933,14 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
                 value={selectedModel}
                 onChange={(e) => setSelectedModel((e.target as HTMLSelectElement).value)}
               >
-                <option value="">Default</option>
+                {/* summary.defaultModel is applied API-side for claude-code jobs
+                    launched without an explicit model — reflect it in the label
+                    so "Default" is not a mystery. Explicit picks always win. */}
+                <option value="">
+                  {selectedAssistant === 'claude-code' && getSettings().summary.defaultModel
+                    ? `Default (${getSettings().summary.defaultModel})`
+                    : 'Default'}
+                </option>
                 {(selectedBackend?.models || []).map(m => (
                   <option key={m} value={m}>{m}</option>
                 ))}

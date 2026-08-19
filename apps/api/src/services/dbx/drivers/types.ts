@@ -133,6 +133,14 @@ export interface ConnectionTestResult {
   version?: string;
 }
 
+/**
+ * Lightweight schema map for editor autocomplete: schema -> table/view -> column
+ * names. Names only (no types/constraints) — just enough to drive completion.
+ */
+export interface CompletionSchema {
+  schemas: Record<string, Record<string, string[]>>;
+}
+
 export interface ConnectionOverview {
   version: string;
   uptime: string | null;
@@ -152,6 +160,8 @@ export interface SqlDriver {
   getFunctionDetail(schema: string, name: string, argTypes?: string): Promise<FunctionDetail>;
   getSchemaTriggers(schema: string): Promise<SchemaTriggerInfo[]>;
   describeTable(schema: string, table: string): Promise<TableDetail>;
+  /** Schema->table->columns map for editor autocomplete. Names only. */
+  getCompletionSchema(): Promise<CompletionSchema>;
   getTableData(schema: string, table: string, options?: { limit?: number; offset?: number; sort?: string; order?: string; where?: string }): Promise<QueryResult>;
   executeQuery(sql: string, options?: QueryOptions): Promise<QueryResult>;
   cancelQuery(queryId: string): Promise<void>;

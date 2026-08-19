@@ -10,6 +10,7 @@ INSERT INTO memory_types (name, description) VALUES
   ('api', 'API documentation, endpoint descriptions, and usage examples'),
   ('reference', 'External references, links, and documentation pointers'),
   ('assistant-rule', 'Behavioral guidelines, coding standards, commit rules, etc.'),
+  ('plan', 'Implementation plans, project plans, and structured work plans'),
   ('diagram', 'Diagrams and visual representations'),
   ('csv', 'Tabular data stored as CSV with spreadsheet rendering'),
   ('video', 'Video content with inline player'),

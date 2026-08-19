@@ -36,11 +36,57 @@ const log = workerLogger.child({ component: 'session-watcher' });
 
 const PROJECT_MAP_REFRESH_MS = 60_000;
 
+// Per-file adaptive debounce. A continuously-written session (the user typing)
+// fires fs change events every few seconds; an expensive sync (a large session
+// can cost ~20s) must not re-run back-to-back or it saturates the machine
+// (DBG-002). We coalesce bursts with a trailing debounce whose window scales
+// with the previous sync cost for that file: cheap sessions stay near-realtime,
+// expensive ones cool down for minutes' worth of edits in a single pass.
+export const MIN_DEBOUNCE_MS = 5_000;
+
+/**
+ * Trailing-debounce window (ms) for a file given its last sync cost (ms).
+ * Pure so it can be unit tested: cheap sessions clamp to MIN_DEBOUNCE_MS,
+ * expensive ones get 2x their last cost so a burst of edits coalesces into one
+ * pass. `lastSyncMs` of 0 (never synced) yields the floor.
+ */
+export function debounceDelay(lastSyncMs: number): number {
+  return Math.max(MIN_DEBOUNCE_MS, 2 * lastSyncMs);
+}
+
+/** Trailing-debounce window for a file, derived from its last sync cost. */
+function debounceDelayForFile(filePath: string): number {
+  return debounceDelay(lastSyncCost.get(filePath) ?? 0);
+}
+
+/**
+ * Decide what an incoming fs event should do given the current per-file state.
+ * Pure so the coalescing behavior can be unit tested without chokidar or a DB:
+ *
+ * - `coalesce`: a trailing timer is already armed — do nothing, so the
+ *   first-armed timer fires and staleness is bounded by one window. (Re-arming
+ *   on every event would postpone the sync forever under sustained writes.)
+ * - `arm`: a sync is in flight — arm one trailing timer so events landing during
+ *   the sync are picked up one window later.
+ * - `sync`: file is idle — sync immediately (first event is near-realtime).
+ */
+export function scheduleAction(
+  isPending: boolean,
+  isInflight: boolean
+): 'coalesce' | 'arm' | 'sync' {
+  if (isPending) return 'coalesce';
+  if (isInflight) return 'arm';
+  return 'sync';
+}
+
 let watcher: FSWatcher | null = null;
 let projectMap: Map<string, string> = new Map();
 let projectMapRefreshAt = 0;
 let inflight = new Set<string>();
 let pending = new Map<string, NodeJS.Timeout>();
+// Wall-clock cost (parse + upsert) of the most recent completed sync per file,
+// used to size the trailing debounce. Cleared when a file is removed.
+let lastSyncCost = new Map<string, number>();
 
 async function getProjectMap(): Promise<Map<string, string>> {
   const now = Date.now();
@@ -52,12 +98,23 @@ async function getProjectMap(): Promise<Map<string, string>> {
 }
 
 async function handleChange(filePath: string, event: 'add' | 'change'): Promise<void> {
-  if (inflight.has(filePath)) {
-    const existing = pending.get(filePath);
-    if (existing) clearTimeout(existing);
+  const action = scheduleAction(pending.has(filePath), inflight.has(filePath));
+
+  // A trailing timer is already armed — coalesce this event into it (no re-arm),
+  // so the first-armed timer fires and staleness stays bounded by one window.
+  if (action === 'coalesce') return;
+
+  // A sync is in flight — arm one trailing timer so the events that land during
+  // the sync get picked up one window after it started. Sized by the last sync
+  // cost, so cheap sessions stay near-realtime.
+  if (action === 'arm') {
+    const delayMs = debounceDelayForFile(filePath);
     pending.set(
       filePath,
-      setTimeout(() => handleChange(filePath, 'change').catch(() => {}), 25)
+      setTimeout(() => {
+        pending.delete(filePath);
+        handleChange(filePath, 'change').catch(() => {});
+      }, delayMs)
     );
     return;
   }
@@ -70,6 +127,11 @@ async function handleChange(filePath: string, event: 'add' | 'change'): Promise<
     if (!result) return;
 
     const latencyMs = Date.now() - fsEventAt;
+
+    // Remember this file's sync cost so the next burst debounces proportionally.
+    if (!result.skipped) {
+      lastSyncCost.set(filePath, result.parseMs + result.upsertMs);
+    }
 
     if (result.skipped) {
       log.debug({ filePath, event, latencyMs }, 'watcher skipped (unchanged)');
@@ -84,9 +146,11 @@ async function handleChange(filePath: string, event: 'add' | 'change'): Promise<
         messageDelta: result.messageDelta,
         tokenInputDelta: result.tokenInputDelta,
         tokenOutputDelta: result.tokenOutputDelta,
+        chunksWritten: result.chunksWritten,
         parseMs: result.parseMs,
         upsertMs: result.upsertMs,
         latencyMs,
+        nextDebounceMs: debounceDelayForFile(filePath),
       },
       'watcher synced session'
     );
@@ -120,12 +184,9 @@ async function handleChange(filePath: string, event: 'add' | 'change'): Promise<
     log.error({ err, filePath, event }, 'watcher sync failed');
   } finally {
     inflight.delete(filePath);
-    const queued = pending.get(filePath);
-    if (queued) {
-      clearTimeout(queued);
-      pending.delete(filePath);
-      handleChange(filePath, 'change').catch(() => {});
-    }
+    // Any events that arrived while this sync ran were coalesced into a pending
+    // trailing timer (armed in the guard above). Leave it to fire on its own —
+    // re-firing immediately here is what caused the back-to-back re-sync storm.
   }
 }
 
@@ -175,6 +236,15 @@ export async function startSessionWatcher(): Promise<void> {
     if (!isSessionFile(filePath)) return;
     void handleChange(filePath, 'change');
   });
+  watcher.on('unlink', (filePath) => {
+    if (!isSessionFile(filePath)) return;
+    // Drop any per-file debounce state so a removed (or rotated) file doesn't
+    // leak a timer or a stale sync-cost entry.
+    const queued = pending.get(filePath);
+    if (queued) clearTimeout(queued);
+    pending.delete(filePath);
+    lastSyncCost.delete(filePath);
+  });
   watcher.on('error', (err) => {
     log.error({ err }, 'chokidar error');
   });
@@ -192,5 +262,6 @@ export async function stopSessionWatcher(): Promise<void> {
   inflight.clear();
   for (const t of pending.values()) clearTimeout(t);
   pending.clear();
+  lastSyncCost.clear();
   log.info('Session watcher stopped');
 }

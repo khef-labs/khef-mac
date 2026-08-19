@@ -1,0 +1,47 @@
+import { test, expect } from '@playwright/test'
+import { expectNoVisibleErrors, dismissSplash } from './utils/test-helpers'
+
+test.describe('Live Messages page', () => {
+  test('navigates from Sessions via the Live Messages link', async ({ page }) => {
+    await page.goto('/sessions')
+    await dismissSplash(page)
+
+    const link = page.locator('[data-testid="sessions-page--live-messages-link"]')
+    await expect(link).toBeVisible()
+    await link.click()
+
+    await expect(page).toHaveURL(/\/sessions\/live-messages$/)
+    await expect(page.locator('[data-testid="live-messages-page"]')).toBeVisible()
+    await expectNoVisibleErrors(page)
+  })
+
+  test('renders the page with title and a Sessions breadcrumb when opened directly', async ({ page }) => {
+    await page.goto('/sessions/live-messages')
+    await dismissSplash(page)
+    await page.locator('[data-testid="live-messages-page"]').waitFor({ state: 'visible' })
+
+    await expect(page.locator('[data-testid="live-messages-page"]')).toBeVisible()
+    await expect(page.locator('[data-testid="live-messages--title"]')).toBeVisible()
+    // Breadcrumb back to Sessions (rendered by PageHeader).
+    await expect(page.locator('[data-testid="breadcrumb--sessions"]')).toBeVisible()
+    await expectNoVisibleErrors(page)
+  })
+
+  test('shows an empty state or an inbox list without errors', async ({ page }) => {
+    await page.goto('/sessions/live-messages')
+    await dismissSplash(page)
+    await page.locator('[data-testid="live-messages-page"]').waitFor({ state: 'visible' })
+
+    // Either the empty state copy or at least one inbox row is present — both
+    // are valid depending on whether anything is queued in the dev Redis.
+    const empty = page.getByText('No pending live messages', { exact: false })
+    const anyInbox = page.locator('[data-testid^="live-messages--inbox-"]')
+    await expect(async () => {
+      const hasEmpty = await empty.isVisible().catch(() => false)
+      const inboxCount = await anyInbox.count()
+      expect(hasEmpty || inboxCount > 0).toBeTruthy()
+    }).toPass({ timeout: 8000 })
+
+    await expectNoVisibleErrors(page)
+  })
+})

@@ -272,6 +272,20 @@ export async function searchMemories(params: SearchParams): Promise<SearchRespon
   return client.get('memories', { searchParams }).json()
 }
 
+// Resolve memories by a leading slice of their UUID (e.g. "019eac9b"). Backs the
+// Search page's short-prefix lookup. Returns the standard search response shape;
+// 0, 1, or many matches. The backend requires >= 4 hex characters.
+export async function searchMemoriesByIdPrefix(
+  idPrefix: string,
+  opts?: { limit?: number },
+): Promise<SearchResponse> {
+  const searchParams = new URLSearchParams()
+  searchParams.set('id_prefix', idPrefix)
+  searchParams.set('compact', 'true')
+  searchParams.set('limit', String(opts?.limit ?? 50))
+  return client.get('memories', { searchParams }).json()
+}
+
 export async function getMemory(
   id: string,
   projectId?: string,
@@ -1372,6 +1386,54 @@ export async function sendLiveMessage(sessionId: string, content: string, fromSe
   }).json()
 }
 
+// Live-message inbox viewer (out-of-band view of queued inter-session messages)
+export interface LiveMessage {
+  id: string
+  from_session_id: string
+  from_label?: string
+  to_session_id: string
+  content: string
+  created_at: string
+  nudge_text?: string
+  read_at?: string
+}
+
+export interface LiveInbox {
+  to_session_id: string
+  count: number
+  messages: LiveMessage[]
+  read: LiveMessage[]
+  to_nickname: string | null
+  to_active: boolean
+  to_project_handle: string | null
+}
+
+export async function listLiveInboxes(): Promise<{ inboxes: LiveInbox[]; total_inboxes: number }> {
+  return client.get('live-messages').json()
+}
+
+export async function redeliverLiveMessage(
+  sessionId: string,
+  messageId: string,
+): Promise<{ delivered: boolean; delivery_method?: string; delivery_error?: string; message?: LiveMessage }> {
+  return client
+    .post(`live-messages/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/redeliver`)
+    .json()
+}
+
+export async function dismissLiveMessage(
+  sessionId: string,
+  messageId: string,
+): Promise<{ deleted: boolean }> {
+  return client
+    .delete(`live-messages/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/dismiss`)
+    .json()
+}
+
+export async function clearLiveInbox(sessionId: string): Promise<{ cleared: number }> {
+  return client.delete(`live-messages/${encodeURIComponent(sessionId)}`).json()
+}
+
 export async function triggerSessionSync(opts?: { force?: boolean }): Promise<unknown> {
   const searchParams = new URLSearchParams()
   if (opts?.force) searchParams.set('force', 'true')
@@ -1468,11 +1530,15 @@ export async function getSessions(params: {
   project?: string
   q?: string
   meta_q?: string
+  name_q?: string
   nickname?: string
   session_id?: string
+  no_summary?: boolean
+  no_nickname?: boolean
+  max_messages?: number
   limit?: number
   offset?: number
-  sort?: 'started_at' | 'ended_at' | 'updated_at' | 'file_size'
+  sort?: 'started_at' | 'ended_at' | 'updated_at' | 'file_size' | 'name' | 'project' | 'message_count'
   order?: 'asc' | 'desc'
 } = {}): Promise<SessionsResponse> {
   const searchParams = new URLSearchParams()
@@ -1480,8 +1546,12 @@ export async function getSessions(params: {
   if (params.project) searchParams.set('project', params.project)
   if (params.q) searchParams.set('q', params.q)
   if (params.meta_q) searchParams.set('meta_q', params.meta_q)
+  if (params.name_q) searchParams.set('name_q', params.name_q)
   if (params.nickname) searchParams.set('nickname', params.nickname)
   if (params.session_id) searchParams.set('session_id', params.session_id)
+  if (params.no_summary) searchParams.set('no_summary', 'true')
+  if (params.no_nickname) searchParams.set('no_nickname', 'true')
+  if (params.max_messages !== undefined) searchParams.set('max_messages', String(params.max_messages))
   if (params.limit !== undefined) searchParams.set('limit', String(params.limit))
   if (params.offset !== undefined) searchParams.set('offset', String(params.offset))
   if (params.sort) searchParams.set('sort', params.sort)
@@ -2416,17 +2486,6 @@ export async function syncExternalSource(
     .json()
 }
 
-export async function pushToGoogleDoc(
-  docId: string,
-  memoryId: string,
-  mode?: 'html' | 'workspace'
-): Promise<{ success: boolean; doc: { docId: string; title: string; url: string }; synced_at: string }> {
-  return client
-    .post(`google/docs/${encodeURIComponent(docId)}/push`, {
-      json: { memory_id: memoryId, ...(mode ? { mode } : {}) },
-    })
-    .json()
-}
 
 // ============ Prompts API ============
 
@@ -2876,7 +2935,7 @@ export async function exportSessionSummary(sessionId: string, format: 'markdown'
 export async function getSessionSummarySnapshot(
   sessionId: string,
   snapshotId: string
-): Promise<{ snapshot: { id: string; content: string; assistant_handle: string; created_at: string } }> {
+): Promise<{ snapshot: { id: string; content: string; assistant_handle: string; created_at: string; source_session_id?: string; source_session_nickname?: string | null } }> {
   return client.get(`sessions/${encodeURIComponent(sessionId)}/summary/snapshots/${encodeURIComponent(snapshotId)}`).json()
 }
 

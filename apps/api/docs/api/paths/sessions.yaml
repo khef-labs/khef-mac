@@ -251,10 +251,13 @@ AssistantsByIdSessionsBulkDelete:
               properties:
                 deleted:
                   type: integer
-                  description: Number of sessions deleted
+                  description: Number of session JSONL files deleted from disk
                 freed_bytes:
                   type: integer
                   description: Total bytes freed
+                db_deleted:
+                  type: integer
+                  description: Number of synced DB session rows deleted (only when sessionIds provided; files may already be gone from disk)
       '400':
         $ref: ../components/responses.yaml#/BadRequest
       '404':
@@ -269,6 +272,8 @@ AssistantsByIdSessionsSyncEmbeddings:
       Sync session transcripts to vector database for semantic search.
       Extracts clean conversation content (prompts, responses, thinking) and creates embeddings.
       Uses file size to detect changes - only re-embeds if session file grew.
+      With include_summaries=true, also reconciles session summary snapshots and
+      compaction records into the vector index (backfill + drift repair).
     parameters:
       - name: handle
         in: path
@@ -284,6 +289,12 @@ AssistantsByIdSessionsSyncEmbeddings:
       - name: force
         in: query
         description: Force re-embedding even if file size unchanged
+        schema:
+          type: boolean
+          default: false
+      - name: include_summaries
+        in: query
+        description: Also reconcile summary-snapshot and compaction documents (ingest live rows, delete stale docs)
         schema:
           type: boolean
           default: false
@@ -360,6 +371,8 @@ AssistantsByIdSessionsSearch:
       Search session transcripts using keyword or semantic search.
       Returns matching chunks with session context (session_id, project, summary).
       Use mode=keyword for exact text matching, mode=semantic (default) for vector similarity.
+      Use target=summaries to search session summary snapshots, target=compactions for
+      compact-continuation records, or target=all for every document kind.
     parameters:
       - name: handle
         in: path
@@ -382,6 +395,17 @@ AssistantsByIdSessionsSearch:
             - keyword
             - semantic
           default: semantic
+      - name: target
+        in: query
+        description: Which document kinds to search
+        schema:
+          type: string
+          enum:
+            - transcript
+            - summaries
+            - compactions
+            - all
+          default: transcript
       - name: projectDir
         in: query
         description: Filter by project directory (handle, name, or raw dir name)
@@ -390,6 +414,11 @@ AssistantsByIdSessionsSearch:
       - name: sessionId
         in: query
         description: Filter to a specific session UUID
+        schema:
+          type: string
+      - name: sessionName
+        in: query
+        description: Filter by named session identity first, then legacy nickname if no identity exists. A UUID sessionId remains physical.
         schema:
           type: string
       - name: excludeSessionId
@@ -452,6 +481,15 @@ AssistantsByIdSessionsSearch:
                       content:
                         type: string
                         description: Matched content chunk
+                      doc_type:
+                        type: string
+                        description: Document kind of the match ('session', 'summary', or 'compaction')
+                      snapshot_id:
+                        type: string
+                        description: Backing summary snapshot UUID (doc_type=summary only)
+                      compaction_id:
+                        type: string
+                        description: Backing compaction record UUID (doc_type=compaction only)
       '400':
         $ref: ../components/responses.yaml#/BadRequest
       '404':

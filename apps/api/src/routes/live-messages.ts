@@ -5,9 +5,13 @@ import {
   checkLiveMessages,
   countLiveMessages,
   deleteLiveMessage,
+  dismissLiveMessage,
   clearLiveMessages,
   deliverLiveMessage,
+  listAllInboxes,
+  redeliverLiveMessage,
 } from '../services/live-messages';
+import { getActiveSessionBySessionId } from '../services/active-sessions';
 
 interface SendBody {
   from_session_id: string;
@@ -30,7 +34,42 @@ export default async function liveMessageRoutes(fastify: FastifyInstance) {
     return { status: 'ok' };
   });
 
-  // POST /api/live-messages/:sessionId — send a live message (broadcasts if nickname matches multiple sessions)
+  // GET /api/live-messages — overview of every pending inbox across all sessions.
+  // Non-destructive (peek); enriches each inbox with the recipient's nickname
+  // and whether it is currently active. Backs the UI live-message viewer.
+  fastify.get('/', async (_request, reply) => {
+    const healthy = await isRedisHealthy();
+    if (!healthy) {
+      return reply.status(503).send({ status: 'unavailable', error: 'Redis not connected' });
+    }
+    const inboxes = await listAllInboxes();
+    // A session counts as active when its status is 'active' and it has
+    // heartbeated recently. We intentionally do NOT gate on ended_at: a session
+    // that ended and then resumed (/clear, /compact, resume) keeps a stale
+    // ended_at while heartbeating again, which the active-sessions scanner
+    // (status='active') treats as live. Matching that avoids a false "inactive".
+    const ACTIVE_HEARTBEAT_WINDOW_MS = 5 * 60 * 1000;
+    const now = Date.now();
+    const enriched = await Promise.all(
+      inboxes.map(async (box) => {
+        const session = await getActiveSessionBySessionId(box.to_session_id);
+        const lastSeen = session?.last_seen_at ? new Date(session.last_seen_at).getTime() : 0;
+        const to_active = session?.status === 'active' && now - lastSeen < ACTIVE_HEARTBEAT_WINDOW_MS;
+        return {
+          ...box,
+          to_nickname: session?.nickname ?? null,
+          to_active,
+          to_project_handle: session?.project_handle ?? null,
+        };
+      })
+    );
+    // Most-queued first so the stuck inboxes surface at the top.
+    enriched.sort((a, b) => b.count - a.count);
+    return { inboxes: enriched, total_inboxes: enriched.length };
+  });
+
+  // POST /api/live-messages/:sessionId — send a live message. Named identities
+  // route to their current holder; legacy shared nicknames still broadcast.
   fastify.post('/:sessionId', async (
     request: FastifyRequest<{ Params: { sessionId: string }; Body: SendBody }>,
     reply: FastifyReply
@@ -138,6 +177,50 @@ export default async function liveMessageRoutes(fastify: FastifyInstance) {
     }
 
     return { deleted: true, message: result.message };
+  });
+
+  // DELETE /api/live-messages/:sessionId/messages/:messageId/dismiss — remove
+  // a queued message from the recipient inbox. Unlike the sender-owned recall
+  // route above, this is the viewer/admin dismissal path and intentionally
+  // does not require pretending to be the original sender.
+  fastify.delete('/:sessionId/messages/:messageId/dismiss', async (
+    request: FastifyRequest<{ Params: { sessionId: string; messageId: string } }>,
+    reply: FastifyReply
+  ) => {
+    const resolvedTo = await resolveSessionId(request.params.sessionId);
+    if (!resolvedTo) {
+      return reply.status(404).send({ error: 'Session not found' });
+    }
+
+    const result = await dismissLiveMessage(resolvedTo, request.params.messageId);
+    if (!result.deleted) {
+      return reply.status(404).send({ error: 'Message not found in inbox' });
+    }
+
+    return { deleted: true, message: result.message };
+  });
+
+  // POST /api/live-messages/:sessionId/messages/:messageId/redeliver — re-attempt
+  // synchronous terminal delivery of a message already sitting in the inbox,
+  // without creating a duplicate Redis record. Used by the UI viewer's Re-deliver.
+  fastify.post('/:sessionId/messages/:messageId/redeliver', async (
+    request: FastifyRequest<{ Params: { sessionId: string; messageId: string } }>,
+    reply: FastifyReply
+  ) => {
+    const resolvedTo = await resolveSessionId(request.params.sessionId);
+    if (!resolvedTo) {
+      return reply.status(404).send({ error: 'Session not found' });
+    }
+    const result = await redeliverLiveMessage(resolvedTo, request.params.messageId);
+    if (!result.found) {
+      return reply.status(404).send({ error: 'Message not found in inbox' });
+    }
+    return {
+      delivered: result.delivered,
+      delivery_method: result.delivery_method,
+      delivery_error: result.delivery_error,
+      message: result.message,
+    };
   });
 
   // DELETE /api/live-messages/:sessionId — clear all live messages

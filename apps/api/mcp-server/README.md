@@ -85,7 +85,7 @@ npm run build
       "command": "node",
       "args": ["/absolute/path/to/khef/mcp-server/build/index.js"],
       "env": {
-        "KHEF_API_URL": "http://localhost:3100"
+        "KHEF_API_URL": "http://localhost:3201"
       }
     }
   }
@@ -110,7 +110,7 @@ claude mcp add --scope user khef -- node /absolute/path/to/khef/mcp-server/build
 
 3. Add the environment variable to `~/.claude.json`:
 ```bash
-jq '.mcpServers."khef".env = {"KHEF_API_URL": "http://localhost:3100"}' ~/.claude.json > ~/.claude.json.tmp && mv ~/.claude.json.tmp ~/.claude.json
+jq '.mcpServers."khef".env = {"KHEF_API_URL": "http://localhost:3201"}' ~/.claude.json > ~/.claude.json.tmp && mv ~/.claude.json.tmp ~/.claude.json
 ```
 
 4. Verify the server is connected:
@@ -138,7 +138,7 @@ node build/index.js
 
 ### Environment Variables
 
-- `KHEF_API_URL` - API endpoint (default: `http://localhost:3100`)
+- `KHEF_API_URL` - API endpoint (default: `http://localhost:3201`)
 
 ### Running the khef API
 
@@ -675,7 +675,7 @@ npm run watch
 ### "API request failed" errors
 - Ensure khef API is running on the configured URL
 - Check `KHEF_API_URL` environment variable
-- Verify the API is accessible: `curl http://localhost:3100/health`
+- Verify the API is accessible: `curl http://localhost:3201/health`
 
 ### Port changes not picked up
 - If you change the khef API port or `KHEF_API_URL`, restart the client so it picks up the new endpoint.

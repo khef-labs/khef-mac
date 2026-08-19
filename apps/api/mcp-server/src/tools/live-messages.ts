@@ -13,7 +13,7 @@ export const tools: Tool[] = [
   {
     name: "send_live_message",
     description:
-      "Send an ephemeral live message to another session via Redis. Messages expire after 24 hours. Use for inter-session communication — task delegation, sharing findings, asking questions. If a nickname is shared by multiple active sessions, the message is broadcast to all of them. Use list_active_sessions to find target session nicknames. Always use full UUIDs or nicknames — do not truncate session IDs.",
+      "Send an ephemeral live message to another session via Redis. Messages expire after 24 hours. Use for inter-session communication — task delegation, sharing findings, asking questions. If the target matches a named session identity, delivery goes to its active current holder; otherwise a shared legacy nickname broadcasts to all matching active sessions. Use list_active_sessions to find target names. Always use full UUIDs or nicknames — do not truncate session IDs.",
     inputSchema: {
       type: "object",
       properties: {

@@ -212,6 +212,15 @@ export async function getSchemas(connectionId: string): Promise<{ schemas: DbxSc
   return client.get(`dbx/connections/${connectionId}/schemas`).json()
 }
 
+/** Lightweight schema -> table/view -> column-names map for editor autocomplete. */
+export interface DbxCompletionSchema {
+  schemas: Record<string, Record<string, string[]>>
+}
+
+export async function getCompletionSchema(connectionId: string): Promise<DbxCompletionSchema> {
+  return client.get(`dbx/connections/${connectionId}/completion-schema`).json()
+}
+
 export async function getTables(connectionId: string, schema: string): Promise<{ tables: DbxTableInfo[] }> {
   return client.get(`dbx/connections/${connectionId}/schemas/${schema}/tables`).json()
 }
@@ -423,10 +432,21 @@ export interface DbxSavedQuery {
   is_shared: boolean
   is_readonly: boolean
   owner_session_id: string | null
+  folder_id: string | null
   created_at: string
   updated_at: string
   is_favorite?: boolean
   params?: DbxSavedQueryParam[]
+}
+
+export interface DbxSavedQueryFolder {
+  id: string
+  connection_id: string
+  name: string
+  sort_order: number
+  query_count?: number
+  created_at: string
+  updated_at: string
 }
 
 export interface DbxSavedQuerySnapshot {
@@ -482,6 +502,31 @@ export async function getSavedQuery(id: string, sessionId?: string):
   return client.get(`dbx/saved-queries/${id}`, { searchParams: sp }).json()
 }
 
+export async function getSavedQueryFolders(connectionId?: string):
+  Promise<{ folders: DbxSavedQueryFolder[] }> {
+  const sp = connectionId ? new URLSearchParams({ connection_id: connectionId }) : undefined
+  return client.get('dbx/saved-query-folders', { searchParams: sp }).json()
+}
+
+export async function createSavedQueryFolder(data: { connection_id: string; name: string; sort_order?: number }):
+  Promise<{ folder: DbxSavedQueryFolder }> {
+  return client.post('dbx/saved-query-folders', { json: data }).json()
+}
+
+export async function updateSavedQueryFolder(id: string, data: { name?: string; sort_order?: number }):
+  Promise<{ folder: DbxSavedQueryFolder }> {
+  return client.patch(`dbx/saved-query-folders/${id}`, { json: data }).json()
+}
+
+export async function deleteSavedQueryFolder(id: string): Promise<void> {
+  await client.delete(`dbx/saved-query-folders/${id}`)
+}
+
+export async function getSavedQueryMetabaseSql(id: string):
+  Promise<{ sql: string }> {
+  return client.get(`dbx/saved-queries/${id}/metabase`).json()
+}
+
 export async function createSavedQuery(data: {
   connection_id?: string | null
   name: string
@@ -491,6 +536,7 @@ export async function createSavedQuery(data: {
   schema_scope?: string
   is_shared?: boolean
   is_readonly?: boolean
+  folder_id?: string | null
   owner_session_id?: string
   params?: Array<Partial<DbxSavedQueryParam> & { name: string }>
 }): Promise<{ saved_query: DbxSavedQuery }> {
@@ -506,6 +552,7 @@ export async function updateSavedQuery(id: string, data: {
   schema_scope?: string
   is_shared?: boolean
   is_readonly?: boolean
+  folder_id?: string | null
   params?: Array<Partial<DbxSavedQueryParam> & { name: string }>
   edited_by?: string
 }): Promise<{ saved_query: DbxSavedQuery }> {

@@ -7,6 +7,9 @@ import {
   favoriteSavedQuery,
   unfavoriteSavedQuery,
   deleteSavedQuery,
+  getSavedQueryMetabaseSql,
+  getSavedQueryFolders,
+  type DbxSavedQueryFolder,
   type DbxConnection,
   type DbxSavedQuery,
 } from '../lib/dbx-api'
@@ -41,10 +44,13 @@ export function SavedQueriesPage() {
   const [page, setPage] = useState(1)
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; query: DbxSavedQuery } | null>(null)
   const [pendingDelete, setPendingDelete] = useState<DbxSavedQuery | null>(null)
+  const [folders, setFolders] = useState<DbxSavedQueryFolder[]>([])
+  const [folderId, setFolderId] = useState<string | null>(null)
   const { showToast } = useToast()
 
   useEffect(() => {
     getConnections().then(({ connections }) => setConnections(connections)).catch(() => {})
+    getSavedQueryFolders().then(({ folders }) => setFolders(folders)).catch(() => {})
   }, [])
 
   // Fetch once. Connection filtering happens client-side so we can correctly
@@ -73,6 +79,13 @@ export function SavedQueriesPage() {
           if (row.connection_id !== connectionId) return false
         }
       }
+      if (folderId) {
+        if (folderId === '__ungrouped__') {
+          if (row.folder_id !== null) return false
+        } else if (row.folder_id !== folderId) {
+          return false
+        }
+      }
       return true
     })
     const dir = sort.direction === 'asc' ? 1 : -1
@@ -80,7 +93,7 @@ export function SavedQueriesPage() {
     return [...filtered].sort(
       (a, b) => dir * (new Date(a[key] || 0).getTime() - new Date(b[key] || 0).getTime()),
     )
-  }, [queries, connections, search, favoritesOnly, connectionId, sort])
+  }, [queries, connections, search, favoritesOnly, connectionId, folderId, sort])
 
   const pageCount = Math.max(1, Math.ceil(visible.length / PAGE_SIZE))
   const pageItems = visible.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)
@@ -119,6 +132,16 @@ export function SavedQueriesPage() {
       setQueries(prev => prev.map(row => row.id === q.id ? { ...row, is_favorite: !q.is_favorite } : row))
     } catch {
       // Silent fail; could surface a toast later.
+    }
+  }
+
+  async function copyMetabase(q: DbxSavedQuery) {
+    try {
+      const { sql } = await getSavedQueryMetabaseSql(q.id)
+      await navigator.clipboard.writeText(sql)
+      showToast('Copied Metabase SQL', undefined, { variant: 'success' })
+    } catch (err: any) {
+      showToast(`Copy failed: ${err?.message || err}`, undefined, { variant: 'error' })
     }
   }
 
@@ -179,6 +202,22 @@ export function SavedQueriesPage() {
           ))}
         </select>
 
+        <select
+          class={styles.connSelect}
+          value={folderId ?? ''}
+          onChange={e => {
+            const v = (e.target as HTMLSelectElement).value
+            setFolderId(v || null); setPage(1)
+          }}
+          data-testid="saved-queries--folder-filter"
+        >
+          <option value="">All folders</option>
+          {folders.map(f => (
+            <option key={f.id} value={f.id}>{f.name}</option>
+          ))}
+          <option value="__ungrouped__">Ungrouped</option>
+        </select>
+
         <button
           class={favoritesOnly ? `${styles.chip} ${styles.chipActive}` : styles.chip}
           onClick={() => { setFavoritesOnly(v => !v); setPage(1) }}
@@ -196,6 +235,7 @@ export function SavedQueriesPage() {
       <div class={styles.list}>
         {pageItems.map(q => (
           <SavedQueryRow
+            folderName={q.folder_id ? folders.find(f => f.id === q.folder_id)?.name ?? null : null}
             key={q.id}
             query={q}
             connections={connections}
@@ -223,6 +263,7 @@ export function SavedQueriesPage() {
           position={{ x: contextMenu.x, y: contextMenu.y }}
           onOpenInEditor={() => setLocation(`/dbx?open=${contextMenu.query.id}`)}
           onToggleFavorite={() => toggleFavorite(contextMenu.query)}
+          onCopyMetabase={() => copyMetabase(contextMenu.query)}
           onDelete={() => setPendingDelete(contextMenu.query)}
           onClose={() => setContextMenu(null)}
         />

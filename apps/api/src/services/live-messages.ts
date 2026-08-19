@@ -12,9 +12,15 @@ const NUDGE_PREVIEW_LEN = 140;
 export interface LiveMessage {
   id: string;
   from_session_id: string;
+  /** Human-readable sender label used for terminal nudges, when known. */
+  from_label?: string;
   to_session_id: string;
   content: string;
   created_at: string;
+  /** Exact terminal nudge text produced on first delivery, for faithful redelivery. */
+  nudge_text?: string;
+  /** Set on read tombstones: when the recipient drained this message. */
+  read_at?: string;
 }
 
 export interface LiveDeliveryResult {
@@ -24,11 +30,25 @@ export interface LiveDeliveryResult {
   delivery_error?: string;
 }
 
-const KEY_PREFIX = 'livemsg:';
+const DEFAULT_KEY_PREFIX = 'livemsg:';
 const TTL_SECONDS = 86400; // 24 hours
+// Short-lived "✓ read" tombstones so the viewer can show a delivered-and-read
+// confirmation for a moment instead of the message silently vanishing the
+// instant the recipient's check_live_messages drains the inbox.
+const READ_TTL_SECONDS = 1800; // 30 minutes
+
+function keyPrefix(): string {
+  return process.env.LIVE_MESSAGES_KEY_PREFIX || DEFAULT_KEY_PREFIX;
+}
 
 function inboxKey(sessionId: string): string {
-  return `${KEY_PREFIX}${sessionId}`;
+  return `${keyPrefix()}${sessionId}`;
+}
+
+// Tombstone key lives under a `read:` sub-namespace of the same prefix, so it
+// honors the test-injectable prefix and is easy to tell apart from inbox keys.
+function readKey(sessionId: string): string {
+  return `${keyPrefix()}read:${sessionId}`;
 }
 
 function generateId(): string {
@@ -39,14 +59,16 @@ export async function sendLiveMessage(
   fromSessionId: string,
   toSessionId: string,
   content: string,
-  opts?: { persist?: boolean }
+  opts?: { persist?: boolean; fromLabel?: string; nudgeText?: string }
 ): Promise<LiveMessage> {
   const msg: LiveMessage = {
     id: generateId(),
     from_session_id: fromSessionId,
+    ...(opts?.fromLabel ? { from_label: opts.fromLabel } : {}),
     to_session_id: toSessionId,
     content,
     created_at: new Date().toISOString(),
+    ...(opts?.nudgeText ? { nudge_text: opts.nudgeText } : {}),
   };
 
   if (opts?.persist !== false) {
@@ -79,13 +101,9 @@ export async function deliverLiveMessage(
     ?? (opts?.fromNickname
       ? `${opts.fromNickname} (${fromSessionId})`
       : fromSessionId);
-  const flat = content.replace(/\s+/g, ' ').trim();
-  const isShort = flat.length <= NUDGE_SHORT_THRESHOLD;
-  const nudge = isShort
-    ? (opts?.fromNickname || opts?.senderLabel
-        ? `Live message from ${sender}: ${flat}`
-        : flat)
-    : `Message from ${sender}: ${flat.slice(0, NUDGE_PREVIEW_LEN)}… (use check_live_messages to read)`;
+  const prefixShort = !!(opts?.fromNickname || opts?.senderLabel);
+  const nudge = buildNudge(content, sender, { prefixShort });
+  const isShort = content.replace(/\s+/g, ' ').trim().length <= NUDGE_SHORT_THRESHOLD;
 
   let delivered = false;
   let deliveryMethod: LiveDeliveryResult['delivery_method'];
@@ -115,7 +133,11 @@ export async function deliverLiveMessage(
 
   // Persist only if the iTerm delivery missed or the message is too long to inline.
   const persist = !(isShort && delivered);
-  const message = await sendLiveMessage(fromSessionId, toSessionId, content, { persist });
+  const message = await sendLiveMessage(fromSessionId, toSessionId, content, {
+    persist,
+    fromLabel: sender,
+    nudgeText: nudge,
+  });
   return { message, delivered, delivery_method: deliveryMethod, delivery_error: deliveryError };
 }
 
@@ -132,6 +154,21 @@ export async function checkLiveMessages(
   if (!opts?.peek && raw.length > 0) {
     // Clear read messages
     await redis.ltrim(key, raw.length, -1);
+    // Leave a short-lived read tombstone per cleared message so the viewer can
+    // show a "✓ read" confirmation instead of the row vanishing instantly.
+    const rkey = readKey(sessionId);
+    const readAt = new Date().toISOString();
+    // `raw` is newest-first (inbox uses lpush). LPUSH with multiple args leaves
+    // the last arg at the head, so reverse first to keep the tombstone list
+    // newest-first too — matching the pending-message ordering in the viewer.
+    const tombstones = raw
+      .map((s) => {
+        const msg = JSON.parse(s) as LiveMessage;
+        return JSON.stringify({ ...msg, read_at: readAt });
+      })
+      .reverse();
+    await redis.lpush(rkey, ...tombstones);
+    await redis.expire(rkey, READ_TTL_SECONDS);
   }
 
   return raw.map((s) => JSON.parse(s) as LiveMessage);
@@ -140,6 +177,126 @@ export async function checkLiveMessages(
 export async function countLiveMessages(sessionId: string): Promise<number> {
   const redis = getRedis();
   return redis.llen(inboxKey(sessionId));
+}
+
+export interface InboxSummary {
+  to_session_id: string;
+  count: number;
+  messages: LiveMessage[];
+  /** Recently-read messages (short-lived tombstones), newest first. */
+  read: LiveMessage[];
+}
+
+/**
+ * Non-destructively read every pending inbox across all sessions, plus any
+ * short-lived "✓ read" tombstones. Used by the UI live-message viewer to
+ * surface queued messages out-of-band (e.g. when a recipient session's own
+ * check_live_messages read path is broken) and to show a brief confirmation
+ * after a message is drained. Never clears — this is a peek over the keyspace.
+ */
+export async function listAllInboxes(): Promise<InboxSummary[]> {
+  const redis = getRedis();
+  const keys: string[] = [];
+  const prefix = keyPrefix();
+  const readInfix = 'read:';
+  let cursor = '0';
+  do {
+    const [next, batch] = await redis.scan(cursor, 'MATCH', `${prefix}*`, 'COUNT', 100);
+    cursor = next;
+    keys.push(...batch);
+  } while (cursor !== '0');
+
+  const parseList = (raw: string[]): LiveMessage[] =>
+    raw
+      .map((s) => {
+        try { return JSON.parse(s) as LiveMessage; } catch { return null; }
+      })
+      .filter((m): m is LiveMessage => m != null);
+
+  // Group both the pending inbox key and the read-tombstone key for a session
+  // under one summary, so an inbox with only tombstones still surfaces.
+  const bySession = new Map<string, InboxSummary>();
+  const ensure = (sid: string): InboxSummary => {
+    let s = bySession.get(sid);
+    if (!s) { s = { to_session_id: sid, count: 0, messages: [], read: [] }; bySession.set(sid, s); }
+    return s;
+  };
+
+  for (const key of keys) {
+    const suffix = key.slice(prefix.length);
+    const raw = await redis.lrange(key, 0, -1);
+    if (raw.length === 0) continue;
+    if (suffix.startsWith(readInfix)) {
+      ensure(suffix.slice(readInfix.length)).read = parseList(raw);
+    } else {
+      const summary = ensure(suffix);
+      summary.messages = parseList(raw);
+      summary.count = summary.messages.length;
+    }
+  }
+
+  return [...bySession.values()];
+}
+
+/**
+ * Re-attempt synchronous delivery (iTerm or daemon-PTY) of a message that is
+ * already sitting in the recipient's Redis inbox, without creating a duplicate
+ * record. Looks the message up by id, rebuilds the same nudge text
+ * deliverLiveMessage uses, and re-runs the terminal delivery path.
+ */
+export async function redeliverLiveMessage(
+  toSessionId: string,
+  messageId: string,
+): Promise<{ found: boolean; delivered: boolean; delivery_method?: LiveDeliveryResult['delivery_method']; delivery_error?: string; message?: LiveMessage }> {
+  const redis = getRedis();
+  const raw = await redis.lrange(inboxKey(toSessionId), 0, -1);
+  const entry = raw.find((s) => {
+    try { return (JSON.parse(s) as LiveMessage).id === messageId; } catch { return false; }
+  });
+  if (!entry) return { found: false, delivered: false };
+  const message = JSON.parse(entry) as LiveMessage;
+
+  const nudge = message.nudge_text
+    ?? buildNudge(message.content, message.from_label ?? message.from_session_id, { prefixShort: !!message.from_label });
+
+  let delivered = false;
+  let deliveryMethod: LiveDeliveryResult['delivery_method'];
+  let deliveryError: string | undefined;
+  try {
+    const session = await getActiveSessionBySessionId(toSessionId);
+    if (session?.terminal_session_id) {
+      const result = await deliverViaIterm(session.terminal_session_id, nudge);
+      delivered = result.delivered;
+      deliveryMethod = 'iterm';
+      deliveryError = result.error;
+    } else if (session?.pid) {
+      const result = await deliverViaDaemonPty(toSessionId, nudge, session.pid);
+      delivered = result.delivered;
+      deliveryMethod = 'daemon-pty';
+      deliveryError = result.error;
+    } else {
+      deliveryError = 'recipient session is not active (no terminal or PTY to deliver to)';
+    }
+  } catch (err: any) {
+    delivered = false;
+    deliveryError = err?.message || String(err);
+  }
+
+  return { found: true, delivered, delivery_method: deliveryMethod, delivery_error: deliveryError, message };
+}
+
+/**
+ * Build the terminal nudge text for a message. Shared by deliverLiveMessage
+ * (first send) and redeliverLiveMessage (manual retry) so both paths produce
+ * identical text. Short messages are typed in full; long ones get a preview
+ * plus a check_live_messages hint.
+ */
+function buildNudge(content: string, fromLabel: string, opts?: { prefixShort?: boolean }): string {
+  const flat = content.replace(/\s+/g, ' ').trim();
+  const isShort = flat.length <= NUDGE_SHORT_THRESHOLD;
+  return isShort
+    ? (opts?.prefixShort ? `Live message from ${fromLabel}: ${flat}` : flat)
+    : `Message from ${fromLabel}: ${flat.slice(0, NUDGE_PREVIEW_LEN)}… (use check_live_messages to read)`;
 }
 
 export async function deleteLiveMessage(
@@ -158,6 +315,25 @@ export async function deleteLiveMessage(
       if (msg.from_session_id !== fromSessionId) {
         return { deleted: false };
       }
+      await redis.lrem(key, 1, entry);
+      return { deleted: true, message: msg };
+    }
+  }
+
+  return { deleted: false };
+}
+
+export async function dismissLiveMessage(
+  toSessionId: string,
+  messageId: string,
+): Promise<{ deleted: boolean; message?: LiveMessage }> {
+  const redis = getRedis();
+  const key = inboxKey(toSessionId);
+  const raw = await redis.lrange(key, 0, -1);
+
+  for (const entry of raw) {
+    const msg = JSON.parse(entry) as LiveMessage;
+    if (msg.id === messageId) {
       await redis.lrem(key, 1, entry);
       return { deleted: true, message: msg };
     }

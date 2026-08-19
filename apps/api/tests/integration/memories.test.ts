@@ -9,6 +9,7 @@ process.env.DATABASE_URL = TEST_DATABASE_URL;
 import projectRoutes from '../../src/routes/projects';
 import projectMemoryRoutes from '../../src/routes/project-memories';
 import relationRoutes from '../../src/routes/relations';
+import memoryRoutes from '../../src/routes/memories';
 
 describe('Memory Integration Tests', () => {
   let app: FastifyInstance;
@@ -20,6 +21,7 @@ describe('Memory Integration Tests', () => {
     app.register(projectRoutes, { prefix: '/api/projects' });
     app.register(projectMemoryRoutes, { prefix: '/api/projects/:projectId/memories' });
     app.register(relationRoutes, { prefix: '/api/relations' });
+    app.register(memoryRoutes, { prefix: '/api/memories' });
 
     client = new Client({ connectionString: TEST_DATABASE_URL });
     await client.connect();
@@ -1218,6 +1220,85 @@ describe('Memory Integration Tests', () => {
       expect(newRes.statusCode).toBe(200);
       const body = JSON.parse(newRes.payload);
       expect(body.memory.title).toBe('New Unique Title');
+    });
+  });
+
+  describe('Resolve by UUID prefix (id_prefix)', () => {
+    let handleSeq = 0;
+    async function createMemory(title: string): Promise<string> {
+      const handle = `id-prefix-test-${handleSeq++}`;
+      const res = await app.inject({
+        method: 'POST',
+        url: `/api/projects/${projectId}/memories`,
+        payload: { handle, title, content: 'body', type: 'decision' },
+      });
+      expect(res.statusCode).toBe(201);
+      return JSON.parse(res.payload).memory.id as string;
+    }
+
+    it('resolves a memory by an 8-character id prefix', async () => {
+      const id = await createMemory('Prefix Target');
+      const prefix = id.slice(0, 8);
+
+      const res = await app.inject({
+        method: 'GET',
+        url: `/api/memories?id_prefix=${prefix}&compact=true`,
+      });
+      expect(res.statusCode).toBe(200);
+      const body = JSON.parse(res.payload);
+      const ids = body.memories.map((m: any) => m.id);
+      expect(ids).toContain(id);
+    });
+
+    it('returns all memories sharing a broader prefix', async () => {
+      const id1 = await createMemory('Shared Prefix A');
+      const id2 = await createMemory('Shared Prefix B');
+      // UUIDv7 ids share a leading timestamp slice when created close together.
+      // Use the longest common prefix of the two ids so both match.
+      let common = '';
+      for (let i = 0; i < id1.length; i++) {
+        if (id1[i] === id2[i]) common += id1[i];
+        else break;
+      }
+      // Ensure we have at least the 4-char minimum to query with.
+      expect(common.replace(/-/g, '').length).toBeGreaterThanOrEqual(4);
+
+      const res = await app.inject({
+        method: 'GET',
+        url: `/api/memories?id_prefix=${common}&compact=true&limit=100`,
+      });
+      expect(res.statusCode).toBe(200);
+      const ids = JSON.parse(res.payload).memories.map((m: any) => m.id);
+      expect(ids).toContain(id1);
+      expect(ids).toContain(id2);
+    });
+
+    it('returns an empty result for a non-matching prefix', async () => {
+      await createMemory('No Match');
+      const res = await app.inject({
+        method: 'GET',
+        url: `/api/memories?id_prefix=ffffffff&compact=true`,
+      });
+      expect(res.statusCode).toBe(200);
+      const body = JSON.parse(res.payload);
+      expect(body.memories).toHaveLength(0);
+      expect(body.pagination.total_count).toBe(0);
+    });
+
+    it('rejects a prefix shorter than 4 hex characters', async () => {
+      const res = await app.inject({
+        method: 'GET',
+        url: `/api/memories?id_prefix=01`,
+      });
+      expect(res.statusCode).toBe(400);
+    });
+
+    it('rejects a non-hex prefix', async () => {
+      const res = await app.inject({
+        method: 'GET',
+        url: `/api/memories?id_prefix=zzzz`,
+      });
+      expect(res.statusCode).toBe(400);
     });
   });
 });

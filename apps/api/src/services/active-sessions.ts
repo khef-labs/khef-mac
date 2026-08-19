@@ -26,6 +26,7 @@ import { execFile } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import type { PoolClient } from 'pg';
 import { query, querySingle, getClient } from '../db/client';
 import pool from '../db/client';
 import { logger } from '../lib/logger';
@@ -33,10 +34,15 @@ import { uniqueNickname, type LengthConstraints } from './nickname-generator';
 import { listDaemonPtyPids } from './pty-daemon';
 import {
   readCodexSessionMeta,
+  readClaudeAgentName,
   syncOneSessionFile,
   loadSessionProjectMap,
   type CodexSessionMeta,
 } from './session-sync';
+import {
+  getSessionIdentityScopeByName,
+  SessionIdentityValidationError,
+} from './session-identities';
 
 const log = logger.child({ component: 'active-sessions' });
 
@@ -407,9 +413,19 @@ async function loadProjectMap(): Promise<Map<string, string>> {
 }
 
 /**
- * Resolve assistant handle to UUID.
+ * Resolve assistant handle to UUID. Accepts an optional already-acquired client
+ * so callers inside a transaction can run the lookup on the same connection
+ * instead of grabbing a second pool connection (which, under a held
+ * transaction, contends with itself and can exhaust connectionTimeoutMillis).
  */
-async function getAssistantId(handle: string): Promise<string | null> {
+async function getAssistantId(handle: string, client?: PoolClient): Promise<string | null> {
+  if (client) {
+    const res = await client.query<{ id: string }>(
+      'SELECT id FROM assistants WHERE handle = $1',
+      [handle]
+    );
+    return res.rows[0]?.id ?? null;
+  }
   const result = await querySingle<{ id: string }>(
     'SELECT id FROM assistants WHERE handle = $1',
     [handle]
@@ -435,7 +451,9 @@ export async function refreshActiveSessionsCache(scanned: ActiveSession[]): Prom
     for (const session of scanned) {
       let assistantId = assistantCache.get(session.assistant);
       if (!assistantId) {
-        const id = await getAssistantId(session.assistant);
+        // Run on the held transaction client — not the pool — so the scanner
+        // does not acquire a second connection while its transaction is open.
+        const id = await getAssistantId(session.assistant, client);
         if (!id) continue;
         assistantId = id;
         assistantCache.set(session.assistant, id);
@@ -624,6 +642,16 @@ export async function getCachedActiveSessionsWithLiveness(filters?: {
 
 /**
  * Get a single active session by its session_id (file UUID).
+ *
+ * The same session UUID can appear on more than one row (e.g. a phantom
+ * claude-code row plus the real codex-cli row, or an old inactive row that was
+ * never cleaned up). Callers that target delivery read terminal_session_id/pid
+ * off this row, so we order:
+ *   1. ACTIVE rows first
+ *   2. among those, DELIVERY-CAPABLE rows first (terminal_session_id or pid set)
+ *      — a newer phantom row with no delivery target must not shadow an older
+ *      row that actually has one
+ *   3. then most recently seen
  */
 export async function getActiveSessionBySessionId(sessionId: string): Promise<ActiveSessionRow | null> {
   return querySingle<ActiveSessionRow>(
@@ -656,7 +684,12 @@ export async function getActiveSessionBySessionId(sessionId: string): Promise<Ac
     FROM sessions s
     JOIN assistants a ON a.id = s.assistant_id
     LEFT JOIN projects p ON p.id = s.project_id
-    WHERE s.session_id = $1`,
+    WHERE s.session_id = $1
+    ORDER BY
+      (s.status = 'active') DESC,
+      (s.terminal_session_id IS NOT NULL OR s.pid IS NOT NULL) DESC,
+      s.last_seen_at DESC
+    LIMIT 1`,
     [sessionId]
   );
 }
@@ -748,6 +781,24 @@ export async function heartbeatSession(
   opts: HeartbeatOptions = {}
 ): Promise<void> {
   const { pid, terminalSessionId, assistantHandle, projectPath } = opts;
+
+  // Reject a heartbeat whose supplied PID is already dead. An orphaned wrapper
+  // (e.g. a stale codeks process) can keep posting heartbeats for a session
+  // UUID with its own PID/terminal_session_id; if that PID is gone we must not
+  // let it clobber the live row's pid/terminal_session_id and steal live-message
+  // delivery. We still record presence (last_seen_at) but drop the dead PID and
+  // its terminal so the upsert below cannot overwrite a healthy target.
+  let effectivePid: number | undefined = pid;
+  let effectiveTerminalSessionId: string | null | undefined = terminalSessionId;
+  // PID actually persisted on the row (incoming PID on takeover, else the
+  // incumbent's). Used only for the closing log line so it reflects reality.
+  let heartbeatLandedPid: number | null = null;
+  if (pid != null && !isPidAlive(pid)) {
+    log.warn({ sessionId, pid }, 'Ignoring heartbeat PID — process is already dead');
+    effectivePid = undefined;
+    effectiveTerminalSessionId = undefined;
+  }
+
   // Infer the assistant from the transcript path when the caller did not
   // pass one explicitly. Codex transcripts live under ~/.codex/sessions and
   // Claude Code transcripts under ~/.claude/projects; without this inference
@@ -758,7 +809,7 @@ export async function heartbeatSession(
   const codexSessionsRoot = path.join(os.homedir(), '.codex', 'sessions');
   const resolvedAssistantHandle = assistantHandle
     ?? (filePath.startsWith(codexSessionsRoot + path.sep) ? 'codex-cli' : 'claude-code');
-  const normalizedTerminalSessionId = normalizeTerminalSessionId(terminalSessionId);
+  const normalizedTerminalSessionId = normalizeTerminalSessionId(effectiveTerminalSessionId);
 
   // Derive project_dir. Claude: from the ~/.claude/projects/<encoded>/ path.
   // Codex: encode the cwd the same way (slash → dash) so project_dir means
@@ -797,18 +848,61 @@ export async function heartbeatSession(
   try {
     await client.query('BEGIN');
 
-    // If a PID is provided, clear it from any other active session
+    // If a live PID is provided, clear it from any other active session
     // (handles /clear — same terminal, new session ID)
-    if (pid) {
+    if (effectivePid) {
       await client.query(
         `UPDATE sessions
          SET pid = NULL, status = 'inactive', updated_at = NOW()
          WHERE pid = $1 AND session_id != $2 AND status = 'active'`,
-        [pid, sessionId]
+        [effectivePid, sessionId]
       );
     }
 
-    // Upsert this session using the UNIQUE(assistant_id, session_id) constraint
+    // Guard against two wrappers heartbeating the same session UUID from
+    // different terminals. The rightful owner of pid/terminal_session_id is
+    // whoever currently has a LIVE pid on the row. When a second wrapper
+    // heartbeats with a different (also-live) pid, it must NOT overwrite the
+    // established owner's terminal_session_id — otherwise live-message delivery
+    // would target the wrong iTerm pane. We still refresh last_seen_at so the
+    // session stays active, but the pid/terminal fields belong to the incumbent.
+    const existing = await client.query<{ pid: number | null; terminal_session_id: string | null }>(
+      `SELECT pid, terminal_session_id FROM sessions
+       WHERE assistant_id = $1 AND session_id = $2`,
+      [assistantId, sessionId]
+    );
+    const existingRow = existing.rows[0];
+    const incumbentHasLivePid =
+      existingRow?.pid != null &&
+      existingRow.pid !== effectivePid &&
+      isPidAlive(existingRow.pid);
+
+    // Take over pid/terminal whenever there is no live incumbent owning the
+    // row. This includes terminal-only heartbeats (pid optional in the public
+    // contract): a heartbeat carrying just terminal_session_id must still be
+    // able to record it when no other live PID owns the session. If a different
+    // live pid already owns the row, keep the incumbent's values.
+    const takeOver = !incumbentHasLivePid;
+    if (incumbentHasLivePid) {
+      log.warn(
+        { sessionId, incomingPid: effectivePid, incumbentPid: existingRow?.pid },
+        'Refusing heartbeat takeover — session UUID already owned by a different live PID',
+      );
+    }
+
+    const upsertPid = takeOver ? effectivePid : null;
+    const upsertTerminal = takeOver ? normalizedTerminalSessionId : null;
+    // pid is COALESCE(EXCLUDED.pid, sessions.pid): incoming pid wins, else the
+    // incumbent's is preserved. Mirror that for the closing log line.
+    heartbeatLandedPid = (upsertPid ?? existingRow?.pid) ?? null;
+
+    // Upsert this session using the UNIQUE(assistant_id, session_id) constraint.
+    //   pid: COALESCE so a non-takeover heartbeat (null bind) preserves the
+    //     incumbent's pid instead of clobbering it.
+    //   terminal_session_id: on takeover ($8 = true) the incoming value is
+    //     authoritative even when null (the rightful owner may have no iTerm
+    //     terminal); on a non-takeover heartbeat ($8 = false) the incumbent's
+    //     terminal is preserved.
     await client.query(
       `INSERT INTO sessions (session_id, assistant_id, project_id, file_path, project_dir, pid, terminal_session_id, status, last_seen_at, first_seen_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', NOW(), NOW())
@@ -817,11 +911,11 @@ export async function heartbeatSession(
          file_path = EXCLUDED.file_path,
          project_dir = COALESCE(EXCLUDED.project_dir, sessions.project_dir),
          pid = COALESCE(EXCLUDED.pid, sessions.pid),
-         terminal_session_id = EXCLUDED.terminal_session_id,
+         terminal_session_id = CASE WHEN $8 THEN EXCLUDED.terminal_session_id ELSE sessions.terminal_session_id END,
          status = 'active',
          last_seen_at = NOW(),
          updated_at = NOW()`,
-      [sessionId, assistantId, projectId, filePath, projectDir, pid ?? null, normalizedTerminalSessionId]
+      [sessionId, assistantId, projectId, filePath, projectDir, upsertPid ?? null, upsertTerminal, takeOver]
     );
 
     await client.query('COMMIT');
@@ -832,7 +926,10 @@ export async function heartbeatSession(
     client.release();
   }
 
-  log.info({ sessionId, assistantHandle: resolvedAssistantHandle, projectDir, pid: pid ?? null }, 'Session heartbeat registered');
+  log.info(
+    { sessionId, assistantHandle: resolvedAssistantHandle, projectDir, pid: heartbeatLandedPid ?? null },
+    'Session heartbeat registered',
+  );
 }
 
 /**
@@ -842,11 +939,20 @@ export async function heartbeatSession(
  * If `requestedNickname` is provided, the session claims that name (allows
  * sharing — multiple sessions can hold the same nickname, e.g. for broadcast).
  * If not provided and the session already has a nickname, returns it.
+ *
+ * Claude Code agent-view sessions (the `claude agents` grid / background agents)
+ * are NOT auto-nicknamed: every switch/dispatch in that grid spawns a fresh
+ * session_id carrying the same `agent-name` marker, so auto-generating a
+ * nickname for each produces a churn of throwaway names (torie → gerda → sue →
+ * …) for what the user experiences as one task. Those sessions surface under
+ * their agent-name / task label instead. An explicit `requestedNickname` still
+ * claims a name (so a user can name one deliberately).
+ *
  * Otherwise auto-generates a unique one.
  */
 export async function assignNickname(sessionId: string, requestedNickname?: string): Promise<string | null> {
-  const existing = await querySingle<{ nickname: string | null }>(
-    'SELECT nickname FROM sessions WHERE session_id = $1',
+  const existing = await querySingle<{ nickname: string | null; file_path: string | null }>(
+    'SELECT nickname, file_path FROM sessions WHERE session_id = $1',
     [sessionId]
   );
 
@@ -866,6 +972,16 @@ export async function assignNickname(sessionId: string, requestedNickname?: stri
   }
 
   if (existing.nickname) return existing.nickname;
+
+  // Skip auto-nicknaming Claude Code agent-view / background-agent sessions.
+  // Detected by the `agent-name` marker near the top of the transcript.
+  if (existing.file_path) {
+    const agentName = await readClaudeAgentName(existing.file_path);
+    if (agentName) {
+      log.info({ sessionId, agentName }, 'Skipping auto-nickname for agent-view session');
+      return null;
+    }
+  }
 
   const nickname = await generateNickname();
   await query(
@@ -989,6 +1105,12 @@ export async function resolveSessionIds(identifier: string): Promise<string[]> {
     // 0 matches or ambiguous (2+) — fall through
   }
 
+  const identityScope = await maybeGetSessionIdentityScopeByName(identifier);
+  if (identityScope) {
+    const currentHolder = identityScope.members.find((member) => member.is_current);
+    return currentHolder?.status === 'active' ? [currentHolder.session_id] : [];
+  }
+
   // Nickname lookup — may return multiple active sessions sharing the same name.
   // Filter out stale active sessions: if the most recent session with this nickname
   // is inactive, any older "active" sessions are stale (never properly deactivated).
@@ -1010,11 +1132,27 @@ export async function resolveSessionIds(identifier: string): Promise<string[]> {
  * Returns the session_id if found, null otherwise.
  */
 export async function findInactiveSession(nickname: string): Promise<string | null> {
+  const identityScope = await maybeGetSessionIdentityScopeByName(nickname);
+  if (identityScope) {
+    const currentHolder = identityScope.members.find((member) => member.is_current);
+    if (currentHolder && currentHolder.status !== 'active') return currentHolder.session_id;
+    return null;
+  }
+
   const row = await querySingle<{ session_id: string }>(
     `SELECT session_id FROM sessions WHERE nickname = $1 AND status = 'inactive' ORDER BY last_seen_at DESC LIMIT 1`,
     [nickname.toLowerCase()]
   );
   return row?.session_id ?? null;
+}
+
+async function maybeGetSessionIdentityScopeByName(name: string) {
+  try {
+    return await getSessionIdentityScopeByName(name);
+  } catch (err) {
+    if (err instanceof SessionIdentityValidationError) return null;
+    throw err;
+  }
 }
 
 /**

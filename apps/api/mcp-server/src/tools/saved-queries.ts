@@ -145,6 +145,10 @@ export const tools: Tool[] = [
           type: "string",
           description: "Session that owns this query (for private/shared scoping). Optional.",
         },
+        folder: {
+          type: "string",
+          description: "Folder name to file the query under (upsert-by-name within the query's connection: matched case-insensitively, created when missing). Pass an empty string to leave the query Ungrouped.",
+        },
         params: {
           type: "array",
           description: "Declared parameters that map to `:name` tokens in the SQL.",
@@ -177,6 +181,10 @@ export const tools: Tool[] = [
         schema_scope: { type: "string" },
         is_shared: { type: "boolean" },
         is_readonly: { type: "boolean" },
+        folder: {
+          type: "string",
+          description: "Folder name to move the query into (upsert-by-name within the query's connection: matched case-insensitively, created when missing). Pass an empty string to move it back to Ungrouped.",
+        },
         params: {
           type: "array",
           description: "Replaces all existing params if provided.",
@@ -339,7 +347,14 @@ export async function handleTool(
     }
 
     case "create_saved_query": {
+      let folderId: string | null | undefined = undefined;
+      if (typeof args.folder === "string") {
+        folderId = args.folder.trim()
+          ? await resolveFolderIdByName(client, args.connection_id as string, args.folder as string)
+          : null;
+      }
       const result = await client.createSavedQuery({
+        folder_id: folderId,
         name: args.name as string,
         handle: args.handle as string,
         sql: args.sql as string | undefined,
@@ -357,7 +372,21 @@ export async function handleTool(
     }
 
     case "update_saved_query": {
+      let folderId: string | null | undefined = undefined;
+      if (typeof args.folder === "string") {
+        if (!args.folder.trim()) {
+          folderId = null;
+        } else {
+          const existing = (await client.getSavedQuery(args.id as string)) as {
+            saved_query: { connection_id: string | null };
+          };
+          const connId = (args.connection_id as string | undefined) ?? existing.saved_query.connection_id;
+          if (!connId) throw new Error("Cannot resolve folder: query has no connection");
+          folderId = await resolveFolderIdByName(client, connId, args.folder as string);
+        }
+      }
       const result = await client.updateSavedQuery(args.id as string, {
+        folder_id: folderId,
         name: args.name as string | undefined,
         handle: args.handle as string | undefined,
         sql: args.sql as string | undefined,
@@ -434,4 +463,27 @@ export async function handleTool(
     default:
       return null;
   }
+}
+
+/**
+ * Upsert-by-name folder resolution: case-insensitive match against the
+ * connection's existing folders, creating the folder when absent.
+ */
+async function resolveFolderIdByName(
+  client: any,
+  connectionId: string | undefined,
+  name: string
+): Promise<string> {
+  if (!connectionId) throw new Error("folder requires connection_id");
+  const trimmed = name.trim();
+  const { folders } = (await client.listSavedQueryFolders(connectionId)) as {
+    folders: Array<{ id: string; name: string }>;
+  };
+  const match = folders.find((f) => f.name.toLowerCase() === trimmed.toLowerCase());
+  if (match) return match.id;
+  const { folder } = (await client.createSavedQueryFolder({
+    connection_id: connectionId,
+    name: trimmed,
+  })) as { folder: { id: string } };
+  return folder.id;
 }

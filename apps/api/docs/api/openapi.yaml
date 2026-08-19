@@ -55,6 +55,8 @@ tags:
     description: gcloud CLI account and health helpers
   - name: active-sessions
     description: Active session detection via PID liveness, fuser, and mtime heuristics
+  - name: session-identities
+    description: Named session identities that can move between physical sessions
   - name: vector
     description: Semantic vector search (memories and source code)
   - name: synced-sessions
@@ -332,6 +334,12 @@ paths:
     $ref: paths/active-sessions.yaml#/ActiveSessionsHeartbeat
   /api/active-sessions/by-session-id/{sessionId}:
     $ref: paths/active-sessions.yaml#/ActiveSessionsBySessionIdById
+  /api/session-identities/by-session/{sessionId}:
+    $ref: paths/session-identities.yaml#/SessionIdentitiesBySessionById
+  /api/session-identities/{name}:
+    $ref: paths/session-identities.yaml#/SessionIdentitiesByName
+  /api/session-identities/{name}/assume:
+    $ref: paths/session-identities.yaml#/SessionIdentitiesByNameAssume
   /api/vector/search:
     $ref: paths/vector.yaml#/VectorSearch
   /api/vector/source/search:
@@ -472,12 +480,18 @@ paths:
     $ref: paths/dbx.yaml#/DbxScripts
   /api/dbx/scripts/{id}:
     $ref: paths/dbx.yaml#/DbxScriptsById
+  /api/dbx/saved-query-folders:
+    $ref: paths/dbx.yaml#/DbxSavedQueryFolders
+  /api/dbx/saved-query-folders/{id}:
+    $ref: paths/dbx.yaml#/DbxSavedQueryFoldersById
   /api/dbx/saved-queries:
     $ref: paths/dbx.yaml#/DbxSavedQueries
   /api/dbx/saved-queries/recent:
     $ref: paths/dbx.yaml#/DbxSavedQueriesRecent
   /api/dbx/saved-queries/{id}:
     $ref: paths/dbx.yaml#/DbxSavedQueriesById
+  /api/dbx/saved-queries/{id}/metabase:
+    $ref: paths/dbx.yaml#/DbxSavedQueriesByIdMetabase
   /api/dbx/saved-queries/{id}/favorite:
     $ref: paths/dbx.yaml#/DbxSavedQueriesByIdFavorite
   /api/dbx/saved-queries/{id}/run:
@@ -725,6 +739,16 @@ components:
       $ref: components/schemas.yaml#/SessionSummarySnapshotDetail
     SessionSummaryResponse:
       $ref: components/schemas.yaml#/SessionSummaryResponse
+    SessionIdentity:
+      $ref: components/schemas.yaml#/SessionIdentity
+    SessionIdentityMember:
+      $ref: components/schemas.yaml#/SessionIdentityMember
+    SessionIdentityArtifactCounts:
+      $ref: components/schemas.yaml#/SessionIdentityArtifactCounts
+    SessionIdentityResponse:
+      $ref: components/schemas.yaml#/SessionIdentityResponse
+    AssumeSessionIdentityBody:
+      $ref: components/schemas.yaml#/AssumeSessionIdentityBody
     BackupFile:
       $ref: components/schemas.yaml#/BackupFile
     RestoreResponse:

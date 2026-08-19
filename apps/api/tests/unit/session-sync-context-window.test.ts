@@ -175,7 +175,7 @@ describe('parseClaudeSession: synthetic live-message nudge filtering (plan 019ec
       // The junk: the completion notifier typed into the terminal as a user turn.
       userStringTurn({
         ts: '2026-06-16T20:05:00.000Z',
-        text: 'Live message from kdag:notifier: Your session summary just landed (delta, 6m fix). Safe to /compact and /rehydrate.',
+        text: 'Live message from kdag:notifier: Your session summary just landed (delta, 6m fix). Safe to /compact.',
       }),
     ]);
 

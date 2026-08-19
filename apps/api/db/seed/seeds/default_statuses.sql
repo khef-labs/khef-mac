@@ -11,6 +11,7 @@
 -- api -> draft
 -- reference -> active
 -- assistant-rule -> active
+-- plan -> draft
 -- knowledge -> current (parent fallback)
 -- commands -> unverified (knowledge child)
 -- context -> current (knowledge child)

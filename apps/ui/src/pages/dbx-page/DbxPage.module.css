@@ -158,6 +158,56 @@
   opacity: 0.7;
 }
 
+.connectionGroupLabel {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px var(--space-3) 2px var(--space-3);
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 14px;
+  font-weight: 600;
+}
+
+.connectionGroupActive {
+  color: var(--fg);
+}
+
+.connectionGroup {
+  position: relative;
+  padding-bottom: 4px;
+}
+
+.connectionGroup::before {
+  content: '';
+  position: absolute;
+  left: 18px;
+  top: 21px;
+  bottom: 6px;
+  width: 1px;
+  background: var(--border);
+  opacity: 0.75;
+}
+
+.connectionGroup .scriptItem {
+  margin-left: 18px;
+  padding-left: 10px;
+}
+
+.connectionGroupName {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.connectionGroupCount {
+  margin-left: auto;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  opacity: 0.75;
+}
+
 /* ── Tree nodes ── */
 .treeNode {
   display: flex;
@@ -225,6 +275,20 @@
   transition: all var(--transition-fast);
 }
 .scriptItem:hover { background: var(--border-subtle); color: var(--fg); }
+
+.scriptItemLabel {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.scriptEmpty {
+  padding: 8px 14px;
+  font-size: 11px;
+  color: var(--muted);
+}
 
 .savedQueriesPanel {
   display: flex;
@@ -1350,3 +1414,95 @@
   border: 1px solid var(--error);
 }
 .conflictDangerBtn:hover { opacity: 0.9; }
+
+/* ── Saved-query folders ── */
+
+.folderGroup {
+  display: contents;
+}
+
+.folderHeader {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px 3px 18px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  cursor: pointer;
+  user-select: none;
+
+  &:hover .folderActions { opacity: 1; }
+  &:hover { color: var(--text); }
+}
+
+.folderHeaderStatic {
+  cursor: default;
+  padding-left: 30px;
+
+  &:hover { color: var(--text-muted); }
+}
+
+.folderName {
+  font-weight: 600;
+  letter-spacing: 0.3px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.folderCount {
+  color: var(--text-muted);
+  font-size: 10px;
+}
+
+.folderActions {
+  display: flex;
+  gap: 2px;
+  margin-left: auto;
+  opacity: 0;
+  transition: opacity 0.1s;
+}
+
+.folderActionBtn {
+  background: none;
+  border: none;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 1px 3px;
+  border-radius: 3px;
+  display: flex;
+  align-items: center;
+
+  &:hover { color: var(--accent); background: var(--bg-hover, rgba(255,255,255,0.06)); }
+}
+
+.folderRenameInput {
+  flex: 1;
+  min-width: 0;
+  background: var(--bg);
+  border: 1px solid var(--accent);
+  border-radius: 3px;
+  color: var(--text);
+  font-size: 10.5px;
+  padding: 1px 5px;
+  outline: none;
+}
+
+.folderGroup .scriptItem {
+  padding-left: 30px;
+}
+
+.contextMenuInput {
+  display: block;
+  width: calc(100% - 16px);
+  margin: 4px 8px 6px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text);
+  font-size: 12px;
+  padding: 4px 8px;
+  outline: none;
+
+  &:focus { border-color: var(--accent); }
+}

@@ -71,6 +71,14 @@ ProjectsByIdMemories:
         description: Filter by exact memory title
         schema:
           type: string
+      - name: id_prefix
+        in: query
+        description: >-
+          Resolve memories by a leading slice of their UUID (e.g. "019eac9b").
+          Case-insensitive; dashes are allowed. Requires at least 4 hex
+          characters. Returns 0, 1, or many matches in the standard list shape.
+        schema:
+          type: string
       - name: pinned
         in: query
         description: >-

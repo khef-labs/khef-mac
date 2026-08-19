@@ -29,6 +29,7 @@ interface ArchivedSnapshotCountConfig {
 
 interface CandidateRow {
   id: string;
+  identity_id: string | null;
   live_snapshot_count: string;
   pending_runs: string;
 }
@@ -79,18 +80,61 @@ export const archivedSnapshotCountPerSessionEvaluator: ConditionEvaluator = {
     params.push(threshold);
     const thresholdParamIdx = params.length;
 
-    // Per session: count of live (non-trashed) archived snapshots, plus a
-    // count of pending/running session_summary jobs to gate concurrent
-    // consolidates (any session_summary job in flight blocks a new one — the
-    // backend rejects with 409 anyway, but skipping here avoids a noisy log).
+    // Identity-aware candidate set:
+    // - named identities aggregate all member snapshots and emit one match for
+    //   the current holder so auto-consolidate does not fire per member.
+    // - sessions outside any identity preserve the old per-session behavior.
+    //
+    // Pending/running/queued summary jobs are checked over the same scope.
     const rows = await query<CandidateRow>(
-      `SELECT
+      `WITH scoped_sessions AS (
+         SELECT s.id, s.session_id
+           FROM sessions s
+          WHERE ${sessionFilter}
+       ),
+       identity_candidates AS (
+         SELECT
+           si.current_session_id AS id,
+           si.id AS identity_id,
+           COUNT(DISTINCT sss.id)::text AS live_snapshot_count,
+           COALESCE(pending.cnt, 0)::text AS pending_runs
+         FROM session_identities si
+         JOIN session_identity_members sim ON sim.identity_id = si.id
+         JOIN scoped_sessions scoped ON scoped.id = sim.session_id
+         LEFT JOIN session_summary_snapshots sss
+                ON (sss.identity_id = si.id OR (sss.identity_id IS NULL AND sss.session_id = sim.session_id))
+               AND sss.trashed_at IS NULL
+         LEFT JOIN LATERAL (
+           SELECT COUNT(*) AS cnt
+             FROM kdag.job_runs jr
+             JOIN kdag.jobs j ON j.id = jr.job_id
+             JOIN kdag.job_types jt ON jt.id = j.job_type_id
+             JOIN kdag.job_inputs ji ON ji.job_id = j.id
+             JOIN kdag.input_types it ON it.id = ji.input_type_id
+            WHERE jt.key = 'session_summary'
+              AND it.key = 'transcript'
+              AND ji.ref_type = 'session'
+              AND ji.ref_id IN (
+                SELECT sim2.session_id
+                  FROM session_identity_members sim2
+                 WHERE sim2.identity_id = si.id
+              )
+              AND jr.status IN ('pending', 'running', 'queued')
+         ) pending ON true
+        WHERE si.current_session_id IS NOT NULL
+        GROUP BY si.id, si.current_session_id, pending.cnt
+       ),
+       legacy_candidates AS (
+         SELECT
            s.id,
-           COUNT(sss.id)::text             AS live_snapshot_count,
-           COALESCE(pending.cnt, 0)::text  AS pending_runs
-         FROM sessions s
+           NULL::uuid AS identity_id,
+           COUNT(sss.id)::text AS live_snapshot_count,
+           COALESCE(pending.cnt, 0)::text AS pending_runs
+         FROM scoped_sessions s
+         LEFT JOIN session_identity_members sim ON sim.session_id = s.id
          LEFT JOIN session_summary_snapshots sss
                 ON sss.session_id = s.id
+               AND sss.identity_id IS NULL
                AND sss.trashed_at IS NULL
          LEFT JOIN LATERAL (
            SELECT COUNT(*) AS cnt
@@ -105,9 +149,16 @@ export const archivedSnapshotCountPerSessionEvaluator: ConditionEvaluator = {
               AND ji.ref_id = s.id
               AND jr.status IN ('pending', 'running', 'queued')
          ) pending ON true
-        WHERE ${sessionFilter}
+        WHERE sim.session_id IS NULL
         GROUP BY s.id, pending.cnt
-        HAVING COUNT(sss.id) > $${thresholdParamIdx}`,
+       )
+       SELECT id::text, identity_id::text, live_snapshot_count, pending_runs
+         FROM identity_candidates
+        WHERE live_snapshot_count::int > $${thresholdParamIdx}
+       UNION ALL
+       SELECT id::text, identity_id::text, live_snapshot_count, pending_runs
+         FROM legacy_candidates
+        WHERE live_snapshot_count::int > $${thresholdParamIdx}`,
       params
     );
 
@@ -118,7 +169,7 @@ export const archivedSnapshotCountPerSessionEvaluator: ConditionEvaluator = {
       if (liveCount <= threshold) continue;
 
       matches.push({
-        dedupeKey: `session:${row.id}`,
+        dedupeKey: row.identity_id ? `identity:${row.identity_id}` : `session:${row.id}`,
         override: {
           job_type: 'session_summary',
           mode: 'consolidate',

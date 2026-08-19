@@ -67,6 +67,7 @@ let client: Client;
 let tmpDir: string;
 let sessionFilePath: string;
 const SESSION_UUID = 'aaaa1111-bbbb-2222-cccc-333344445555';
+const SECOND_SESSION_UUID = 'bbbb1111-cccc-2222-dddd-333344445555';
 
 beforeAll(async () => {
   app = Fastify();
@@ -173,6 +174,53 @@ describe('POST /api/sessions/grep', () => {
     expect(body.matches.length).toBeGreaterThan(0);
   });
 
+  it('resolves nickname through named identity members before legacy nickname fallback', async () => {
+    const firstSession = await client.query<{ id: string }>(
+      `SELECT id FROM sessions WHERE session_id = $1`,
+      [SESSION_UUID]
+    );
+    const assistantRow = await client.query<{ id: string }>(
+      `SELECT id FROM assistants WHERE handle = 'claude-code' LIMIT 1`
+    );
+
+    const secondPath = path.join(tmpDir, `${SECOND_SESSION_UUID}.jsonl`);
+    fs.writeFileSync(secondPath, [
+      userLine('What is my Jira account in the successor session?', '2026-01-16T10:00:00Z', 'u-2'),
+      assistantTextLine('The successor session can still search by name.', '2026-01-16T10:01:00Z', 'a-2'),
+    ].join('\n'));
+
+    const secondSession = await client.query<{ id: string }>(
+      `INSERT INTO sessions (session_id, assistant_id, file_path, file_size, message_count, nickname)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       RETURNING id`,
+      [SECOND_SESSION_UUID, assistantRow.rows[0].id, secondPath, fs.statSync(secondPath).size, 2, 'griptest~1']
+    );
+
+    const identity = await client.query<{ id: string }>(
+      `INSERT INTO session_identities (name, normalized_name, current_session_id)
+       VALUES ('griptest', 'griptest', $1)
+       RETURNING id`,
+      [secondSession.rows[0].id]
+    );
+    await client.query(
+      `INSERT INTO session_identity_members (identity_id, session_id)
+       VALUES ($1, $2), ($1, $3)`,
+      [identity.rows[0].id, firstSession.rows[0].id, secondSession.rows[0].id]
+    );
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/sessions/grep',
+      payload: { pattern: 'Jira account', nickname: 'griptest' },
+    });
+
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.payload);
+    expect(body.files_scanned).toBe(2);
+    expect(body.scope).toContain('identity=griptest');
+    expect(body.matches.length).toBeGreaterThan(1);
+  });
+
   it('supports case-insensitive match by default', async () => {
     const res = await app.inject({
       method: 'POST',
@@ -211,6 +259,121 @@ describe('POST /api/sessions/grep', () => {
       payload: { pattern: 'x', session_id: '99999999-0000-0000-0000-000000000000' },
     });
     expect(res.statusCode).toBe(404);
+  });
+});
+
+describe('named identity session search scoping', () => {
+  async function getAssistantId() {
+    const assistantRow = await client.query<{ id: string }>(
+      `SELECT id FROM assistants WHERE handle = 'claude-code' LIMIT 1`
+    );
+    return assistantRow.rows[0].id;
+  }
+
+  async function getFixtureSessionId() {
+    const session = await client.query<{ id: string }>(
+      `SELECT id FROM sessions WHERE session_id = $1`,
+      [SESSION_UUID]
+    );
+    return session.rows[0].id;
+  }
+
+  async function insertSearchSession(sessionId: string, nickname: string, content: string, startedAt: string) {
+    const assistantId = await getAssistantId();
+    const session = await client.query<{ id: string }>(
+      `INSERT INTO sessions (session_id, assistant_id, file_path, file_size, message_count, nickname, started_at)
+       VALUES ($1, $2, $3, 10, 1, $4, $5)
+       RETURNING id`,
+      [sessionId, assistantId, `/tmp/${sessionId}.jsonl`, nickname, startedAt]
+    );
+    await client.query(
+      `INSERT INTO session_chunks (session_id, chunk_index, content, message_count)
+       VALUES ($1, 0, $2, 1)`,
+      [session.rows[0].id, content]
+    );
+    return session.rows[0].id;
+  }
+
+  async function createIdentity(currentSessionDbId: string, memberDbIds: string[]) {
+    const identity = await client.query<{ id: string }>(
+      `INSERT INTO session_identities (name, normalized_name, current_session_id)
+       VALUES ('griptest', 'griptest', $1)
+       RETURNING id`,
+      [currentSessionDbId]
+    );
+    for (const memberDbId of memberDbIds) {
+      await client.query(
+        `INSERT INTO session_identity_members (identity_id, session_id)
+         VALUES ($1, $2)`,
+        [identity.rows[0].id, memberDbId]
+      );
+    }
+  }
+
+  it('scopes fulltext transcript search to all members of a named identity', async () => {
+    const firstDbId = await getFixtureSessionId();
+    await client.query(
+      `INSERT INTO session_chunks (session_id, chunk_index, content, message_count)
+       VALUES ($1, 0, 'old griptest session discussed migration design', 1)`,
+      [firstDbId]
+    );
+    const secondDbId = await insertSearchSession(
+      SECOND_SESSION_UUID,
+      'griptest~1',
+      'new griptest session also discussed migration design',
+      '2026-01-02T10:00:00Z'
+    );
+    await insertSearchSession(
+      'cccc1111-dddd-2222-eeee-333344445555',
+      'other',
+      'unrelated session also discussed migration design',
+      '2026-01-03T10:00:00Z'
+    );
+    await createIdentity(secondDbId, [firstDbId, secondDbId]);
+
+    const named = await app.inject({
+      method: 'GET',
+      url: '/api/sessions/search?q=migration&session_name=griptest&limit=10',
+    });
+
+    expect(named.statusCode).toBe(200);
+    const namedIds = JSON.parse(named.payload).results.map((result: any) => result.session_id).sort();
+    expect(namedIds).toEqual([SESSION_UUID, SECOND_SESSION_UUID].sort());
+
+    const physical = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/search?q=migration&session_id=${SECOND_SESSION_UUID}&limit=10`,
+    });
+
+    expect(physical.statusCode).toBe(200);
+    const physicalIds = JSON.parse(physical.payload).results.map((result: any) => result.session_id);
+    expect(physicalIds).toEqual([SECOND_SESSION_UUID]);
+  });
+
+  it('lists identity members when nickname matches a named identity', async () => {
+    const firstDbId = await getFixtureSessionId();
+    const secondDbId = await insertSearchSession(
+      SECOND_SESSION_UUID,
+      'griptest~1',
+      'new griptest transcript',
+      '2026-01-02T10:00:00Z'
+    );
+    await insertSearchSession(
+      'cccc1111-dddd-2222-eeee-333344445555',
+      'griptest-sidecar',
+      'legacy prefix match that is not a member',
+      '2026-01-03T10:00:00Z'
+    );
+    await createIdentity(secondDbId, [firstDbId, secondDbId]);
+
+    const response = await app.inject({
+      method: 'GET',
+      url: '/api/sessions?nickname=griptest&limit=10',
+    });
+
+    expect(response.statusCode).toBe(200);
+    const ids = JSON.parse(response.payload).sessions.map((session: any) => session.session_id).sort();
+    expect(ids).toEqual([SESSION_UUID, SECOND_SESSION_UUID].sort());
   });
 });
 

@@ -17,8 +17,24 @@ import {
   validateSessionId,
   resolveProjectDir,
 } from './sessions';
+import { isUuid } from '../utils/uuid';
+import {
+  getSessionIdentityScopeByName,
+  SessionIdentityValidationError,
+} from './session-identities';
 
 const log = workerLogger.child({ component: 'session-embeddings' });
+
+/**
+ * True when a session id (JSONL filename without extension) belongs to an
+ * orphaned duplicate left behind by session takeover/rename — e.g.
+ * "79d2f23e-...-bbca1e7f9efa.orphaned-1783035340401-cc1a44f6". These ids are
+ * not bare UUIDs, so validateSessionId rejects them; the embed pass skips them
+ * instead of surfacing a ValidationError on every cycle.
+ */
+export function isOrphanedSessionFile(sessionId: string): boolean {
+  return sessionId.includes('.orphaned-');
+}
 
 export interface SessionSyncResult {
   synced: number;
@@ -172,6 +188,15 @@ export async function syncSessionEmbeddings(
     for (const file of jsonlFiles) {
       const sessionId = file.replace('.jsonl', '');
       const filePath = path.join(dirPath, file);
+
+      // Orphaned session files are superseded duplicates left behind by session
+      // takeover/rename. Their id is not a bare UUID, so validateSessionId would
+      // throw. Skip them quietly rather than surfacing a ValidationError on
+      // every embed pass.
+      if (isOrphanedSessionFile(sessionId)) {
+        result.skipped++;
+        continue;
+      }
 
       try {
         validateSessionId(sessionId);
@@ -379,6 +404,136 @@ async function applyRecencyAndSummaryBoost<T extends { session_id: string; score
 }
 
 /**
+ * Which document kinds a session search should cover.
+ * - transcript: raw conversation content (default, original behavior)
+ * - summaries: live session summary snapshots (curated per-session history)
+ * - compactions: /compact continuation summaries recorded per session
+ * - all: no type filter — every doc kind in the collection
+ */
+export type SessionSearchTarget = 'transcript' | 'summaries' | 'compactions' | 'all';
+
+const TARGET_TYPE: Record<Exclude<SessionSearchTarget, 'all'>, string> = {
+  transcript: 'session',
+  summaries: 'summary',
+  compactions: 'compaction',
+};
+
+/**
+ * Extract the backing row UUID from a summary:/compaction: doc ID.
+ * Exported for unit tests.
+ */
+export function docRefId(filePath: string): string | undefined {
+  const idx = filePath.indexOf(':');
+  if (idx === -1) return undefined;
+  const prefix = filePath.slice(0, idx);
+  if (prefix !== 'summary' && prefix !== 'compaction') return undefined;
+  return filePath.slice(idx + 1);
+}
+
+type KvecMetadataFilter = Record<string, unknown>;
+
+type SessionSearchRow = {
+  session_id: string;
+  project_dir: string;
+  assistant_handle: string;
+  chunk_index: number;
+  chunk_count: number;
+  summary: string;
+  score: number;
+  content?: string;
+  nickname?: string;
+  db_id?: string;
+  doc_type?: string;
+  snapshot_id?: string;
+  compaction_id?: string;
+};
+
+async function maybeGetIdentityScopeByName(name: string) {
+  try {
+    return await getSessionIdentityScopeByName(name);
+  } catch (err) {
+    if (err instanceof SessionIdentityValidationError) return null;
+    throw err;
+  }
+}
+
+function dedupeSessionSearchRows<T extends SessionSearchRow>(rows: T[], limit: number): T[] {
+  const merged = new Map<string, T>();
+  for (const row of rows) {
+    const key = [
+      row.session_id,
+      row.doc_type || 'session',
+      row.snapshot_id || '',
+      row.compaction_id || '',
+      row.chunk_index,
+      row.content || '',
+    ].join(':');
+    const existing = merged.get(key);
+    if (!existing || row.score > existing.score) {
+      merged.set(key, row);
+    }
+  }
+  return [...merged.values()].sort((a, b) => b.score - a.score).slice(0, limit);
+}
+
+export async function buildSessionSearchFilters(
+  baseFilter: KvecMetadataFilter,
+  options: { sessionId?: string; sessionName?: string; target: SessionSearchTarget }
+): Promise<KvecMetadataFilter[]> {
+  const name = options.sessionName || (options.sessionId && !isUuid(options.sessionId) ? options.sessionId : undefined);
+  if (name) {
+    const normalizedName = name.toLowerCase().trim();
+    const identityScope = await maybeGetIdentityScopeByName(name);
+    if (identityScope?.members.length) {
+      const memberFilters = identityScope.members.map((member) => ({
+        ...baseFilter,
+        session_id: member.session_id,
+      }));
+
+      if (options.target === 'summaries' || options.target === 'compactions') {
+        return [
+          { ...baseFilter, identity_id: identityScope.identity.id },
+          ...memberFilters,
+        ];
+      }
+
+      if (options.target === 'all') {
+        return [
+          ...memberFilters,
+          { ...baseFilter, identity_id: identityScope.identity.id },
+        ];
+      }
+
+      return memberFilters;
+    }
+
+    const legacy = await pool.query<{ session_id: string }>(
+      `SELECT session_id
+         FROM sessions
+        WHERE LOWER(nickname) = $1
+        ORDER BY
+          CASE WHEN status = 'active' THEN 0 ELSE 1 END,
+          COALESCE(last_seen_at, updated_at, ended_at, started_at, created_at) DESC`,
+      [normalizedName]
+    );
+    if (legacy.rows.length > 0) {
+      return legacy.rows.map((row) => ({
+        ...baseFilter,
+        session_id: row.session_id,
+      }));
+    }
+
+    return [{ ...baseFilter, session_id: normalizedName }];
+  }
+
+  if (options.sessionId) {
+    return [{ ...baseFilter, session_id: options.sessionId }];
+  }
+
+  return [baseFilter];
+}
+
+/**
  * Search sessions using vector similarity or keyword matching.
  */
 export async function searchSessions(
@@ -392,25 +547,20 @@ export async function searchSessions(
     includeThinking?: boolean;
     includeToolCalls?: boolean;
     mode?: 'keyword' | 'semantic';
+    target?: SessionSearchTarget;
+    sessionName?: string;
   }
-): Promise<Array<{
-  session_id: string;
-  project_dir: string;
-  assistant_handle: string;
-  chunk_index: number;
-  chunk_count: number;
-  summary: string;
-  score: number;
-  content?: string;
-  nickname?: string;
-  db_id?: string;
-}>> {
+): Promise<SessionSearchRow[]> {
   const collection = await getSessionsCollection();
   const limit = options?.limit || 10;
   const mode = options?.mode || 'semantic';
+  const target = options?.target || 'transcript';
 
   // Build metadata filter for kvec
-  const filter: Record<string, unknown> = { type: 'session' };
+  const filter: Record<string, unknown> = {};
+  if (target !== 'all') {
+    filter.type = TARGET_TYPE[target];
+  }
   if (options?.assistantHandle) {
     filter.assistant_handle = options.assistantHandle;
   }
@@ -418,18 +568,28 @@ export async function searchSessions(
     const resolved = await resolveProjectDir(options.projectDir);
     filter.project_dir = resolved;
   }
-  if (options?.sessionId) {
+  if (options?.sessionId && isUuid(options.sessionId) && !options?.sessionName) {
     filter.session_id = options.sessionId;
   }
+  const filters = await buildSessionSearchFilters(filter, {
+    sessionId: options?.sessionId,
+    sessionName: options?.sessionName,
+    target,
+  });
 
   // Request extra results when excluding, to compensate for post-filter removal
   const queryLimit = options?.excludeSessionId ? limit + 5 : limit;
 
   if (mode === 'keyword') {
-    const results = await searchSessionsKeyword(collection, queryText, filter, queryLimit, options?.includeThinking, options?.includeToolCalls);
+    const results = (
+      await Promise.all(filters.map((candidateFilter) =>
+        searchSessionsKeyword(collection, queryText, candidateFilter, queryLimit, options?.includeThinking, options?.includeToolCalls)
+      ))
+    ).flat();
+    const deduped = dedupeSessionSearchRows(results, queryLimit);
     const filtered = options?.excludeSessionId
-      ? results.filter(r => r.session_id !== options.excludeSessionId).slice(0, limit)
-      : results;
+      ? deduped.filter(r => r.session_id !== options.excludeSessionId).slice(0, limit)
+      : deduped.slice(0, limit);
     return enrichWithSessionDetails(filtered);
   }
 
@@ -437,13 +597,23 @@ export async function searchSessions(
   // Pull more candidates than we need so recency decay can reorder freely
   // without starving the final list.
   const candidatePool = Math.max(queryLimit * 3, 30);
-  const results = await collection.query(queryText, { limit: candidatePool, filter });
+  const results = (
+    await Promise.all(filters.map((candidateFilter) =>
+      collection.query(queryText, { limit: candidatePool, filter: candidateFilter })
+    ))
+  ).flat();
 
   const mapped = results.map(r => {
     const meta = (r.metadata || {}) as Record<string, unknown>;
+    const docType = (meta.type as string) || 'session';
     let content = r.content || '';
-    if (options?.includeThinking === false) content = filterThinking(content);
-    if (options?.includeToolCalls !== true) content = filterToolCalls(content);
+    // Thinking/tool-call filters only make sense on transcript content;
+    // summary and compaction docs are plain markdown.
+    if (docType === 'session') {
+      if (options?.includeThinking === false) content = filterThinking(content);
+      if (options?.includeToolCalls !== true) content = filterToolCalls(content);
+    }
+    const refId = docRefId(r.filePath);
 
     return {
       session_id: (meta.session_id as string) || '',
@@ -454,10 +624,14 @@ export async function searchSessions(
       summary: (meta.summary as string) || '',
       score: r.score,
       content,
+      doc_type: docType,
+      snapshot_id: docType === 'summary' ? refId : undefined,
+      compaction_id: docType === 'compaction' ? refId : undefined,
     };
   });
 
-  const adjusted = await applyRecencyAndSummaryBoost(mapped, queryText);
+  const deduped = dedupeSessionSearchRows(mapped, candidatePool);
+  const adjusted = await applyRecencyAndSummaryBoost(deduped, queryText);
 
   const filtered = options?.excludeSessionId
     ? adjusted.filter(r => r.session_id !== options.excludeSessionId).slice(0, limit)
@@ -486,6 +660,9 @@ async function searchSessionsKeyword(
   content?: string;
   nickname?: string;
   db_id?: string;
+  doc_type?: string;
+  snapshot_id?: string;
+  compaction_id?: string;
 }>> {
   const result = await pool.query<{
     content: string;
@@ -505,9 +682,13 @@ async function searchSessionsKeyword(
 
   return result.rows.map(row => {
     const meta = row.metadata || {};
+    const docType = (meta.type as string) || 'session';
     let content = row.content || '';
-    if (includeThinking === false) content = filterThinking(content);
-    if (includeToolCalls !== true) content = filterToolCalls(content);
+    if (docType === 'session') {
+      if (includeThinking === false) content = filterThinking(content);
+      if (includeToolCalls !== true) content = filterToolCalls(content);
+    }
+    const refId = docRefId(row.file_path);
 
     return {
       session_id: (meta.session_id as string) || '',
@@ -518,6 +699,9 @@ async function searchSessionsKeyword(
       summary: (meta.summary as string) || '',
       score: 1, // keyword match = score 1
       content,
+      doc_type: docType,
+      snapshot_id: docType === 'summary' ? refId : undefined,
+      compaction_id: docType === 'compaction' ? refId : undefined,
     };
   });
 }

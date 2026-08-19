@@ -147,6 +147,35 @@ test.describe('Search by ID (memory / project / collection)', () => {
     await expectNoVisibleErrors(page)
   })
 
+  // ---------- SHORT UUID PREFIX ----------
+  // Agents often paste a truncated id (e.g. "019eac9b") instead of the full
+  // UUID. The Memories tab resolves an 8+ hex-char prefix via the id_prefix
+  // endpoint and renders the matching memory card(s).
+
+  test('Short id prefix resolves to the matching memory card', async ({ page }) => {
+    const prefix = memoryIds[0].slice(0, 8)
+    await page.goto(`/search?q=${prefix}`)
+
+    await expect(
+      page.locator(`[data-testid="memory-card--${memoryIds[0]}"]`)
+    ).toBeVisible()
+    await expectNoVisibleErrors(page)
+  })
+
+  test('A prefix shorter than 8 chars does not hijack normal search', async ({ page }) => {
+    // 4-char hex is below the prefix threshold — it must go through full-text
+    // search, not id_prefix resolution. It should not surface our test memory
+    // by id (its content does not contain this token).
+    const shortToken = memoryIds[0].slice(0, 4)
+    await page.goto(`/search?q=${shortToken}`)
+
+    await expect(page.getByRole('textbox', { name: 'Search' })).toHaveValue(shortToken)
+    await expect(
+      page.locator(`[data-testid="memory-card--${memoryIds[0]}"]`)
+    ).toHaveCount(0)
+    await expectNoVisibleErrors(page)
+  })
+
   // ---------- PROJECT PAGE ----------
   // ProjectPage search is driven by the search input (not a URL query param),
   // so these scenarios type the UUID into the box.

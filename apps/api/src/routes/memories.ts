@@ -10,6 +10,7 @@ import {
   fetchGoogleDoc,
   fetchDocComments,
   findAnchorContext,
+  capAnchorText,
   GoogleComment,
   parseGoogleDocId,
   localizeDocImages,
@@ -105,6 +106,22 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
     const filterHandle: string | undefined = rq.handle;
     const filterName: string | undefined = rq.name;
     const pinnedFilter: string | undefined = rq.pinned;
+
+    // id_prefix: resolve memories by a leading slice of their UUID. Agents often
+    // paste a short prefix (e.g. "019eac9b") rather than the full id. Normalized
+    // to lowercase hex; dashes are allowed and stripped for the length check but
+    // preserved for the LIKE match against m.id::text.
+    const idPrefixRaw: string | undefined = rq.id_prefix;
+    let idPrefix: string | undefined;
+    if (idPrefixRaw !== undefined) {
+      const trimmed = String(idPrefixRaw).trim().toLowerCase();
+      if (!/^[0-9a-f-]+$/.test(trimmed) || trimmed.replace(/-/g, '').length < 4) {
+        return reply.code(400).send({
+          error: 'id_prefix must be at least 4 hex characters (dashes allowed)',
+        });
+      }
+      idPrefix = trimmed;
+    }
     const syncedClaudeFilter: string | undefined = rq.synced_claude;
     const syncedCodexFilter: string | undefined = rq.synced_codex;
     const mode: SearchMode = search_mode || 'all';
@@ -445,6 +462,10 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
       if (filterName) {
         conditions.push(`m.title = $${params.length + 1}`);
         params.push(filterName);
+      }
+      if (idPrefix) {
+        conditions.push(`m.id::text LIKE $${params.length + 1}`);
+        params.push(idPrefix + '%');
       }
 
       // Convert type name to memory_type_id for filtering
@@ -816,6 +837,11 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
       if (resolvedProjectIds && resolvedProjectIds.length > 0) {
         countConditions.push(`m.project_id = ANY($${countParams.length + 1})`);
         countParams.push(resolvedProjectIds);
+      }
+
+      if (idPrefix) {
+        countConditions.push(`m.id::text LIKE $${countParams.length + 1}`);
+        countParams.push(idPrefix + '%');
       }
 
       let countMemoryTypeId: string | undefined;
@@ -1265,7 +1291,10 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
             if (gComment.quotedText) {
               const context = findAnchorContext(doc.content, gComment.quotedText);
               if (context.found) {
-                anchorText = gComment.quotedText;
+                // Cap the quoted passage to the anchor_text column width so the
+                // INSERT never trips Postgres 22001 (value too long for
+                // character varying(500)).
+                anchorText = capAnchorText(gComment.quotedText);
                 anchorPrefix = context.anchorPrefix;
                 anchorSuffix = context.anchorSuffix;
               }

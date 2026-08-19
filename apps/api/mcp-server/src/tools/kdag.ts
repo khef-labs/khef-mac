@@ -318,7 +318,7 @@ export const tools: Tool[] = [
       },
       model: {
         type: "string",
-        description: "Model override for this run (e.g., 'claude-opus-4-7', 'gemini-2.5-pro', 'o4-mini'). Per-step model in the definition takes priority over this. Falls back to backend default if not set.",
+        description: "Model override for this run (e.g., 'claude-opus-4-7', 'gemini-2.5-pro', 'o4-mini'). Per-step model in the definition takes priority over this. If not set, session-summary/consolidate jobs on claude-code fall back to the summary.defaultModel setting; otherwise the backend's own default applies.",
       },
       step_timeout_ms: {
         type: "number",

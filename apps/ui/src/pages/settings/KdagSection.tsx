@@ -36,11 +36,13 @@ export function KdagSection() {
   const { settings, loading, saving, error, success, save, getDescription, clearMessages } = useSettings()
   const [kdagMaxConcurrency, setKdagMaxConcurrency] = useState('')
   const [kdagAllowedTools, setKdagAllowedTools] = useState<string[]>([])
+  const [summaryDefaultModel, setSummaryDefaultModel] = useState('')
 
   useEffect(() => {
     if (settings) {
       setKdagMaxConcurrency(String(settings.kdag.maxConcurrency))
       setKdagAllowedTools(settings.kdag.allowedTools)
+      setSummaryDefaultModel(settings.summary.defaultModel)
     }
   }, [settings])
 
@@ -51,8 +53,11 @@ export function KdagSection() {
         allowedTools: kdagAllowedTools,
         definitions: settings?.kdag.definitions ?? { hidden: [] },
       },
+      summary: {
+        defaultModel: summaryDefaultModel.trim(),
+      },
     })
-  }, [kdagMaxConcurrency, kdagAllowedTools, settings, save])
+  }, [kdagMaxConcurrency, kdagAllowedTools, summaryDefaultModel, settings, save])
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -64,6 +69,7 @@ export function KdagSection() {
         if (settings) {
           setKdagMaxConcurrency(String(settings.kdag.maxConcurrency))
           setKdagAllowedTools(settings.kdag.allowedTools)
+          setSummaryDefaultModel(settings.summary.defaultModel)
         }
         clearMessages()
       }
@@ -74,7 +80,8 @@ export function KdagSection() {
 
   const hasChanges = settings
     ? kdagMaxConcurrency !== String(settings.kdag.maxConcurrency) ||
-      JSON.stringify(kdagAllowedTools) !== JSON.stringify(settings.kdag.allowedTools)
+      JSON.stringify(kdagAllowedTools) !== JSON.stringify(settings.kdag.allowedTools) ||
+      summaryDefaultModel !== settings.summary.defaultModel
     : false
 
   if (loading) return <div class={styles.description}>Loading...</div>
@@ -166,6 +173,29 @@ export function KdagSection() {
             />
             <button type="submit" class={styles.addButton}>Add</button>
           </form>
+        </div>
+      </div>
+
+      <div class={styles.section}>
+        <div class={styles.field}>
+          <label class={styles.label} htmlFor="summaryDefaultModel">Session Summary Default Model</label>
+          <input
+            id="summaryDefaultModel"
+            data-testid="kdag-section--summary-default-model"
+            class={styles.inputWide}
+            type="text"
+            placeholder="e.g. claude-fable-5[1m] (blank = claude CLI default)"
+            value={summaryDefaultModel}
+            onInput={(e) => setSummaryDefaultModel((e.target as HTMLInputElement).value)}
+          />
+          <p class={styles.description}>
+            Model passed to session summary and consolidate jobs launched without an
+            explicit pick (claude-code jobs only). An explicit model in the summarize
+            dialog or MCP call always wins. Full pinned ids
+            (<code>claude-fable-5[1m]</code>) are drift-proof; aliases
+            (<code>opus</code>) track whatever the alias currently resolves to.
+            Blank keeps today's behavior — the claude CLI resolves its own default.
+          </p>
         </div>
       </div>
 

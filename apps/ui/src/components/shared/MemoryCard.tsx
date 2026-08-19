@@ -1,4 +1,4 @@
-import { Pin } from 'lucide-preact'
+import { Pin, ExternalLink } from 'lucide-preact'
 import type { Memory } from '../../types'
 import { TypeBadge, StatusBadge, TagBadge } from '../ui'
 import styles from './MemoryCard.module.css'
@@ -35,6 +35,18 @@ export function MemoryCard({ memory, onClick, onContextMenu }: MemoryCardProps) 
         <StatusBadge status={memory.status} />
         {memory.is_seeded && <span class={styles.seedBadge} title="Seeded from disk" data-testid={`memory-card--seed-badge--${memory.id}`}>Seed</span>}
         {memory.is_pinned && <Pin size={12} class={styles.pinIcon} />}
+        <button
+          class={styles.openButton}
+          onClick={(e) => {
+            e.stopPropagation()
+            window.open(`/memories/${memory.id}`, '_blank')
+          }}
+          title="Open in new tab"
+          type="button"
+          data-testid={`memory-card--open-new-tab--${memory.id}`}
+        >
+          <ExternalLink size={14} />
+        </button>
       </div>
 
       <h3 class={styles.title}>{memory.title}</h3>

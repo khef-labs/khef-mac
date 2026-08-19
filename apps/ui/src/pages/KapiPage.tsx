@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { useLocation } from 'wouter-preact'
 import {
+  Braces,
   Check,
   ChevronDown,
   ChevronRight,
@@ -10,6 +11,7 @@ import {
   Copy,
   Download,
   FileText,
+  Lock,
   MessageSquareText,
   Search,
   Settings2,
@@ -188,6 +190,9 @@ export function KapiPage({ initialCollectionHandle }: Props) {
   )
   const [preScriptHeight, setPreScriptHeight] = useState(
     () => loadStore().kapi.preScriptHeight
+  )
+  const [postScriptHeight, setPostScriptHeight] = useState(
+    () => loadStore().kapi.postScriptHeight ?? 220
   )
   const allowInsecureTls = !!activeCollection?.allow_insecure_tls
 
@@ -395,6 +400,32 @@ export function KapiPage({ initialCollectionHandle }: Props) {
     setLocation(`/kapi/${next.handle}`, { replace: true })
   }
 
+  /**
+   * Pre/post/test scripts can write env vars, which the runner persists to the
+   * run's environment before responding. The env-var effect is keyed on the
+   * environment id, so an in-place write never re-triggers it — refetch here so
+   * the Env tab, its count badge, and the EnvModal reflect the new values.
+   *
+   * Keyed off run.environment_id rather than activeEnv so a run against a
+   * non-active environment can't overwrite the list being displayed.
+   */
+  const refreshEnvVarsAfterRun = async (result: KapiRun) => {
+    const envId = result.environment_id
+    if (!envId || envId !== activeEnv?.id) return
+    const wrote = [
+      result.pre_script_env_writes,
+      result.post_script_env_writes,
+      result.test_script_env_writes,
+    ].some((w) => w && Object.keys(w).length > 0)
+    if (!wrote) return
+    try {
+      setEnvVars(await listKapiEnvVars(envId))
+    } catch {
+      // A failed refresh leaves the previous values on screen; the run itself
+      // already succeeded, so don't surface this as a run error.
+    }
+  }
+
   const onSend = async () => {
     if (!activeRequest) return
     // Abort any in-flight request before starting the next one.
@@ -435,6 +466,7 @@ export function KapiPage({ initialCollectionHandle }: Props) {
       // is omitted, so no need to pass it here explicitly.
       const result = await runKapiRequest(updated.id, undefined, ctrl.signal)
       setRun(result)
+      await refreshEnvVarsAfterRun(result)
     } catch (err: unknown) {
       if (ctrl.signal.aborted) {
         setRunError('Canceled')
@@ -722,19 +754,23 @@ export function KapiPage({ initialCollectionHandle }: Props) {
   }
 
   // --- Script handlers ---
-  // Single save path: every request has its own pre and test script. There
+  // Single save path: every request has its own pre, post, and test script. There
   // is no shared / reusable script concept in the UI.
   //   - no script attached → create inline + attach
   // Scripts now live directly on the request row as plain text columns.
   // Save = PATCH the request with the new content. No attach, no separate
   // scripts table, no cross-request sharing possible.
   const onSaveScript = async (
-    kind: 'pre-request' | 'test',
+    kind: 'pre-request' | 'post-request' | 'test',
     content: string
   ) => {
     if (!activeRequest) return
     const field =
-      kind === 'pre-request' ? 'pre_script_content' : 'test_script_content'
+      kind === 'pre-request'
+        ? 'pre_script_content'
+        : kind === 'post-request'
+          ? 'post_script_content'
+          : 'test_script_content'
     const updatedReq = await updateKapiRequest(activeRequest.id, {
       [field]: content,
     } as Partial<KapiRequest>)
@@ -808,6 +844,27 @@ export function KapiPage({ initialCollectionHandle }: Props) {
     document.addEventListener('mouseup', onMouseUp)
   }
 
+  const onPostScriptResize = (e: MouseEvent) => {
+    e.preventDefault()
+    const startY = e.clientY
+    const startHeight = postScriptHeight
+    const onMouseMove = (ev: MouseEvent) => {
+      const next = startHeight + ev.clientY - startY
+      const cap = Math.max(120, requestPaneHeight - 160)
+      setPostScriptHeight(Math.max(80, Math.min(cap, next)))
+    }
+    const onMouseUp = () => {
+      document.removeEventListener('mousemove', onMouseMove)
+      document.removeEventListener('mouseup', onMouseUp)
+      setPostScriptHeight((h) => {
+        saveStore({ kapi: { ...loadStore().kapi, postScriptHeight: h } })
+        return h
+      })
+    }
+    document.addEventListener('mousemove', onMouseMove)
+    document.addEventListener('mouseup', onMouseUp)
+  }
+
   const headerCount = useMemo(
     () => draftHeaders.filter((h) => h.key.trim()).length,
     [draftHeaders]
@@ -870,17 +927,27 @@ export function KapiPage({ initialCollectionHandle }: Props) {
   const preWritesCount = run?.pre_script_env_writes
     ? Object.keys(run.pre_script_env_writes).length
     : 0
+  const postWritesCount = run?.post_script_env_writes
+    ? Object.keys(run.post_script_env_writes).length
+    : 0
   const testWritesCount = run?.test_script_env_writes
     ? Object.keys(run.test_script_env_writes).length
     : 0
   const inspectCount =
     (run?.pre_script_error ? 1 : 0) +
+    (run?.post_script_error ? 1 : 0) +
     (run?.test_script_error ? 1 : 0) +
     (preWritesCount > 0 ? 1 : 0) +
+    (postWritesCount > 0 ? 1 : 0) +
     (testWritesCount > 0 ? 1 : 0) +
     (run?.pre_script_log ? 1 : 0) +
+    (run?.post_script_log ? 1 : 0) +
     (run?.test_script_log ? 1 : 0)
-  const hasScriptError = !!(run?.pre_script_error || run?.test_script_error)
+  const hasScriptError = !!(
+    run?.pre_script_error ||
+    run?.post_script_error ||
+    run?.test_script_error
+  )
   const [inspectOpen, setInspectOpen] = useState(false)
   useEffect(() => {
     if (hasScriptError) setInspectOpen(true)
@@ -960,6 +1027,13 @@ export function KapiPage({ initialCollectionHandle }: Props) {
   }
 
   const copyResponseBody = () => copyText(responseBody)
+
+  // Copy the response body as pretty-printed JSON. Falls back to the raw body
+  // when the response isn't valid JSON, so the action is always safe to click.
+  const copyAsJson = () =>
+    copyText(
+      responseJson !== null ? JSON.stringify(responseJson, null, 2) : responseBody,
+    )
 
   const copyAsMarkdown = () => {
     if (!run) return
@@ -1359,6 +1433,7 @@ export function KapiPage({ initialCollectionHandle }: Props) {
                 <button
                   class={styles.sendBtn}
                   onClick={onSend}
+                  data-testid="kapi--send"
                 >
                   Send →
                 </button>
@@ -1393,6 +1468,7 @@ export function KapiPage({ initialCollectionHandle }: Props) {
                 {(() => {
                   const n = [
                     activeRequest?.pre_script_content,
+                    activeRequest?.post_script_content,
                     activeRequest?.test_script_content,
                   ].filter((c) => c && c.trim().length > 0).length
                   return n > 0 ? <span class={styles.count}>{n}</span> : null
@@ -1416,7 +1492,11 @@ export function KapiPage({ initialCollectionHandle }: Props) {
               >
                 <div class={styles.paneContent}>
                   {tab === 'headers' && (
-                    <KvEditor rows={draftHeaders} setRows={setDraftHeaders} />
+                    <KvEditor
+                      rows={draftHeaders}
+                      setRows={setDraftHeaders}
+                      allowSecret
+                    />
                   )}
                   {tab === 'params' && (
                     <KvEditor rows={draftQuery} setRows={setDraftQuery} />
@@ -1468,6 +1548,20 @@ export function KapiPage({ initialCollectionHandle }: Props) {
                       <div
                         class={styles.scriptSplitter}
                         onMouseDown={onPreScriptResize}
+                        role="separator"
+                        aria-orientation="horizontal"
+                        title="Drag to resize"
+                      />
+                      <ScriptSection
+                        kind="post-request"
+                        title="Post-request"
+                        content={activeRequest?.post_script_content ?? ''}
+                        editorHeight={postScriptHeight}
+                        onSave={(content) => onSaveScript('post-request', content)}
+                      />
+                      <div
+                        class={styles.scriptSplitter}
+                        onMouseDown={onPostScriptResize}
                         role="separator"
                         aria-orientation="horizontal"
                         title="Drag to resize"
@@ -1587,6 +1681,19 @@ export function KapiPage({ initialCollectionHandle }: Props) {
                             )}
                           </button>
                           <div class={styles.actionMenuOptions}>
+                            <button
+                              class={styles.actionOption}
+                              onClick={copyAsJson}
+                              disabled={responseActionsDisabled || responseJson === null}
+                              title={
+                                responseJson === null
+                                  ? 'Response body is not valid JSON'
+                                  : 'Copy response body as formatted JSON'
+                              }
+                              data-testid="kapi--response-copy-json"
+                            >
+                              <Braces size={10} /> JSON
+                            </button>
                             <button
                               class={styles.actionOption}
                               onClick={copyAsMarkdown}
@@ -1743,6 +1850,12 @@ export function KapiPage({ initialCollectionHandle }: Props) {
                                 <pre class={styles.scriptLog}>{run.pre_script_error}</pre>
                               </div>
                             )}
+                            {run?.post_script_error && (
+                              <div class={`${styles.scriptOutput} ${styles.scriptError}`}>
+                                <div class={styles.scriptOutputLabel}>Post-script error</div>
+                                <pre class={styles.scriptLog}>{run.post_script_error}</pre>
+                              </div>
+                            )}
                             {run?.test_script_error && (
                               <div class={`${styles.scriptOutput} ${styles.scriptError}`}>
                                 <div class={styles.scriptOutputLabel}>Test-script error</div>
@@ -1756,6 +1869,13 @@ export function KapiPage({ initialCollectionHandle }: Props) {
                                   writes={run.pre_script_env_writes}
                                 />
                               )}
+                            {run?.post_script_env_writes &&
+                              Object.keys(run.post_script_env_writes).length > 0 && (
+                                <EnvWritesBlock
+                                  label="Post-script env writes"
+                                  writes={run.post_script_env_writes}
+                                />
+                              )}
                             {run?.test_script_env_writes &&
                               Object.keys(run.test_script_env_writes).length > 0 && (
                                 <EnvWritesBlock
@@ -1767,6 +1887,12 @@ export function KapiPage({ initialCollectionHandle }: Props) {
                               <div class={styles.scriptOutput}>
                                 <div class={styles.scriptOutputLabel}>Pre-script log</div>
                                 <pre class={styles.scriptLog}>{run.pre_script_log}</pre>
+                              </div>
+                            )}
+                            {run?.post_script_log && (
+                              <div class={styles.scriptOutput}>
+                                <div class={styles.scriptOutputLabel}>Post-script log</div>
+                                <pre class={styles.scriptLog}>{run.post_script_log}</pre>
                               </div>
                             )}
                             {run?.test_script_log && (
@@ -1994,9 +2120,18 @@ function ComboSelect({
 interface KvEditorProps {
   rows: KapiKeyValue[]
   setRows: (next: KapiKeyValue[]) => void
+  /** Headers only: allow marking a row's value secret (encrypted at rest). */
+  allowSecret?: boolean
 }
 
-function KvEditor({ rows, setRows }: KvEditorProps) {
+/** A secret header that's already saved: has an id and comes back value-blanked
+ *  from the server. Its value is masked and not editable (delete & re-add to
+ *  change). A freshly-toggled secret has is_secret but no id yet. */
+function isPersistedSecret(row: KapiKeyValue): boolean {
+  return !!row.is_secret && !!row.id && !row.value
+}
+
+function KvEditor({ rows, setRows, allowSecret = false }: KvEditorProps) {
   const padded = rows.length === 0
     ? [{ key: '', value: '', enabled: true }]
     : rows
@@ -2010,6 +2145,14 @@ function KvEditor({ rows, setRows }: KvEditorProps) {
     setRows(next.filter((r, i) => i < next.length - 1 || r.key || r.value))
   }
 
+  const remove = (idx: number) => {
+    setRows(displayed.filter((_, i) => i !== idx))
+  }
+
+  // The last displayed row is the always-appended blank "new" row — nothing to
+  // delete there.
+  const lastIdx = displayed.length - 1
+
   return (
     <table class={styles.kvTable}>
       <thead>
@@ -2017,36 +2160,83 @@ function KvEditor({ rows, setRows }: KvEditorProps) {
           <th style="width: 28px"></th>
           <th>Key</th>
           <th>Value</th>
+          {allowSecret && <th class={styles.kvSecretCol}>Secret</th>}
+          <th class={styles.kvActionCol}></th>
         </tr>
       </thead>
       <tbody>
-        {displayed.map((row, idx) => (
-          <tr key={idx}>
-            <td>
-              <input
-                type="checkbox"
-                checked={row.enabled}
-                onChange={(e) => update(idx, { enabled: e.currentTarget.checked })}
-              />
-            </td>
-            <td>
-              <input
-                type="text"
-                value={row.key}
-                placeholder="key"
-                onInput={(e) => update(idx, { key: e.currentTarget.value })}
-              />
-            </td>
-            <td>
-              <input
-                type="text"
-                value={row.value}
-                placeholder="value"
-                onInput={(e) => update(idx, { value: e.currentTarget.value })}
-              />
-            </td>
-          </tr>
-        ))}
+        {displayed.map((row, idx) => {
+          const persisted = allowSecret && isPersistedSecret(row)
+          const isBlankNewRow = idx === lastIdx && !row.key && !row.value
+          return (
+            <tr key={row.id ?? idx}>
+              <td>
+                <input
+                  type="checkbox"
+                  checked={row.enabled}
+                  onChange={(e) => update(idx, { enabled: e.currentTarget.checked })}
+                />
+              </td>
+              <td>
+                <input
+                  type="text"
+                  value={row.key}
+                  placeholder="key"
+                  onInput={(e) => update(idx, { key: e.currentTarget.value })}
+                />
+              </td>
+              <td>
+                {persisted ? (
+                  <span
+                    class={styles.varSecret}
+                    aria-label="Secret value hidden"
+                  >
+                    ••••••••
+                  </span>
+                ) : (
+                  <input
+                    type={row.is_secret ? 'password' : 'text'}
+                    value={row.value}
+                    placeholder="value"
+                    onInput={(e) => update(idx, { value: e.currentTarget.value })}
+                  />
+                )}
+              </td>
+              {allowSecret && (
+                <td class={styles.kvSecretCol}>
+                  {persisted ? (
+                    <Lock
+                      size={14}
+                      class={styles.varSecretIcon}
+                      aria-label="Secret (encrypted at rest)"
+                    />
+                  ) : (
+                    <input
+                      type="checkbox"
+                      checked={!!row.is_secret}
+                      title="Encrypt this value at rest"
+                      onChange={(e) =>
+                        update(idx, { is_secret: e.currentTarget.checked })
+                      }
+                    />
+                  )}
+                </td>
+              )}
+              <td class={styles.kvActionCol}>
+                {!isBlankNewRow && (
+                  <button
+                    type="button"
+                    class={styles.varDeleteBtn}
+                    onClick={() => remove(idx)}
+                    title="Delete row"
+                  >
+                    <Trash2 size={16} />
+                  </button>
+                )}
+              </td>
+            </tr>
+          )
+        })}
       </tbody>
     </table>
   )
@@ -2635,9 +2825,9 @@ function EnvVariablesTable({
   const filteredVars = useMemo(() => {
     const q = filter.trim().toLowerCase()
     if (!q) return vars
-    // Match against key always, and value for non-secrets (secrets show as
-    // ***redacted*** in the UI, so matching their value text wouldn't work
-    // and leaking the plaintext into a client-side filter is a non-goal).
+    // Match against key always, and value for non-secrets. Secret values are
+    // never sent to the client (shown masked), so there's no plaintext to match
+    // and leaking it into a client-side filter is a non-goal anyway.
     return vars.filter((v) => {
       if (v.key.toLowerCase().includes(q)) return true
       if (!v.is_secret && (v.value ?? '').toLowerCase().includes(q)) return true
@@ -2744,7 +2934,7 @@ function EnvVariablesTable({
               <th style="width: 30%">Key</th>
               <th>Value</th>
               <th style="width: 70px; text-align: center">Secret</th>
-              <th style="width: 36px"></th>
+              <th style="width: 44px"></th>
             </tr>
           </thead>
           <tbody>
@@ -2869,10 +3059,17 @@ function VarRow({
       </td>
       <td>
         {varItem.is_secret ? (
-          <span class={styles.varSecret}>***redacted***</span>
+          <span
+            class={styles.varSecret}
+            aria-label="Secret value hidden"
+            data-testid={`kapi--var-secret--${varItem.key}`}
+          >
+            ••••••••
+          </span>
         ) : (
           <input
             type="text"
+            data-testid={`kapi--var-value--${varItem.key}`}
             value={valueDraft}
             onInput={(e) => setValueDraft(e.currentTarget.value)}
             onBlur={saveValue}
@@ -2889,7 +3086,17 @@ function VarRow({
         )}
       </td>
       <td style="text-align: center">
-        <input type="checkbox" checked={varItem.is_secret} disabled />
+        {varItem.is_secret ? (
+          <Lock
+            size={14}
+            class={styles.varSecretIcon}
+            aria-label="Secret (encrypted at rest)"
+          />
+        ) : (
+          <span class={styles.varSecretNone} aria-label="Not secret">
+            —
+          </span>
+        )}
       </td>
       <td>
         <button
@@ -2897,7 +3104,7 @@ function VarRow({
           onClick={onDelete}
           title="Delete variable"
         >
-          <Trash2 size={13} />
+          <Trash2 size={16} />
         </button>
       </td>
     </tr>
@@ -2907,7 +3114,7 @@ function VarRow({
 // -------------------- ScriptSection --------------------
 
 interface ScriptSectionProps {
-  kind: 'pre-request' | 'test'
+  kind: 'pre-request' | 'post-request' | 'test'
   title: string
   /** Stored script content on the active request (pre_script_content /
    *  test_script_content). Empty string when no script is set. */
@@ -2973,7 +3180,9 @@ function ScriptSection({
           placeholder={
             kind === 'pre-request'
               ? '// Pre-request: mutate khef.request before send\n// e.g. khef.request.headers["X-Trace-Id"] = khef.env.get("trace_prefix") + Date.now()'
-              : '// Test: assert against khef.response\n// e.g. khef.expect(khef.response.status === 200, "ok")'
+              : kind === 'post-request'
+                ? '// Post-request: extract response values into env vars\n// e.g. env.access_token = JSON.parse(khef.response.body).access_token'
+                : '// Test: assert against khef.response\n// e.g. khef.expect(khef.response.status === 200, "ok")'
           }
           onSave={save}
           lineWrapping

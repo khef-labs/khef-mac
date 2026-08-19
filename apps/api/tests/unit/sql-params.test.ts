@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { bindNamedParams, ParamBindError, type ParamDecl } from '../../src/services/dbx/sql-params';
+import { bindNamedParams, buildMetabaseExport, toMetabaseSql, ParamBindError, type ParamDecl } from '../../src/services/dbx/sql-params';
 
 const decl = (over: Partial<ParamDecl> & { name: string }): ParamDecl => ({
   value_type: 'text',
@@ -209,5 +209,69 @@ describe('bindNamedParams', () => {
       expect(err).toBeInstanceOf(ParamBindError);
       expect((err as ParamBindError).field).toBe('n');
     }
+  });
+});
+
+describe('toMetabaseSql', () => {
+  it('rewrites :name tokens to {{name}}', () => {
+    expect(toMetabaseSql('SELECT * FROM t WHERE id = :id')).toBe(
+      'SELECT * FROM t WHERE id = {{id}}'
+    );
+  });
+
+  it('maps repeated tokens to the same variable', () => {
+    expect(toMetabaseSql('WHERE a = :x OR b = :x')).toBe(
+      'WHERE a = {{x}} OR b = {{x}}'
+    );
+  });
+
+  it('leaves strings, comments, and casts untouched', () => {
+    const sql = [
+      "SELECT ':not_a_param', col::text -- :also_not",
+      '/* :nor_this */ FROM t WHERE k = :real',
+    ].join('\n');
+    expect(toMetabaseSql(sql)).toBe(
+      [
+        "SELECT ':not_a_param', col::text -- :also_not",
+        '/* :nor_this */ FROM t WHERE k = {{real}}',
+      ].join('\n')
+    );
+  });
+
+  it('keeps cast on a param: :p::text becomes {{p}}::text', () => {
+    expect(toMetabaseSql('WHERE (:p::text IS NULL OR c = :p)')).toBe(
+      'WHERE ({{p}}::text IS NULL OR c = {{p}})'
+    );
+  });
+
+  it('ignores dollar-quoted bodies', () => {
+    const sql = 'SELECT $tag$ :hidden $tag$ WHERE x = :seen';
+    expect(toMetabaseSql(sql)).toBe('SELECT $tag$ :hidden $tag$ WHERE x = {{seen}}');
+  });
+});
+
+describe('buildMetabaseExport', () => {
+  const decls: ParamDecl[] = [
+    { name: 'user_id', value_type: 'number', required: true, default_value: null, options: null },
+    { name: 'status', value_type: 'enum', required: false, default_value: 'open', options: ['open', 'done'] },
+    { name: 'strict', value_type: 'bool', required: false, default_value: null, options: null },
+  ];
+
+  it('emits a header documenting each param plus the rewritten SQL', () => {
+    const out = buildMetabaseExport(
+      'SELECT * FROM t WHERE u = :user_id AND s = :status',
+      decls,
+      { name: 'My query' }
+    );
+    expect(out).toContain('-- Exported from khef saved query "My query"');
+    expect(out).toContain('--   {{user_id}} — Number, required');
+    expect(out).toContain('--   {{status}} — Text, one of: open, done, optional, default: open');
+    expect(out).toContain('--   {{strict}} — Text, true/false, optional');
+    expect(out.endsWith('SELECT * FROM t WHERE u = {{user_id}} AND s = {{status}}')).toBe(true);
+  });
+
+  it('omits the variables section when there are no params', () => {
+    const out = buildMetabaseExport('SELECT 1', [], {});
+    expect(out).toBe('-- Exported from khef saved query\n\nSELECT 1');
   });
 });

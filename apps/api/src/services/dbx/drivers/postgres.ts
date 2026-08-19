@@ -13,6 +13,7 @@ import type {
   SchemaTriggerInfo,
   QueryOptions,
   QueryResult,
+  CompletionSchema,
 } from './types';
 
 const log = logger.child({ component: 'dbx-postgres' });
@@ -161,6 +162,39 @@ export class PostgresDriver implements SqlDriver {
       ORDER BY c.relkind, c.relname
     `, [schema]);
     return result.rows;
+  }
+
+  /**
+   * Lightweight schema->table->columns map for editor autocomplete. Runs a
+   * single introspection query against pg_catalog covering all user tables and
+   * views (relkind r/v) across non-system schemas. Names only — no types or
+   * constraints. Runs directly on the pool (not executeQuery) so there is no
+   * row cap and no query_history entry.
+   */
+  async getCompletionSchema(): Promise<CompletionSchema> {
+    const pool = this.getPool();
+    const result = await pool.query<{ schema: string; table: string; column: string }>(`
+      SELECT
+        n.nspname AS schema,
+        c.relname AS "table",
+        a.attname AS "column"
+      FROM pg_attribute a
+      JOIN pg_class c ON c.oid = a.attrelid
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE c.relkind IN ('r', 'v')
+        AND a.attnum > 0
+        AND NOT a.attisdropped
+        AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+        AND n.nspname NOT LIKE 'pg_temp_%'
+      ORDER BY n.nspname, c.relname, a.attnum
+    `);
+
+    const schemas: Record<string, Record<string, string[]>> = {};
+    for (const row of result.rows) {
+      const schema = (schemas[row.schema] ||= {});
+      (schema[row.table] ||= []).push(row.column);
+    }
+    return { schemas };
   }
 
   async getFunctions(schema: string): Promise<FunctionInfo[]> {

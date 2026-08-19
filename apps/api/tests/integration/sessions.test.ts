@@ -111,6 +111,7 @@ describe('Session File Management Integration Tests', () => {
 
   afterAll(async () => {
     cleanupTempDir();
+    await client.query("DELETE FROM projects WHERE handle IN ('alpha-project', 'alpha-read')");
     await client.end();
     await app.close();
   });
@@ -167,6 +168,9 @@ describe('Session File Management Integration Tests', () => {
       // Create a project with a path that maps to a temp session dir
       const projectPath = '/test/project/alpha';
       const expectedDir = '-test-project-alpha'; // projectPath with / → -
+      // Clean up any project holding this path from earlier runs (the
+      // ON CONFLICT below only guards handle collisions, not path)
+      await client.query('DELETE FROM projects WHERE path = $1', [projectPath]);
       await client.query(
         `INSERT INTO projects (id, name, handle, display_name, path)
          VALUES (gen_random_uuid(), 'Alpha Project', 'alpha-project', 'Alpha Project', $1)
@@ -485,6 +489,31 @@ describe('Session File Management Integration Tests', () => {
 
       // Other sessions should still exist
       expect(fs.existsSync(path.join(tmpDir, '-test-project-alpha', `${SESSION_UUID_2}.jsonl`))).toBe(true);
+    });
+
+    it('should report db_deleted for synced rows whose files are already gone', async () => {
+      const orphanUuid = 'f2bb2222-0000-0000-0000-000000000099';
+      const a = await client.query("SELECT id FROM assistants WHERE handle = 'claude-code'");
+      await client.query('DELETE FROM sessions WHERE session_id = $1', [orphanUuid]);
+      await client.query(
+        `INSERT INTO sessions (session_id, assistant_id, file_path) VALUES ($1, $2, $3)`,
+        [orphanUuid, a.rows[0].id, '/tmp/long-gone.jsonl']
+      );
+
+      const res = await app.inject({
+        method: 'POST',
+        url: `/api/assistants/claude-code/sessions/bulk-delete`,
+        query: { _basePath: tmpDir },
+        payload: { sessionIds: [orphanUuid] },
+      });
+
+      expect(res.statusCode).toBe(200);
+      const body = JSON.parse(res.payload);
+      expect(body.deleted).toBe(0); // no JSONL file on disk
+      expect(body.db_deleted).toBe(1); // synced DB row removed
+
+      const remaining = await client.query('SELECT 1 FROM sessions WHERE session_id = $1', [orphanUuid]);
+      expect(remaining.rows).toHaveLength(0);
     });
 
     it('should reject when no filter criteria provided', async () => {

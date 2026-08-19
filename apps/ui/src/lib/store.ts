@@ -87,6 +87,7 @@ export interface KhefState {
   kapi: {
     requestPaneHeight: number
     preScriptHeight: number
+    postScriptHeight: number
     sidebarWidth: number
     /** Active collection (handle or id). Restored on /kapi entry. */
     activeCollectionId: string | null
@@ -226,6 +227,7 @@ const DEFAULTS: KhefState = {
   kapi: {
     requestPaneHeight: 360,
     preScriptHeight: 220,
+    postScriptHeight: 220,
     sidebarWidth: 260,
     activeCollectionId: null,
     selectionByCollection: {},

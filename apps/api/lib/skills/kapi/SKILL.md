@@ -14,7 +14,8 @@ Requests execute server-side through `undici` with manual redirect handling (3xx
 ```
 collection ──▶ folder (base_url, default_auth)
                  └── request (method, path, headers, query, body,
-                              pre_script_content, test_script_content)
+                              pre_script_content, post_script_content,
+                              test_script_content)
 collection ──▶ environment (one active at a time)
                  └── env_var (plaintext or is_secret=true, AES-256-GCM encrypted)
 collection ──▶ runs (append-only, redacted auth headers)
@@ -22,7 +23,7 @@ collection ──▶ runs (append-only, redacted auth headers)
 
 Folders live in `kapi.folders` (renamed from `kapi.definitions` in migration 20260528125348). Nested subfolders inside a folder live in `kapi.subfolders` (renamed from `kapi.request_folders`) and are not exposed in the UI today.
 
-Pre- and test-scripts are plain text columns on the request row — no separate scripts table, no attach/detach step. Deleting a request takes its scripts with it. To reuse a script across requests, use `copy_kapi_script` or regenerate via the `generate_kapi_*_script` tools.
+Pre-, post-, and test-scripts are plain text columns on the request row — no separate scripts table, no attach/detach step. Execution order per run: pre → HTTP call → post → test. Post scripts are the side-effect slot (extract a response value into an env var); test scripts are the assertion slot. Deleting a request takes its scripts with it. To reuse a script across requests, use `copy_kapi_script` or regenerate via the `generate_kapi_*_script` tools.
 
 URLs use `{{varName}}` placeholders resolved from the active environment on Send. Unresolved placeholders are left literal so the user notices a missing var.
 
@@ -96,7 +97,20 @@ Use `import_openapi` once the tool exists (not yet wired — for now, read the s
 | JWT (signed per request) | `generate_kapi_jwt_script` writes a pre-request script onto the target request; runs before the HTTP call via the isolated-vm sandbox |
 | OAuth 2.0 client_credentials | `generate_kapi_client_credentials_script` writes a pre-request script that caches the token in env, refreshes on expiry, and sets `Authorization: Bearer` automatically |
 
-To apply the same script to several requests, generate it once on one request then call `copy_kapi_script` from that request to each target. Scripts are plain text copies — no shared row, no cleanup to worry about.
+To apply the same script to several requests, generate it once on one request then call `copy_kapi_script` from that request to each target (`kind: "pre" | "post" | "test"`). Scripts are plain text copies — no shared row, no cleanup to worry about.
+
+## Response chaining (post-request scripts)
+
+To capture a value from a response and reuse it in later requests, put a **post-request script** on the producing request. Env writes persist to the run's environment automatically — the next request can reference the var with `{{...}}`.
+
+```
+update_kapi_request(
+  id: "<login-request-uuid>",
+  post_script_content: "env.access_token = JSON.parse(khef.response.body).access_token"
+)
+```
+
+Then any other request in the collection uses `{{access_token}}` in a header, path, or body (or `default_auth: {kind: "bearer", tokenVar: "access_token"}` on the folder). The run record captures what was written under `post_script_env_writes` for auditing. Guard optional fields (`khef.response.status === 200`) before writing if the extraction should only happen on success.
 
 **Secrets**: always pass `is_secret: true` to `set_kapi_env_var` for private keys, client secrets, refresh tokens. They encrypt with `KAPI_SECRET_KEY` at rest and redact to `***redacted***` in every read path (MCP responses, run history, UI).
 
@@ -112,7 +126,7 @@ To apply the same script to several requests, generate it once on one request th
 | History | `list_kapi_runs`, `get_kapi_run` |
 | Environments | `list_kapi_environments`, `create_kapi_environment`, `activate_kapi_environment` |
 | Env vars | `set_kapi_env_var`, `list_kapi_env_vars` |
-| Scripts | `copy_kapi_script`, `generate_kapi_jwt_script`, `generate_kapi_client_credentials_script` (scripts live on the request row itself — use `update_kapi_request` with `pre_script_content` / `test_script_content` to set arbitrary content) |
+| Scripts | `copy_kapi_script`, `generate_kapi_jwt_script`, `generate_kapi_client_credentials_script` (scripts live on the request row itself — use `update_kapi_request` with `pre_script_content` / `post_script_content` / `test_script_content` to set arbitrary content) |
 
 ## Important caveats
 
@@ -121,14 +135,14 @@ To apply the same script to several requests, generate it once on one request th
 - **Path storage**: if a request's `path` is already absolute (`https://…`), the runner uses it verbatim and skips the base_url join. Normal case: store relative paths and let `base_url` prepend.
 - **Redirects are not followed**. 3xx responses surface with `Location` intact — users testing OAuth / SAML flows want to see every hop.
 - **KAPI_SECRET_KEY** must be set on the API process to store or read secret env vars. `openssl rand -base64 32` generates one.
-- **Scripts** (pre-request / test) run inside an isolated-vm V8 isolate (128 MB cap, 5 s wall-clock) with an async top-level — `await` is allowed at the script root. Each request's script lives as plain text on the request row (`pre_script_content` / `test_script_content`); there is no separate `scripts` table and no attach/detach step. Deleting a request drops its scripts automatically. To share a script across requests, generate/write it once then `copy_kapi_script` to the others.
+- **Scripts** (pre-request / post-request / test) run inside an isolated-vm V8 isolate (128 MB cap, 5 s wall-clock) with an async top-level — `await` is allowed at the script root. Each request's script lives as plain text on the request row (`pre_script_content` / `post_script_content` / `test_script_content`); there is no separate `scripts` table and no attach/detach step. Order per run: pre → HTTP → post → test. Post and test scripts only run when a response arrived (skipped on transport errors). Deleting a request drops its scripts automatically. To share a script across requests, generate/write it once then `copy_kapi_script` to the others.
 
   **Core `khef.*` surface:**
   - `khef.request.{method,url,body}` + `khef.request.headers[key]=value` mutate the outgoing request
-  - `khef.response.{status,headers,body}` is read-only inside test scripts
+  - `khef.response.{status,headers,body}` is read-only inside post and test scripts (null in pre scripts)
   - `khef.env.get(k)` / `khef.env.set(k, v)` reads the resolved snapshot and queues writes back to the active environment (plaintext only — no way to write secrets from a script)
   - `khef.jwt.sign(payload, {alg, key, ...})` wraps `jsonwebtoken` on the host side so scripts can mint tokens without touching the key material
-  - `khef.log(...)`, `khef.expect(cond, name)`, `khef.test(name, fn)` capture into the run record's `pre_script_log` / `test_script_log` / `test_results`
+  - `khef.log(...)`, `khef.expect(cond, name)`, `khef.test(name, fn)` capture into the run record's `pre_script_log` / `post_script_log` / `test_script_log` / `test_results`
 
   **Postman-like top-level ergonomics (all usable without the `khef.` prefix):**
   - `env.foo` reads, `env.foo = "x"` writes (same storage as `khef.env.get/set`)

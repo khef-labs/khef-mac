@@ -43,6 +43,12 @@ export interface Settings {
     backupEnabled: boolean
     backupIntervalMinutes: number
   }
+  /** Session-summary job defaults. defaultModel: model passed to session_summary /
+   *  consolidate jobs launched without an explicit pick (claude-code only;
+   *  blank = the claude CLI resolves its own default). */
+  summary: {
+    defaultModel: string
+  }
   kdag: {
     maxConcurrency: number
     allowedTools: string[]
@@ -148,6 +154,9 @@ const DEFAULT_SETTINGS: Settings = {
     backupPath: '',
     backupEnabled: false,
     backupIntervalMinutes: 10,
+  },
+  summary: {
+    defaultModel: '',
   },
   kdag: {
     maxConcurrency: 3,
@@ -324,6 +333,9 @@ function flatToNested(
       backupPath: getStringValue('sessions.backupPath', DEFAULT_SETTINGS.sessions.backupPath),
       backupEnabled: flat['sessions.backupEnabled'] === 'true',
       backupIntervalMinutes: getTypedValue('sessions.backupIntervalMinutes', DEFAULT_SETTINGS.sessions.backupIntervalMinutes),
+    },
+    summary: {
+      defaultModel: getStringValue('summary.defaultModel', DEFAULT_SETTINGS.summary.defaultModel),
     },
     kdag: {
       maxConcurrency: getTypedValue('kdag.maxConcurrency', DEFAULT_SETTINGS.kdag.maxConcurrency),
@@ -502,6 +514,9 @@ function nestedToFlat(settings: Partial<Settings>): Record<string, string> {
   }
   if (settings.sessions?.backupIntervalMinutes !== undefined) {
     flat['sessions.backupIntervalMinutes'] = String(settings.sessions.backupIntervalMinutes)
+  }
+  if (settings.summary?.defaultModel !== undefined) {
+    flat['summary.defaultModel'] = settings.summary.defaultModel
   }
   if (settings.kdag?.maxConcurrency !== undefined) {
     flat['kdag.maxConcurrency'] = String(settings.kdag.maxConcurrency)

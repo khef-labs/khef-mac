@@ -18,7 +18,7 @@ type PtySubscriber = {
 
 let daemonChild: ChildProcess | null = null;
 let daemonReadyPromise: Promise<void> | null = null;
-let daemonFailed = false;
+let daemonReady = false;
 let nextRequestId = 1;
 
 const pendingRequests = new Map<string, PendingRequest>();
@@ -93,22 +93,25 @@ function spawnDaemon(): Promise<void> {
   const entry = childEntryPath();
   log.info({ entry }, 'starting PTY daemon');
 
-  daemonFailed = false;
-  daemonChild = spawn(process.execPath, [...process.execArgv, entry], {
+  daemonReady = false;
+  const child = spawn(process.execPath, [...process.execArgv, entry], {
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     env: process.env,
   });
+  daemonChild = child;
 
-  daemonChild.stdout?.on('data', (chunk: Buffer) => {
+  child.stdout?.on('data', (chunk: Buffer) => {
     log.info({ msg: chunk.toString('utf8').trim() }, 'pty daemon stdout');
   });
 
-  daemonChild.stderr?.on('data', (chunk: Buffer) => {
+  child.stderr?.on('data', (chunk: Buffer) => {
     log.warn({ msg: chunk.toString('utf8').trim() }, 'pty daemon stderr');
   });
 
-  daemonChild.on('message', (message: PtyDaemonResponse) => {
+  child.on('message', (message: PtyDaemonResponse) => {
+    if (daemonChild !== child) return;
     if (message.type === 'daemon_ready') {
+      daemonReady = true;
       readyResolve?.();
       readyResolve = null;
       readyReject = null;
@@ -117,10 +120,11 @@ function spawnDaemon(): Promise<void> {
     handleDaemonMessage(message);
   });
 
-  daemonChild.on('exit', (code, signal) => {
+  child.on('exit', (code, signal) => {
+    if (daemonChild !== child) return;
     const err = new Error(`PTY daemon exited (code=${code ?? 'null'}, signal=${signal ?? 'null'})`);
     log.warn({ code, signal }, 'PTY daemon exited');
-    daemonFailed = true;
+    daemonReady = false;
     clearPendingRequests(err);
     failAllSubscribers({ code: code ?? 1, signal: signal ?? null });
     daemonChild = null;
@@ -135,6 +139,15 @@ function spawnDaemon(): Promise<void> {
     const timer = setTimeout(() => {
       readyResolve = null;
       readyReject = null;
+      if (daemonChild === child) {
+        daemonReady = false;
+        daemonChild = null;
+      }
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
       reject(new Error('Timed out waiting for PTY daemon readiness'));
     }, 5000);
 
@@ -151,7 +164,11 @@ function spawnDaemon(): Promise<void> {
     readyResolve = wrapResolve;
     readyReject = wrapReject;
 
-    daemonChild?.once('error', (err) => {
+    child.once('error', (err) => {
+      if (daemonChild === child) {
+        daemonReady = false;
+        daemonChild = null;
+      }
       if (readyReject) {
         const rejectFn = readyReject;
         readyResolve = null;
@@ -163,18 +180,26 @@ function spawnDaemon(): Promise<void> {
 }
 
 export async function startPtyDaemon(): Promise<void> {
-  if (daemonFailed) throw new Error('PTY daemon previously failed; restart the API process to recover');
+  if (daemonReady && daemonChild?.connected) return;
   if (daemonReadyPromise) return daemonReadyPromise;
-  if (daemonChild && daemonChild.connected) return;
+  if (daemonChild && daemonChild.connected) {
+    try {
+      daemonChild.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+    daemonChild = null;
+    daemonReady = false;
+  }
   daemonReadyPromise = spawnDaemon().finally(() => {
-    if (!daemonChild) daemonReadyPromise = null;
+    daemonReadyPromise = null;
   });
   return daemonReadyPromise;
 }
 
 async function sendRequest<T = void>(request: PtyDaemonRequest): Promise<T> {
   await startPtyDaemon();
-  if (!daemonChild?.connected) throw new Error('PTY daemon is not connected');
+  if (!daemonReady || !daemonChild?.connected) throw new Error('PTY daemon is not connected');
   const child = daemonChild;
   if (!child) throw new Error('PTY daemon disappeared before request send');
 
@@ -301,7 +326,7 @@ export async function findDaemonPtyForSession(sessionId: string): Promise<string
  * Connect button. Returns an empty set when the daemon is unreachable.
  */
 export async function listDaemonPtyPids(): Promise<Set<number>> {
-  if (!daemonChild?.connected) return new Set();
+  if (!daemonReady || !daemonChild?.connected) return new Set();
   try {
     const result = await sendRequest<{ pids: number[] } | undefined>({
       type: 'list_pids',

@@ -9,7 +9,7 @@ import { saveSnapshot } from '../services/snapshots';
 import { getDriver, removeDriver } from '../services/dbx/connection-manager';
 import { encrypt, decrypt, isEncrypted } from '../services/dbx/crypto';
 import type { DbxConnection } from '../services/dbx/drivers/types';
-import { bindNamedParams, ParamBindError, type ParamDecl } from '../services/dbx/sql-params';
+import { bindNamedParams, buildMetabaseExport, ParamBindError, type ParamDecl } from '../services/dbx/sql-params';
 import { logger } from '../lib/logger';
 
 const log = logger.child({ component: 'dbx-routes' });
@@ -340,6 +340,19 @@ export default async function dbxRoutes(fastify: FastifyInstance) {
     const driver = await getDriver(conn);
     const schemas = await driver.getSchemas();
     return { schemas };
+  });
+
+  // Lightweight schema->table->columns map for editor autocomplete. Introspection
+  // only — runs directly on the connection pool, never touches query_history.
+  fastify.get('/connections/:id/completion-schema', async (req: FastifyRequest<{
+    Params: { id: string }
+  }>, reply) => {
+    const conn = await requireConnection(req.params.id, reply);
+    if (!conn) return;
+
+    const driver = await getDriver(conn);
+    const schema = await driver.getCompletionSchema();
+    return schema;
   });
 
   fastify.get('/connections/:id/schemas/:schema/tables', async (req: FastifyRequest<{
@@ -686,6 +699,95 @@ export default async function dbxRoutes(fastify: FastifyInstance) {
     return reply.code(204).send();
   });
 
+  // ── Saved Query Folders CRUD ──
+  // Folders are pure grouping (connection → folder → saved query), mirroring
+  // kapi's collection → folder → request shape. Deleting a folder SET NULLs
+  // its queries back to Ungrouped — never cascades to saved SQL.
+
+  fastify.get('/saved-query-folders', async (req: FastifyRequest<{
+    Querystring: { connection_id?: string }
+  }>, _reply) => {
+    const where: string[] = [];
+    const values: any[] = [];
+    if (req.query.connection_id) {
+      where.push(`connection_id = $${values.length + 1}`);
+      values.push(req.query.connection_id);
+    }
+    const rows = await query(
+      `SELECT f.*, (SELECT COUNT(*)::int FROM dbx.saved_queries q WHERE q.folder_id = f.id) AS query_count
+       FROM dbx.saved_query_folders f
+       ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+       ORDER BY sort_order, LOWER(name)`,
+      values
+    );
+    return { folders: rows };
+  });
+
+  fastify.post('/saved-query-folders', async (req: FastifyRequest<{
+    Body: { connection_id?: string; name?: string; sort_order?: number }
+  }>, reply) => {
+    const b = req.body || ({} as any);
+    if (!b.connection_id) return reply.code(400).send({ error: 'connection_id is required' });
+    if (!b.name?.trim()) return reply.code(400).send({ error: 'name is required' });
+    try {
+      const row = await querySingle(
+        `INSERT INTO dbx.saved_query_folders (connection_id, name, sort_order)
+         VALUES ($1, $2, $3) RETURNING *`,
+        [b.connection_id, b.name.trim(), b.sort_order ?? 0]
+      );
+      return reply.code(201).send({ folder: row });
+    } catch (err: any) {
+      if (err.code === '23505') {
+        return reply.code(409).send({ error: 'A folder with that name already exists for this connection' });
+      }
+      if (err.code === '23503') {
+        return reply.code(400).send({ error: 'Unknown connection_id' });
+      }
+      throw err;
+    }
+  });
+
+  fastify.patch('/saved-query-folders/:id', async (req: FastifyRequest<{
+    Params: { id: string };
+    Body: { name?: string; sort_order?: number }
+  }>, reply) => {
+    const updates: string[] = [];
+    const values: any[] = [];
+    let idx = 1;
+    if (req.body?.name !== undefined) {
+      if (!req.body.name.trim()) return reply.code(400).send({ error: 'name cannot be empty' });
+      updates.push(`name = $${idx++}`); values.push(req.body.name.trim());
+    }
+    if (req.body?.sort_order !== undefined) { updates.push(`sort_order = $${idx++}`); values.push(req.body.sort_order); }
+    if (updates.length === 0) return reply.code(400).send({ error: 'No fields to update' });
+    updates.push(`updated_at = NOW()`);
+    values.push(req.params.id);
+    try {
+      const row = await querySingle(
+        `UPDATE dbx.saved_query_folders SET ${updates.join(', ')} WHERE id = $${idx} RETURNING *`,
+        values
+      );
+      if (!row) return reply.code(404).send({ error: 'Folder not found' });
+      return { folder: row };
+    } catch (err: any) {
+      if (err.code === '23505') {
+        return reply.code(409).send({ error: 'A folder with that name already exists for this connection' });
+      }
+      throw err;
+    }
+  });
+
+  fastify.delete('/saved-query-folders/:id', async (req: FastifyRequest<{
+    Params: { id: string }
+  }>, reply) => {
+    const row = await querySingle(
+      'DELETE FROM dbx.saved_query_folders WHERE id = $1 RETURNING id',
+      [req.params.id]
+    );
+    if (!row) return reply.code(404).send({ error: 'Folder not found' });
+    return reply.code(204).send();
+  });
+
   // ── Saved Queries CRUD ──
 
   fastify.get('/saved-queries', async (req: FastifyRequest<{
@@ -795,6 +897,29 @@ export default async function dbxRoutes(fastify: FastifyInstance) {
     return { saved_query: { ...queryRow, params, is_favorite: isFavorite } };
   });
 
+  // Metabase export: the saved query's SQL with :name params rewritten to
+  // {{name}} template variables, prefixed by a comment header documenting
+  // each declared param for the Metabase variable sidebar.
+  fastify.get('/saved-queries/:id/metabase', async (req: FastifyRequest<{
+    Params: { id: string };
+  }>, reply) => {
+    const queryRow = await querySingle<{ name: string; sql: string }>(
+      'SELECT name, sql FROM dbx.saved_queries WHERE id = $1',
+      [req.params.id]
+    );
+    if (!queryRow) return reply.code(404).send({ error: 'Saved query not found' });
+
+    const params = await query<ParamDecl>(
+      'SELECT name, value_type, required, default_value, options FROM dbx.saved_query_params WHERE query_id = $1 ORDER BY sort_order, name',
+      [req.params.id]
+    );
+
+    return {
+      sql: buildMetabaseExport(queryRow.sql ?? '', params, { name: queryRow.name }),
+      params,
+    };
+  });
+
   fastify.post('/saved-queries', async (req: FastifyRequest<{
     Body: {
       connection_id?: string | null;
@@ -806,6 +931,7 @@ export default async function dbxRoutes(fastify: FastifyInstance) {
       is_shared?: boolean;
       is_readonly?: boolean;
       owner_session_id?: string;
+      folder_id?: string | null;
       params?: Array<{
         name: string;
         value_type?: 'text'|'number'|'bool'|'enum';
@@ -837,11 +963,22 @@ export default async function dbxRoutes(fastify: FastifyInstance) {
     const ownerSessionId = b.owner_session_id;
     const isReadonly = false;
 
+    if (b.folder_id) {
+      const folder = await querySingle<{ connection_id: string }>(
+        'SELECT connection_id FROM dbx.saved_query_folders WHERE id = $1',
+        [b.folder_id]
+      );
+      if (!folder) return reply.code(400).send({ error: 'Unknown folder_id' });
+      if (folder.connection_id !== b.connection_id) {
+        return reply.code(400).send({ error: 'folder_id belongs to a different connection' });
+      }
+    }
+
     try {
       const queryRow = await querySingle<any>(
         `INSERT INTO dbx.saved_queries
-           (connection_id, name, handle, description, sql, schema_scope, is_shared, is_readonly, owner_session_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+           (connection_id, name, handle, description, sql, schema_scope, is_shared, is_readonly, owner_session_id, folder_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
          RETURNING *`,
         [
           b.connection_id,
@@ -853,6 +990,7 @@ export default async function dbxRoutes(fastify: FastifyInstance) {
           b.is_shared ?? false,
           isReadonly,
           ownerSessionId,
+          b.folder_id || null,
         ]
       );
 
@@ -902,6 +1040,7 @@ export default async function dbxRoutes(fastify: FastifyInstance) {
       schema_scope?: string;
       is_shared?: boolean;
       is_readonly?: boolean;
+      folder_id?: string | null;
       params?: Array<{
         name: string;
         value_type?: 'text'|'number'|'bool'|'enum';
@@ -937,6 +1076,20 @@ export default async function dbxRoutes(fastify: FastifyInstance) {
     if (req.body.sql !== undefined) { updates.push(`sql = $${idx++}`); values.push(req.body.sql); }
     if (req.body.schema_scope !== undefined) { updates.push(`schema_scope = $${idx++}`); values.push(req.body.schema_scope || null); }
     if (req.body.is_shared !== undefined) { updates.push(`is_shared = $${idx++}`); values.push(req.body.is_shared); }
+    if (req.body.folder_id !== undefined) {
+      if (req.body.folder_id) {
+        const folder = await querySingle<{ connection_id: string }>(
+          'SELECT connection_id FROM dbx.saved_query_folders WHERE id = $1',
+          [req.body.folder_id]
+        );
+        if (!folder) return reply.code(400).send({ error: 'Unknown folder_id' });
+        const targetConnection = req.body.connection_id ?? existing.connection_id;
+        if (folder.connection_id !== targetConnection) {
+          return reply.code(400).send({ error: 'folder_id belongs to a different connection' });
+        }
+      }
+      updates.push(`folder_id = $${idx++}`); values.push(req.body.folder_id || null);
+    }
     // is_readonly is derived from ownership and not user-settable via PATCH —
     // ignore the field if a client sends it.
 

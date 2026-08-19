@@ -342,6 +342,27 @@ class EmbedHandler(BaseHTTPRequestHandler):
                 })
                 return
 
+            # Validate every member before encoding. sentence-transformers'
+            # tokenizer raises the cryptic "TextEncodeInput must be
+            # Union[TextInputSequence, ...]" when a member is None, a non-string,
+            # or blank. Reject with a clear 400 that names the offending index
+            # instead — and do NOT silently drop members, which would misalign
+            # the returned embeddings with the caller's chunk indices.
+            bad = [
+                i for i, t in enumerate(texts)
+                if not isinstance(t, str) or not t.strip()
+            ]
+            if bad:
+                preview = bad[:10]
+                self._json_response(400, {
+                    'error': (
+                        'texts contains empty or non-string members at '
+                        f'indices {preview}'
+                        + ('...' if len(bad) > len(preview) else '')
+                    )
+                })
+                return
+
             embeddings = model.encode(texts, convert_to_numpy=True)
             payload = {
                 'embeddings': embeddings.tolist(),

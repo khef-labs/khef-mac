@@ -34,6 +34,7 @@ import {
   PromptsPage,
   PromptPage,
   SessionsPage,
+  LiveMessagesPage,
   SessionSummariesPage,
   NotFoundPage,
   TeamsPage,
@@ -303,6 +304,13 @@ export function App() {
             <Route path="/sessions">
               <PageMeta label="SessionsPage" templateFiles={['src/pages/SessionsPage.tsx']}>
                 <SessionsPage />
+              </PageMeta>
+            </Route>
+
+            {/* Must precede /sessions/:id so "live-messages" isn't matched as an id. */}
+            <Route path="/sessions/live-messages">
+              <PageMeta label="LiveMessagesPage" templateFiles={['src/pages/live-messages/LiveMessagesPage.tsx']}>
+                <LiveMessagesPage />
               </PageMeta>
             </Route>
 

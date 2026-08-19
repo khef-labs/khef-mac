@@ -96,6 +96,20 @@ describe('Comments Integration Tests', () => {
       expect(body.comment.anchor_suffix).toBe(' jumps over');
     });
 
+    it('should cap an over-long anchor_text to the column width (no 22001)', async () => {
+      const longAnchor = 'z'.repeat(900);
+      const res = await app.inject({
+        method: 'POST',
+        url: `/api/memories/${memoryId}/comments`,
+        payload: { content: 'anchored to a long passage', anchor_text: longAnchor }
+      });
+
+      expect(res.statusCode).toBe(201);
+      const body = JSON.parse(res.payload);
+      expect(body.comment.anchor_text).toHaveLength(500);
+      expect(body.comment.anchor_text).toBe('z'.repeat(500));
+    });
+
     it('should reject empty content', async () => {
       const res = await app.inject({
         method: 'POST',
@@ -264,6 +278,25 @@ describe('Comments Integration Tests', () => {
       expect(body.comment.anchor_text).toBe('new text');
       expect(body.comment.anchor_prefix).toBe('pre');
       expect(body.comment.anchor_suffix).toBe('suf');
+    });
+
+    it('should cap an over-long anchor_text on update (no 22001)', async () => {
+      const createRes = await app.inject({
+        method: 'POST',
+        url: `/api/memories/${memoryId}/comments`,
+        payload: { content: 'anchored', anchor_text: 'short' }
+      });
+      const commentId = JSON.parse(createRes.payload).comment.id;
+
+      const res = await app.inject({
+        method: 'PATCH',
+        url: `/api/memories/${memoryId}/comments/${commentId}`,
+        payload: { anchor_text: 'q'.repeat(900) }
+      });
+      expect(res.statusCode).toBe(200);
+      const body = JSON.parse(res.payload);
+      expect(body.comment.anchor_text).toHaveLength(500);
+      expect(body.comment.anchor_text).toBe('q'.repeat(500));
     });
 
     it('should update status', async () => {
