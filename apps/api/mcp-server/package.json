@@ -7,7 +7,7 @@
     "khef-mcp-server": "./build/index.js"
   },
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && node scripts/write-tools-manifest.mjs",
     "watch": "tsc --watch",
     "dev": "tsx src/index.ts",
     "prepare": "npm run build"
@@ -31,6 +31,6 @@
     "typescript": "^5.5.3"
   },
   "overrides": {
-    "qs": "6.15.3"
+    "qs": "^6.16.0"
   }
 }

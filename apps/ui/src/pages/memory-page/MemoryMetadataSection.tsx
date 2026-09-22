@@ -654,8 +654,6 @@ export function MemoryMetadataSection({
                           disabled={meta.isSyncingExternal || isViewingHistoricalSnapshot} title="Pull: snapshot before syncing"><History size={14} /></button>
                         <button class={styles.unlinkButton} onClick={meta.handleUnlinkExternal}
                           disabled={meta.isSyncingExternal || isViewingHistoricalSnapshot} title="Unlink from external source"><Unlink size={14} /></button>
-                        <button class={styles.cloneButton} onClick={meta.handleCloneMemory}
-                          disabled={meta.isSyncingExternal || isViewingHistoricalSnapshot} title="Create editable copy"><Copy size={14} /></button>
                       </>
                     )}
                   </span>

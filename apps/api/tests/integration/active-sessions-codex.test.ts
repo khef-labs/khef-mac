@@ -101,7 +101,7 @@ describe('Codex session registration', () => {
     const row = await getActiveSessionBySessionId(sessionId);
     expect(row).not.toBeNull();
     expect(row!.assistant_handle).toBe('codex-cli');
-    expect(row!.session_id).toBe(sessionId);
+    expect(row!.id).toBe(sessionId);
     expect(row!.project_id).toBe(projectId);
     expect(row!.status).toBe('active');
     expect(row!.pid).toBe(livePid);
@@ -146,7 +146,7 @@ describe('Codex session registration', () => {
     expect(row!.project_dir).toBe('-some-claude-project');
 
     // Cleanup since this row isn't tied to projectId
-    await client.query('DELETE FROM sessions WHERE session_id = $1', [sessionId]);
+    await client.query('DELETE FROM sessions WHERE id = $1', [sessionId]);
   });
 });
 
@@ -246,7 +246,7 @@ describe('Active session heartbeat hardening', () => {
       `SELECT id FROM assistants WHERE handle = 'codex-cli'`
     );
     await client.query(
-      `INSERT INTO sessions (session_id, assistant_id, project_dir, file_path, pid, terminal_session_id, status, last_seen_at, first_seen_at)
+      `INSERT INTO sessions (id, assistant_id, project_dir, file_path, pid, terminal_session_id, status, last_seen_at, first_seen_at)
        VALUES ($1, $2, $3, $4, $5, $6, 'active', NOW(), NOW())`,
       [sessionId, assistant.rows[0].id, projectPath.replace(/\//g, '-'), codexFilePath(sessionId), DEAD_PID, 'STALE-TERM-GUID']
     );
@@ -264,65 +264,104 @@ describe('Active session heartbeat hardening', () => {
     expect(row!.terminal_session_id).toBe('REAL-TERM-GUID');
   });
 
-  it('getActiveSessionBySessionId prefers the active row over an inactive duplicate', async () => {
+  // Consolidation (story consolidate-session-id-domains) made sessions.id the
+  // primary key, so the same UUID can no longer exist on two assistant rows. The two
+  // tests that used to live here seeded exactly that state and asserted that
+  // getActiveSessionBySessionId disambiguated it at read time — the "phantom row" case.
+  // That state is now unreachable, so the behaviour worth testing is the write path:
+  // a heartbeat for a UUID owned by a different assistant is REFUSED, not adopted and
+  // not allowed to throw. Refusing (rather than adopting) keeps a mis-registration from
+  // mutating the real session's delivery target.
+  it('refuses a heartbeat for a session UUID already registered to a different assistant', async () => {
     const sessionId = '019de999-0000-7000-a000-00000000cccc';
     const claude = await client.query<{ id: string }>(
       `SELECT id FROM assistants WHERE handle = 'claude-code'`
     );
-    const codex = await client.query<{ id: string }>(
-      `SELECT id FROM assistants WHERE handle = 'codex-cli'`
+
+    await client.query(
+      `INSERT INTO sessions (id, assistant_id, project_dir, file_path, pid, terminal_session_id, status, last_seen_at, first_seen_at)
+       VALUES ($1, $2, $3, $4, $5, $6, 'active', NOW(), NOW())`,
+      [sessionId, claude.rows[0].id, projectPath.replace(/\//g, '-'), codexFilePath(sessionId), LIVE_PID, 'INCUMBENT-TERM-GUID']
     );
 
-    // Same UUID on two assistant rows: an inactive claude-code phantom and the
-    // live codex-cli row. Insert the inactive one first so a naive query (no
-    // ordering) could return it.
-    await client.query(
-      `INSERT INTO sessions (session_id, assistant_id, project_dir, file_path, status, last_seen_at, first_seen_at)
-       VALUES ($1, $2, $3, $4, 'inactive', NOW() - interval '1 hour', NOW() - interval '1 hour')`,
-      [sessionId, claude.rows[0].id, projectPath.replace(/\//g, '-'), codexFilePath(sessionId)]
+    // A codex-cli heartbeat for the same UUID must not throw — the hook has to keep
+    // getting its 204 even when the registration is refused.
+    await expect(
+      heartbeatSession(sessionId, codexFilePath(sessionId), {
+        pid: LIVE_PID,
+        terminalSessionId: 'INTERLOPER-TERM-GUID',
+        assistantHandle: 'codex-cli',
+      })
+    ).resolves.toBeUndefined();
+
+    // Exactly one row, and the incumbent keeps its assistant and delivery target.
+    const rows = await client.query<{ n: string }>(
+      `SELECT COUNT(*)::text AS n FROM sessions WHERE id = $1`,
+      [sessionId]
     );
-    await client.query(
-      `INSERT INTO sessions (session_id, assistant_id, project_dir, file_path, pid, terminal_session_id, status, last_seen_at, first_seen_at)
-       VALUES ($1, $2, $3, $4, $5, $6, 'active', NOW(), NOW())`,
-      [sessionId, codex.rows[0].id, projectPath.replace(/\//g, '-'), codexFilePath(sessionId), LIVE_PID, 'ACTIVE-TERM-GUID']
-    );
+    expect(rows.rows[0].n).toBe('1');
 
     const row = await getActiveSessionBySessionId(sessionId);
     expect(row).not.toBeNull();
-    expect(row!.status).toBe('active');
-    expect(row!.assistant_handle).toBe('codex-cli');
-    expect(row!.terminal_session_id).toBe('ACTIVE-TERM-GUID');
+    expect(row!.assistant_handle).toBe('claude-code');
+    expect(row!.terminal_session_id).toBe('INCUMBENT-TERM-GUID');
+    expect(row!.pid).toBe(LIVE_PID);
   });
 
-  it('getActiveSessionBySessionId prefers the delivery-capable active row over a newer no-target duplicate', async () => {
-    const sessionId = '019de999-0000-7000-a000-00000000dddd';
+  it('takes over a cross-assistant registration when the incumbent PID is dead', async () => {
+    // The known producer of these collisions (the assistant fallback defaulting to
+    // claude-code) means the mis-registration often lands FIRST. Arrival order must not
+    // decide the winner: a live writer reclaims a row held by a dead one, and does so
+    // IN PLACE so the nickname and every other identity field on the row survive.
+    const sessionId = '019de999-0000-7000-a000-00000000c1c1';
     const claude = await client.query<{ id: string }>(
       `SELECT id FROM assistants WHERE handle = 'claude-code'`
     );
-    const codex = await client.query<{ id: string }>(
-      `SELECT id FROM assistants WHERE handle = 'codex-cli'`
+
+    await client.query(
+      `INSERT INTO sessions (id, assistant_id, project_dir, file_path, pid, terminal_session_id, nickname, status, last_seen_at, first_seen_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', NOW(), NOW())`,
+      [sessionId, claude.rows[0].id, projectPath.replace(/\//g, '-'), codexFilePath(sessionId), DEAD_PID, 'STALE-TERM-GUID', 'keepme']
     );
 
-    // Two ACTIVE rows for the same UUID. The older codex-cli row has real
-    // delivery info; the NEWER claude-code phantom has neither pid nor terminal.
-    // Recency alone would pick the phantom — delivery capability must win.
-    await client.query(
-      `INSERT INTO sessions (session_id, assistant_id, project_dir, file_path, pid, terminal_session_id, status, last_seen_at, first_seen_at)
-       VALUES ($1, $2, $3, $4, $5, $6, 'active', NOW() - interval '1 hour', NOW() - interval '1 hour')`,
-      [sessionId, codex.rows[0].id, projectPath.replace(/\//g, '-'), codexFilePath(sessionId), LIVE_PID, 'ACTIVE-TERM-GUID']
-    );
-    await client.query(
-      `INSERT INTO sessions (session_id, assistant_id, project_dir, file_path, pid, terminal_session_id, status, last_seen_at, first_seen_at)
-       VALUES ($1, $2, $3, $4, NULL, NULL, 'active', NOW(), NOW())`,
-      [sessionId, claude.rows[0].id, projectPath.replace(/\//g, '-'), codexFilePath(sessionId)]
-    );
+    await heartbeatSession(sessionId, codexFilePath(sessionId), {
+      pid: LIVE_PID,
+      terminalSessionId: 'REAL-TERM-GUID',
+      assistantHandle: 'codex-cli',
+    });
 
     const row = await getActiveSessionBySessionId(sessionId);
     expect(row).not.toBeNull();
-    expect(row!.status).toBe('active');
     expect(row!.assistant_handle).toBe('codex-cli');
-    expect(row!.terminal_session_id).toBe('ACTIVE-TERM-GUID');
+    expect(row!.terminal_session_id).toBe('REAL-TERM-GUID');
     expect(row!.pid).toBe(LIVE_PID);
+    // Identity survives the correction — this is the whole point of updating in place.
+    expect(row!.nickname).toBe('keepme');
+  });
+
+  it('refuses a cross-assistant heartbeat when neither side has a live PID', async () => {
+    // No liveness evidence either way, so keep the incumbent rather than guessing.
+    const sessionId = '019de999-0000-7000-a000-00000000c2c2';
+    const claude = await client.query<{ id: string }>(
+      `SELECT id FROM assistants WHERE handle = 'claude-code'`
+    );
+
+    await client.query(
+      `INSERT INTO sessions (id, assistant_id, project_dir, file_path, pid, terminal_session_id, status, last_seen_at, first_seen_at)
+       VALUES ($1, $2, $3, $4, $5, $6, 'active', NOW(), NOW())`,
+      [sessionId, claude.rows[0].id, projectPath.replace(/\//g, '-'), codexFilePath(sessionId), DEAD_PID, 'INCUMBENT-TERM-GUID']
+    );
+
+    await heartbeatSession(sessionId, codexFilePath(sessionId), {
+      pid: DEAD_PID + 1,
+      terminalSessionId: 'INTERLOPER-TERM-GUID',
+      assistantHandle: 'codex-cli',
+    });
+
+    const row = await getActiveSessionBySessionId(sessionId);
+    expect(row).not.toBeNull();
+    expect(row!.assistant_handle).toBe('claude-code');
+    expect(row!.terminal_session_id).toBe('INCUMBENT-TERM-GUID');
   });
 
   it('records terminal_session_id for a terminal-only heartbeat (no PID)', async () => {

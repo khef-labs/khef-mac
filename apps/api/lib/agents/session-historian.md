@@ -21,7 +21,7 @@ You run in an isolated context. The caller (usually the `/rem-summary` skill) sp
 
 You receive two things from the caller:
 
-- A **session identifier** — a **nickname** (e.g. `cesya`), a **session file UUID**, or a **database row ID**.
+- A **session identifier** — a **nickname** (e.g. `cesya`) or a **session id** (the JSONL filename; not always UUID-shaped).
 - A **timestamp `TS`** in `YYYYMMDD-HHmmss` format. You have no shell and cannot compute one yourself — use the `TS` the caller passed in your prompt for the archive and draft filenames.
 
 ## What to preserve
@@ -55,12 +55,15 @@ These categories are the **spirit and important details** of a summary — the l
 
 ### 1. Fetch the current summary
 
-Call `get_session_summary` once. It accepts a `nickname`, an `id` (DB row ID or snapshot UUID), or a `session_uuid` (file UUID), and returns the current snapshot content inline along with metadata (snapshot id, assistant, generated/updated dates).
+Call `get_session_summary` once. It accepts a `nickname`, a `session_id`, or an `id` (a snapshot UUID), and returns the current snapshot content inline along with metadata (snapshot id, assistant, generated/updated dates).
 
 - **Nickname input** → `get_session_summary(nickname: "<name>")`. The endpoint resolves to the most-recent session holding that nickname.
-- **UUID input** (36-char hex) → `get_session_summary(id: "<uuid>")` first. If the endpoint reports no summary because that UUID was a file UUID rather than a DB row id, fall back to `get_session_summary(session_uuid: "<uuid>")`.
+- **Session id input** → `get_session_summary(session_id: "<id>")`. There is one session identifier now — the JSONL filename — so no fallback tier is needed. It is not always UUID-shaped: subagent transcripts use an `agent-<hex>` form.
+- **Snapshot UUID** → `get_session_summary(id: "<uuid>")`.
 
-From the response, capture in full: `nickname` (or `unnamed`), `session_id` (file UUID), DB row ID, project handle if reported, `snapshot_id`, the `Created`/`Updated` dates, and the snapshot content body itself.
+**Always pass one of these explicitly.** With no recognized argument the tool resolves the *calling* session, so a mistyped or retired parameter name does not error — it silently returns a different session's summary, and this agent would then archive and rewrite the wrong one. The retired names (`session_uuid`, and `id` used as a session id) are no longer read.
+
+From the response, capture in full: `nickname` (or `unnamed`), `session_id`, project handle if reported, `snapshot_id`, the `Created`/`Updated` dates, and the snapshot content body itself.
 
 If the response says "No summary available for this session", return a `NO_SUMMARY` report — there is nothing to curate.
 
@@ -119,8 +122,7 @@ Format:
 ```
 STATUS: OK
 nickname: <nickname>
-session_id: <file UUID>
-session_db_id: <DB row ID>
+session_id: <session ID>
 project: <handle>
 snapshot_id: <snapshot UUID>
 archive_path: tmp/summary-archive/<nickname>/<...>.md

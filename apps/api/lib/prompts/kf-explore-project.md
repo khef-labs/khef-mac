@@ -55,7 +55,7 @@ search_sessions(q="project setup", session_id="<specific-session>")
 **Tips:**
 - Use `unified_search` *before* using `ls`, `find`, `cat`, or other filesystem tools
 - `unified_search` handles verbose queries via auto-splitting — no need to manually shorten
-- Use `backends` param to skip slow backends (e.g., `backends="memories,sessions,commits"`)
+- `unified_search` always queries every backend — there is no way to select a subset. To search just one, call that tool directly (`search_memories`, `search_source_code`, ...)
 - Use individual tools only when you need type/tag/status/session_id/language filters
 
 ### 4. Identify Project Type
@@ -68,7 +68,72 @@ ls -la
 # Look for: package.json, Cargo.toml, go.mod, pyproject.toml, Makefile, docker-compose.yml, etc.
 ```
 
-### 5. Discover Commands
+### 5. Decide the Scope: One Service or Several
+
+Before capturing anything, work out whether this repo holds **one** deployable
+unit or **several**. A monorepo of microservices documented as a single blob
+produces knowledge nobody can act on — an agent working in `services/billing`
+has to read past the other nine services to find its own test command.
+
+**Signals that a repo is multi-service:**
+
+| Signal | Example |
+|---|---|
+| Workspace config listing sibling packages | `workspaces` in `package.json`, `pnpm-workspace.yaml`, `turbo.json`, `nx.json`, `lerna.json` |
+| A directory of independently deployable units | `services/`, `apps/`, `cmd/`, `packages/` where children have their own entry points |
+| Per-child manifests | each child has its own `package.json`, `go.mod`, `Dockerfile`, `pyproject.toml` |
+| Per-child deploy or CI config | one workflow or Helm chart per service |
+| Multiple compose services with distinct builds | `docker-compose.yml` with separate `build:` contexts |
+
+A shared library or a UI-plus-API split is **not** automatically multi-service.
+The test is whether someone would work in one unit without needing the others.
+Two or three units that always ship together belong in one set of memories.
+
+**When the repo is single-service**, keep the flat handles below
+(`project-commands`, `ctx-db-schema`, ...) and skip the rest of this step.
+
+**When the repo is multi-service**, capture per-service memories *in addition
+to* a thin repo-level set:
+
+| Level | Handle shape | Holds |
+|---|---|---|
+| Repo | `project-commands`, `ctx-project-structure` | Bootstrap, the service inventory, what applies everywhere |
+| Service | `ctx-<service>-commands`, `ctx-<service>-db-schema`, `pattern-<service>-testing-workflow` | Everything true of that service alone |
+
+**A project has exactly one commands memory.** `set_project_commands` takes no
+handle — it always writes `project-commands`. So per-service command lists are
+**context** memories (`ctx-<service>-commands`), and the single commands memory
+carries the repo-wide entries plus an index pointing at them:
+
+```
+set_project_commands(project_handle: "<project>", content: "## Repo-wide\n\n- `npm run bootstrap` - install all workspaces\n\n## Per-service commands\n\n- Billing: `ctx-billing-commands`\n- Checkout: `ctx-checkout-commands`\n- Search: `ctx-search-commands`")
+
+set_project_context(project_handle: "<project>", handle: "billing-commands", title: "Billing service commands", content: "Run from `services/billing`.\n\n- `npm run dev` - ...")
+set_project_context(project_handle: "<project>", handle: "billing-db-schema", title: "Billing service database schema", content: "...")
+set_project_pattern(project_handle: "<project>", handle: "billing-testing-workflow", title: "Billing service testing workflow", content: "...")
+```
+
+The knowledge endpoints force a `ctx-` prefix on context and `pattern-` on
+patterns, so a requested handle of `billing-db-schema` is stored as
+`ctx-billing-db-schema`. Write the unprefixed form in the call and expect the
+prefix in the result.
+
+Rules for the split:
+
+- **Only split where the services genuinely differ.** If every service runs
+  `make test` the same way, that is one repo-level pattern, not nine copies.
+  Duplicating identical content across services is worse than not splitting.
+- **Name the service in the title, not only the handle.** Search results and the
+  knowledge index show titles.
+- **The repo-level memory must list the services** and point at their handles.
+  That inventory is how an agent discovers the per-service set exists.
+- **Record what is shared** — a common base image, a shared auth library, one
+  CI pipeline — at the repo level, once.
+- Set `sync_to_claude: false` on per-service memories when the repo has enough
+  services that auto-importing them all would bloat every session's context.
+  They stay searchable; they just do not ride along by default.
+
+### 6. Discover Commands
 
 Find runnable commands based on project type:
 
@@ -89,7 +154,7 @@ set_project_commands(
 )
 ```
 
-### 6. Discover Database Info
+### 7. Discover Database Info
 
 **Always check for database usage** - look for these indicators:
 - `.env` or config with `DATABASE_URL`, `DB_HOST`, connection strings
@@ -122,7 +187,7 @@ set_project_context(
 )
 ```
 
-### 7. Discover Project Structure
+### 8. Discover Project Structure
 
 Document important paths and their purposes:
 
@@ -141,7 +206,7 @@ set_project_context(
 )
 ```
 
-### 8. Examine Commit History and Contributors
+### 9. Examine Commit History and Contributors
 
 Analyze the project's git log to understand conventions and team composition.
 
@@ -185,7 +250,7 @@ set_project_context(
 )
 ```
 
-### 9. Research Project History via Connected Services
+### 10. Research Project History via Connected Services
 
 If MCP connectors for external services are available, use them to gather additional project context. Check which connectors are accessible and query relevant ones.
 
@@ -216,14 +281,14 @@ set_project_context(
 
 **Tip:** Not all connectors will be available in every environment. Check tool availability first and skip gracefully if a connector isn't present.
 
-### 10. Discover Environment Setup
+### 11. Discover Environment Setup
 
 - Required environment variables
 - Dependencies and how to install
 - Local vs CI differences
 - Test environment differences (e.g., test DB, mocks, feature flags)
 
-### 11. Document Workflows (Be Explicit)
+### 12. Document Workflows (Be Explicit)
 
 If you discover common multi-step workflows, store as patterns. These are the most important items to prevent assistants from re-exploring each session. Capture *exact steps*, prerequisites, and where to look for failures.
 
@@ -243,6 +308,79 @@ set_project_pattern(
 )
 ```
 
+### 13. Condense Long Memories into Briefs
+
+Knowledge memories are auto-imported into `KF-PROJECT-KNOWLEDGE.md` and ride
+along in every future session's context. A 20,000-character architecture
+document costs that much context in every session, forever, to answer a question
+that comes up once a month.
+
+**After writing knowledge, check what you produced:**
+
+```
+find_long_knowledge_memories(project_handle: "<project>")
+```
+
+Each row shows the size plus the three facts that decide what to do with it:
+whether it is **seed-backed** (edit the seed file, never the API), whether a
+**brief already exists**, and whether it still **auto-imports** into every
+session. Pass `min_length` to use a threshold other than 8,000. The project
+memory list in the UI has a size filter for the same job.
+
+For each memory over **8,000 characters**, write a companion brief and take the
+long version out of the auto-import. The threshold matches the
+`condense-knowledge` kdag job (`CONDENSE_THRESHOLD` in
+`apps/ui/src/lib/memorySize.ts`) — memory cards flag memories at or above it.
+
+**The brief is a pointer, not a summary.** It answers "do I need to open the
+long one?" in as few characters as possible. Structure:
+
+1. **One paragraph** of what the thing is and how it works at a high level.
+2. **A "Load-bearing specifics" table** — the exact file paths, handles,
+   endpoints, constants, and port numbers an agent would otherwise open the long
+   version to find. This is the part that earns the brief its keep.
+3. **A "Read the full memory when" list** — concrete situations, each naming what
+   the long version has that the brief does not. Write triggers ("update returns
+   400 No new session content"), not topics ("more detail on updates").
+4. **A link to the full version**: `` `<handle>` — http://localhost:5174/memories/<id> ``
+
+**Then wire it up:**
+
+```
+set_project_context(project_handle: "<project>", handle: "<original>-brief", title: "<Original title> (brief)", content: "...")
+create_relation(source_memory_id: "<brief-id>", target_memory_id: "<original-id>", relation_type: "references")
+update_memory(memory_id: "<original-id>", metadata: { sync_to_claude: false })
+```
+
+Order matters: write the brief, link it, *then* flip the original out of sync.
+Never hide a long memory before its replacement exists and is verified.
+
+**Constraints:**
+
+- **Handle:** `<original-handle>-brief`. The knowledge endpoints force a `ctx-`
+  or `pattern-` prefix, so `ctx-db-schema` becomes `ctx-db-schema-brief`.
+- **Length:** at most 25% of the source, floor 3,000 characters. A brief that is
+  most of the original saves nothing.
+- **Never condense a seed-backed memory** — anything with a file under
+  `apps/api/db/seed/memories/`. The next `db:seed:sync` reverts the change. Edit
+  the seed file instead.
+- **The long version stays.** It remains searchable and reachable by handle; it
+  just stops being auto-imported.
+
+**Prefer the job for bulk work.** For more than two or three memories, run the
+`condense-knowledge` kdag job instead — it does all of the above, in the right
+order, with verification at each step:
+
+```
+create_kdag_job(definition_key: "condense-knowledge", inputs: { project_handle: "<project>" })
+```
+
+**The staleness caveat:** a brief does not track its source. If the long memory
+is later rewritten, the brief silently goes stale — and since the long version is
+no longer auto-imported, the stale brief is the only thing an agent sees. When
+you substantially change a memory that has a brief, update the brief in the same
+pass.
+
 ## What to Capture
 
 ### Required (always create or verify not applicable)
@@ -253,7 +391,9 @@ These must be created for every project. If one doesn't apply, explicitly note w
 |------|--------|------------------|
 | **Commands** | `project-commands` | All runnable scripts grouped by category (dev, test, db, deploy) |
 | **DB Schema** | `db-schema` | Database type, tables, relationships. If no DB, note "No database" |
-| **Project Structure** | `project-structure` | Key directories, entry points, config locations |
+| **Project Structure** | `project-structure` | Key directories, entry points, config locations. In a multi-service repo, also the service inventory and where each one's memories live |
+| **Per-service knowledge** | `ctx-<service>-commands`, `ctx-<service>-*`, `pattern-<service>-*` | Multi-service repos only: separate context/patterns per service wherever they genuinely differ, with `project-commands` indexing them. Note "single service" if not applicable |
+| **Briefs for long memories** | `<handle>-brief` | Every knowledge memory over 8,000 chars has a brief, is linked by a `references` relation, and has `sync_to_claude: false` on the long version |
 
 ### Strongly Recommended (to avoid re-exploration)
 
@@ -295,16 +435,20 @@ These should be captured for most projects. If not applicable, explicitly note w
    - `contributors` - Context created with contributor list?
    - `testing-workflow` - Created or updated?
    - `testing-strategy` - Created or updated?
-3. **Check external sources** (if connectors available):
+3. **Verify scope and size handling:**
+   - Multi-service repo? Per-service memories created where the services differ, and the repo-level memory lists them?
+   - Any knowledge memory over 8,000 chars? Brief written, related, and the long version flipped to `sync_to_claude: false`?
+   - No seed-backed memory was condensed?
+4. **Check external sources** (if connectors available):
    - Searched Slack, Glean, Atlassian for project history?
    - `external-docs` context created if findings were relevant?
-4. Verify commands work by running a few key ones
-5. **Sync knowledge and rules to disk** so future sessions pick up the new knowledge immediately:
+5. Verify commands work by running a few key ones
+6. **Sync knowledge and rules to disk** so future sessions pick up the new knowledge immediately:
    ```
    seed_and_sync(project_handle: "<project>")
    ```
    This syncs rules and project knowledge to `KF-RULES.md` and `KF-PROJECT-KNOWLEDGE.md` files that Claude Code loads at session start.
-6. Report what was added/updated to the user
+7. Report what was added/updated to the user
 
 ## Tips
 

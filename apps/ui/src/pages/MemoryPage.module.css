@@ -3053,30 +3053,6 @@
   }
 }
 
-.cloneButton {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0.25rem;
-  color: var(--text-secondary);
-  background: transparent;
-  border: 1px solid transparent;
-  border-radius: 4px;
-  cursor: pointer;
-  transition: all var(--transition-fast);
-
-  &:hover:not(:disabled) {
-    color: var(--accent);
-    background: var(--bg-tertiary);
-    border-color: var(--border);
-  }
-
-  &:disabled {
-    opacity: 0.6;
-    cursor: not-allowed;
-  }
-}
-
 .spinning {
   animation: spin 1s linear infinite;
 }
@@ -3291,6 +3267,34 @@
   padding: var(--space-2) var(--space-3);
   text-align: center;
   font-style: italic;
+}
+
+.cloneProjectField {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  font-size: var(--text-sm);
+  color: var(--fg);
+}
+
+.cloneProjectSelect {
+  width: 100%;
+  padding: var(--space-2);
+  color: var(--fg);
+  background-color: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font: inherit;
+
+  &:focus {
+    outline: none;
+    border-color: var(--accent);
+  }
+
+  &:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+  }
 }
 
 .overlay {

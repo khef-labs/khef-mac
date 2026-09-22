@@ -17,7 +17,7 @@ describe('archived_snapshot_count_per_session evaluator', () => {
     const fileUuid = crypto.randomUUID();
     sessionUuids.push(fileUuid);
     const res = await client.query<{ id: string }>(
-      `INSERT INTO sessions (session_id, assistant_id, file_path, status)
+      `INSERT INTO sessions (id, assistant_id, file_path, status)
        VALUES ($1, $2, $3, 'active') RETURNING id`,
       [fileUuid, assistantId, `/tmp/test-arch-count-${label}.jsonl`]
     );
@@ -85,7 +85,7 @@ describe('archived_snapshot_count_per_session evaluator', () => {
     }
     if (sessionUuids.length > 0) {
       await client.query(
-        'DELETE FROM sessions WHERE session_id = ANY($1::varchar[])',
+        'DELETE FROM sessions WHERE id = ANY($1::varchar[])',
         [sessionUuids]
       );
     }
@@ -99,7 +99,7 @@ describe('archived_snapshot_count_per_session evaluator', () => {
     }
     if (sessionUuids.length > 0) {
       await client.query(
-        'DELETE FROM sessions WHERE session_id = ANY($1::varchar[])',
+        'DELETE FROM sessions WHERE id = ANY($1::varchar[])',
         [sessionUuids]
       );
       sessionUuids.length = 0;
@@ -265,7 +265,7 @@ describe('archived_snapshot_count_per_session evaluator', () => {
       expect(matches.some(m => m.dedupeKey === `identity:${identityId}`)).toBe(false);
     });
 
-    it('scope=session filters to one session (DB id)', async () => {
+    it('scope=session filters to one session', async () => {
       const target = await newSession('scoped-target');
       const other = await newSession('scoped-other');
       await addSnapshots(target, 6);

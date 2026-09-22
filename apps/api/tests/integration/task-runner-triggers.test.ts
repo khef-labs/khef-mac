@@ -56,7 +56,7 @@ async function insertTrigger(
   return res.rows[0].id;
 }
 
-/** Insert an active claude-code session with no snapshots. Returns the DB row id. */
+/** Insert an active claude-code session with no snapshots. Returns its session id. */
 async function insertBareSession(
   client: Client,
   opts: { nickname?: string } = {}
@@ -65,7 +65,7 @@ async function insertBareSession(
   const assistantId = a.rows[0].id;
   const fileUuid = crypto.randomUUID();
   const session = await client.query<{ id: string }>(
-    `INSERT INTO sessions (session_id, assistant_id, project_dir, file_path, file_size, status, nickname)
+    `INSERT INTO sessions (id, assistant_id, project_dir, file_path, file_size, status, nickname)
      VALUES ($1, $2, '/tmp/test', $3, 100, 'active', $4)
      RETURNING id`,
     [fileUuid, assistantId, `/tmp/test/${fileUuid}.jsonl`, opts.nickname ?? null]

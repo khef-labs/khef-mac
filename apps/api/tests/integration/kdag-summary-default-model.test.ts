@@ -69,7 +69,7 @@ describe('summary.defaultModel fallback on kdag run creation', () => {
     const fileUuid = crypto.randomUUID();
     sessionUuids.push(fileUuid);
     const res = await client.query<{ id: string }>(
-      `INSERT INTO sessions (session_id, assistant_id, file_path, status)
+      `INSERT INTO sessions (id, assistant_id, file_path, status)
        VALUES ($1, $2, $3, 'active') RETURNING id`,
       [fileUuid, assistantId, `/tmp/test-summary-model-${label}-${fileUuid}.jsonl`]
     );
@@ -133,11 +133,11 @@ describe('summary.defaultModel fallback on kdag run creation', () => {
         `DELETE FROM kdag.jobs WHERE id IN (
            SELECT ji.job_id FROM kdag.job_inputs ji
            JOIN sessions s ON s.id = ji.ref_id
-           WHERE ji.ref_type = 'session' AND s.session_id = ANY($1::text[])
+           WHERE ji.ref_type = 'session' AND s.id = ANY($1::text[])
          )`,
         [sessionUuids]
       );
-      await client.query('DELETE FROM sessions WHERE session_id = ANY($1::text[])', [sessionUuids]);
+      await client.query('DELETE FROM sessions WHERE id = ANY($1::text[])', [sessionUuids]);
     }
     for (const handle of promptStubsCreated) {
       await client.query('DELETE FROM prompts WHERE handle = $1', [handle]);

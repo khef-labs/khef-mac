@@ -88,7 +88,7 @@ Key commands: `npm run db:seed:sync` (preferred — seeds and syncs rules/knowle
 
 User-editable glossary files synced as `glossary` type configs:
 
-- **User-level**: `~/.claude/KF-GLOSSARY.md` — auto-created with template on first sync, imported via `@~/.claude/KF-GLOSSARY.md` in `CLAUDE.md`
+- **User-level**: `~/.khef/KF-GLOSSARY.md` — assistant-neutral canonical file, auto-created with a template on first sync. Claude imports it via `@~/.khef/KF-GLOSSARY.md`; Khef mirrors it into a managed block in `~/.codex/AGENTS.md` because Codex does not support arbitrary file imports.
 - **Project-level**: `{project}/KF-GLOSSARY.md` — opt-in, manually created; if present, imported via `@./KF-GLOSSARY.md` in `CLAUDE.local.md`
 
 Glossary sync runs as part of `npm run db:seed:sync` and the `seed_and_sync` MCP tool. Endpoint: `POST /api/projects/:projectId/knowledge/glossary/sync`.
@@ -104,17 +104,20 @@ The MCP server (`mcp-server/`) provides 140+ tools for memory management and pip
 **Key workflow tools:**
 - `initialize_session` - Start session, loads project context
 - `unified_search` - **Search all backends in one call** (memories, source code, commits, sessions, docs, slack). Use this first for any search task.
-- `search_memories` - Full-text or semantic search with filters (use for targeted memory queries with type/tag/status filters)
+- `search_memories` - Keyword, semantic, or hybrid search with filters (`mode=keyword|semantic|hybrid`; hybrid fuses both and recovers memories worded differently from the query). Use for targeted memory queries with type/tag/status filters
 - `create_memory` / `update_memory` / `get_memory_by_id` - Memory CRUD
 - `create_memory_from_file` / `update_memory_from_file` - File-based memory create/update (read content from disk)
 - `update_memory_status` - Change memory status
 - `create_relation` / `get_memory_graph` - Knowledge graph
 - `get_project_knowledge` - Load operational knowledge
 - `set_project_commands` / `set_project_context` / `set_project_pattern` - Update knowledge
+- `find_long_knowledge_memories` - List knowledge memories over a size threshold (the condense candidates), flagged seed-backed / brief-exists / auto-imported
 - `search_sessions` - Search past session transcripts (use for targeted session queries with session_id filter). `target: "summaries"` searches session summary snapshots instead — best for "which session worked on X"; `target: "compactions"` searches /compact continuation records (keyword/semantic modes only)
+- `get_session_chunk_by_id` - Fetch a parsed session chunk by the UUID copied from a turn in the Khef session UI; returns full chunk content and parent-session metadata. A chunk may contain multiple messages.
 - `grep_sessions` - Raw ripgrep over session JSONL files on disk. Searches the full transcript (including tool_result blocks that `search_sessions` strips at index time). Use for exact strings like Jira account IDs, error messages, or UUIDs that don't surface via the indexed search. Requires a scope: session_id, nickname, or project_dir.
 - `list_active_sessions` / `get_current_session` / `get_nickname` / `assume_session_identity` - Inspect active assistant sessions and move a named session identity to the current session. `get_current_session`, `get_nickname`, and `assume_session_identity` can resolve the current session automatically from `KHEF_SESSION_ID` or the iTerm2 session ID. `assume_session_identity` also returns the latest inherited summary by default.
 - `send_live_message` / `check_live_messages` / `count_live_messages` - Inter-session live messaging. Current-session IDs are optional for sender/inbox operations when the MCP server can resolve the current registered session.
+- `say_to_voice` - Send explicit text to the running Khef Voice app when Roger asks to hear it aloud. Resolves the calling session for attribution and auto-selects only when exactly one Voice instance is live; never use as an autonomous notification channel.
 - `search_source_code` / `search_commits` - Vector search over code and commits (use for targeted queries with language/repo filters)
 - `view_source_code_file` - Read a file by kvec-indexed `repo`+`path`, or by absolute `abs_path` (must resolve inside $HOME; `~` expanded). Optional start/end line slice and git ref (uses `git show` without touching the working tree)
 - `search_docs` / `get_doc_content` - Semantic search and paginated content retrieval for indexed documents (markdown, PDF, text)
@@ -122,6 +125,7 @@ The MCP server (`mcp-server/`) provides 140+ tools for memory management and pip
 - `export_kdag_job` - Export all job inputs/outputs to disk
 - `export_job_definition` - Export a definition + its prompts and code scripts as seed-compatible files
 - `get_session_summary` - Return the latest archived summary snapshot for a session (the top entry on the session Summaries page's Summaries tab). Defaults to the calling session when no args are passed; accepts `nickname`, `id`, or `session_uuid`. Primary source for the `/get-session-summary` skill — use this for the detailed catchup form.
+- `create_kdag_job` / `run_kdag_job` - Create and start a kdag job. Besides `definition_key` + `inputs`, accepts `job_type: 'session_summary'` with `session_id` (`'me'` for the calling session) and `mode` (`full` / `incremental` / `consolidate`) to summarize a session — the `/summarize-session` skill wraps this. `dry_run: true` returns a plan (chunks, transcript size, map_reduce batch count) via `POST /api/kdag/job/plan` without creating anything. `notify_session_id: 'me'` delivers a live message on completion.
 - `read_trace_log` - Read and format khef log files (trace, api-errors, api, workers, ui, debug) with filtering
 
 Tip: If you already know the project handle, call tools directly with it (no need for `get_project` first).

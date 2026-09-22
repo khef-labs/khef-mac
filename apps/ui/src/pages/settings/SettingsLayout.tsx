@@ -42,6 +42,7 @@ const NAV_GROUPS: NavGroup[] = [
       { key: 'files', label: 'Files' },
       { key: 'redis', label: 'Redis' },
       { key: 'runtime', label: 'Runtime' },
+      { key: 'usage', label: 'Usage' },
       { key: 'notifications', label: 'Notifications' },
     ],
   },

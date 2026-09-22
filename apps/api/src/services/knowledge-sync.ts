@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, writeFileSync, unlinkSync, readdirSync, mkdirSync, rmdirSync } from 'fs';
+import { existsSync, readFileSync, writeFileSync, unlinkSync, readdirSync, mkdirSync, rmdirSync, renameSync } from 'fs';
 import { homedir } from 'os';
 import { join } from 'path';
 
@@ -346,12 +346,15 @@ export function syncUserKnowledge(knowledge: KnowledgeData): KnowledgeSyncResult
 // ── Glossary sync ─────────────────────────────────────────────────────
 
 const GLOSSARY_FILE = 'KF-GLOSSARY.md';
-const GLOSSARY_IMPORT_USER = `@~/.claude/${GLOSSARY_FILE}`;
+const GLOSSARY_IMPORT_USER = `@~/.khef/${GLOSSARY_FILE}`;
+const LEGACY_GLOSSARY_IMPORT_USER = `@~/.claude/${GLOSSARY_FILE}`;
 const GLOSSARY_IMPORT_PROJECT = `@./${GLOSSARY_FILE}`;
+const CODEX_GLOSSARY_MARKER_START = '<!-- BEGIN KHEF GLOSSARY (AUTO-GENERATED) -->';
+const CODEX_GLOSSARY_MARKER_END = '<!-- END KHEF GLOSSARY (AUTO-GENERATED) -->';
 
 const USER_GLOSSARY_TEMPLATE = `# User Glossary
 
-> Terms, abbreviations, and shorthand that Claude should understand across all projects.
+> Terms, abbreviations, and shorthand that Claude and Codex should understand across all projects.
 > Edit this file directly — it syncs to the khef config database automatically.
 
 ## Terms
@@ -363,37 +366,76 @@ Search source code — shorthand for \`search_source_code\` MCP tool.
 `;
 
 /**
- * Sync user glossary to ~/.claude/:
- * 1. Create KF-GLOSSARY.md with template if it doesn't exist
- * 2. Ensure ~/.claude/CLAUDE.md imports the file
+ * Sync the shared user glossary:
+ * 1. Move the legacy ~/.claude/KF-GLOSSARY.md to ~/.khef/ when needed
+ * 2. Ensure ~/.claude/CLAUDE.md imports the shared file
+ * 3. Inline a managed copy in ~/.codex/AGENTS.md (Codex has no @-import syntax)
  */
-export function syncUserGlossary(): KnowledgeSyncResultItem[] {
-  const home = homedir();
+export function syncUserGlossary(home = homedir()): KnowledgeSyncResultItem[] {
   const claudeDir = join(home, '.claude');
+  const codexDir = join(home, '.codex');
+  const khefDir = join(home, '.khef');
   const claudeMain = join(claudeDir, 'CLAUDE.md');
-  const glossaryPath = join(claudeDir, GLOSSARY_FILE);
+  const codexMain = join(codexDir, 'AGENTS.md');
+  const legacyGlossaryPath = join(claudeDir, GLOSSARY_FILE);
+  const glossaryPath = join(khefDir, GLOSSARY_FILE);
   const results: KnowledgeSyncResultItem[] = [];
 
   if (!existsSync(claudeDir)) {
     mkdirSync(claudeDir, { recursive: true });
   }
+  if (!existsSync(khefDir)) {
+    mkdirSync(khefDir, { recursive: true });
+  }
 
-  // Create glossary file with template if it doesn't exist
+  // Preserve an existing glossary while migrating it out of Claude's private directory.
   if (!existsSync(glossaryPath)) {
-    writeFileSync(glossaryPath, USER_GLOSSARY_TEMPLATE, 'utf8');
+    if (existsSync(legacyGlossaryPath)) {
+      renameSync(legacyGlossaryPath, glossaryPath);
+      results.push({ target: legacyGlossaryPath, action: 'removed' });
+    } else {
+      writeFileSync(glossaryPath, USER_GLOSSARY_TEMPLATE, 'utf8');
+    }
     results.push({ target: glossaryPath, action: 'created' });
   } else {
     results.push({ target: glossaryPath, action: 'unchanged' });
   }
 
-  // Ensure CLAUDE.md imports KF-GLOSSARY.md
+  // Replace the legacy Claude import instead of leaving two glossary sources active.
   const claudeMainExisted = existsSync(claudeMain);
-  const glossaryImportChanged = ensureImportInFile(claudeMain, GLOSSARY_IMPORT_USER);
+  let glossaryImportChanged = false;
+  if (claudeMainExisted) {
+    const original = readFileSync(claudeMain, 'utf8');
+    const migrated = original.replace(LEGACY_GLOSSARY_IMPORT_USER, GLOSSARY_IMPORT_USER);
+    if (migrated !== original) {
+      writeFileSync(claudeMain, migrated, 'utf8');
+      glossaryImportChanged = true;
+    }
+  }
+  glossaryImportChanged = ensureImportInFile(claudeMain, GLOSSARY_IMPORT_USER) || glossaryImportChanged;
   if (glossaryImportChanged) {
     results.push({
       target: claudeMain,
       action: claudeMainExisted ? 'updated' : 'created',
     });
+  }
+
+  // Codex loads a single global AGENTS.md and does not follow Claude-style @ imports.
+  if (existsSync(codexDir)) {
+    const glossary = readFileSync(glossaryPath, 'utf8').trim();
+    const block = `${CODEX_GLOSSARY_MARKER_START}\n${glossary}\n${CODEX_GLOSSARY_MARKER_END}`;
+    const codexMainExisted = existsSync(codexMain);
+    const original = codexMainExisted ? readFileSync(codexMain, 'utf8') : '';
+    const blockPattern = new RegExp(
+      `${CODEX_GLOSSARY_MARKER_START.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[\\s\\S]*?${CODEX_GLOSSARY_MARKER_END.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`,
+    );
+    const next = blockPattern.test(original)
+      ? original.replace(blockPattern, block)
+      : `${original.trimEnd()}${original.trim() ? '\n\n' : ''}${block}\n`;
+    if (next !== original) {
+      writeFileSync(codexMain, next, 'utf8');
+      results.push({ target: codexMain, action: codexMainExisted ? 'updated' : 'created' });
+    }
   }
 
   return results;

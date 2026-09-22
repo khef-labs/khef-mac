@@ -224,15 +224,63 @@
   color: var(--accent);
 }
 
+/*
+ * Anchor for .pathTooltip. Kept separate from .filePath so the tooltip text
+ * lives outside the truncated element and never affects its ellipsis.
+ */
+.filePathWrap {
+  flex: 1;
+  min-width: 0;
+}
+
 .filePath {
+  display: block;
   font-family: var(--font-mono);
   font-size: var(--text-sm);
   color: var(--fg);
-  flex: 1;
-  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/*
+ * Hover tooltip revealing the full path. Replaces the native title attribute,
+ * which broke long paths mid-token (e.g. ".s" / "ql") with no way to style it.
+ *
+ * position: fixed (coordinates set in JS on hover) so the tooltip escapes the
+ * overflow: hidden on .file, which clips the card to its rounded corners.
+ */
+.pathTooltip {
+  position: fixed;
+  z-index: 100;
+  display: none;
+  width: max-content;
+  max-width: min(720px, 90vw);
+  padding: var(--space-2) var(--space-3);
+  background-color: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-2);
+  color: var(--fg);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  /*
+   * Break only at path separators, never mid-token. break-word (unlike
+   * anywhere) leaves a long segment intact and moves it to the next line,
+   * so "..._add_codex_usage_tracking.sql" is never split as "_t" / "racking".
+   */
+  white-space: normal;
+  overflow-wrap: break-word;
+  word-break: normal;
+  pointer-events: none;
+}
+
+/* No hover target on touch devices - the tooltip would stick after a tap */
+@media (hover: none) {
+  .pathTooltip {
+    display: none;
+  }
 }
 
 .oldPath {

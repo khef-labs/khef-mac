@@ -74,7 +74,7 @@ export const tools: Tool[] = [
   {
   name: "get_current_session",
   description:
-    "Look up the current session, or a specific session by file UUID. If session_id is omitted, resolves from KHEF_SESSION_ID or the iTerm2 terminal session ID.",
+    "Look up the current session, or a specific session by its session id. If session_id is omitted, resolves from KHEF_SESSION_ID or the iTerm2 terminal session ID.",
   inputSchema: {
     type: "object",
     properties: {
@@ -173,7 +173,7 @@ export async function handleTool(
       // Enrich with live message counts from Redis
       const counts = await Promise.all(
         sessions.map((s: any) =>
-          client.countLiveMessages(s.session_id).then((r: any) => r.count ?? 0).catch(() => 0)
+          client.countLiveMessages(s.id).then((r: any) => r.count ?? 0).catch(() => 0)
         )
       );
       for (let i = 0; i < sessions.length; i++) {
@@ -212,12 +212,12 @@ export async function handleTool(
           lines.push(`- **${name}** (${group.length} sessions)`);
           for (const s of group) {
             const project = s.project?.handle || 'no project';
-            lines.push(`  - [${project}] ${s.session_id}`);
+            lines.push(`  - [${project}] ${s.id}`);
           }
         } else {
           const s = group[0];
           const project = s.project?.handle || 'no project';
-          lines.push(`- **${name}** [${project}] ${s.session_id}`);
+          lines.push(`- **${name}** [${project}] ${s.id}`);
         }
       }
       return {
@@ -228,7 +228,7 @@ export async function handleTool(
     case "claim_nickname": {
       const sessionId = args.session_id
         ? args.session_id as string
-        : (await resolveCurrentSession(client)).session?.session_id;
+        : (await resolveCurrentSession(client)).session?.id;
       if (!sessionId) {
         return {
           content: [{ type: "text", text: "Could not resolve the current session. Provide session_id explicitly or make sure the session heartbeat is registered." }],
@@ -248,7 +248,7 @@ export async function handleTool(
     case "assume_session_identity": {
       const sessionId = args.session_id
         ? args.session_id as string
-        : (await resolveCurrentSession(client)).session?.session_id;
+        : (await resolveCurrentSession(client)).session?.id;
       if (!sessionId) {
         return {
           content: [{ type: "text", text: "Could not resolve the current session. Provide session_id explicitly or make sure the session heartbeat is registered." }],
@@ -276,9 +276,9 @@ export async function handleTool(
       const counts = (result as any)?.artifact_counts;
       let inheritedSummary: any = null;
       let inheritedSummaryError: unknown = null;
-      if (args.include_inherited_summary !== false && current?.session_db_id) {
+      if (args.include_inherited_summary !== false && current?.session_id) {
         try {
-          inheritedSummary = await client.getSessionSummary(current.session_db_id);
+          inheritedSummary = await client.getSessionSummary(current.session_id);
         } catch (err) {
           inheritedSummaryError = err;
         }

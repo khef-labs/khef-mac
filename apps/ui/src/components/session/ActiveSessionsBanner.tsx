@@ -78,13 +78,13 @@ export function ActiveSessionsBanner({ assistantHandle }: Props) {
               ? `/projects/${session.project.id}/sessions/${session.transcript.synced_session_id}${fromParam}`
               : `/sessions/${session.transcript.synced_session_id}${fromParam}`
             : null
-          const label = session.nickname || session.project?.name || session.project_dir || session.session_id
+          const label = session.nickname || session.project?.name || session.project_dir || session.id
           return (
             <Link
-              key={session.session_id}
+              key={session.id}
               href={href || `/assistants/${assistantHandle}/sessions`}
               class={clsx(cardStyles.card, cardStyles.interactive, styles.activeCard)}
-              onContextMenu={(e: MouseEvent) => handleContextMenu(e, session.session_id)}
+              onContextMenu={(e: MouseEvent) => handleContextMenu(e, session.id)}
             >
               <div class={styles.activeCardHeader}>
                 <span class={styles.statusDot} />

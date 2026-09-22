@@ -1,6 +1,5 @@
 import { PoolClient } from 'pg';
 import { getClient, query, querySingle } from '../db/client';
-import { isUuid } from '../utils/uuid';
 
 const RESERVED_IDENTITY_NAMES = new Set(['me', 'all']);
 const IDENTITY_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,99}$/;
@@ -16,7 +15,6 @@ export interface SessionIdentityRow {
 
 export interface SessionIdentityMemberRow {
   identity_id: string;
-  session_db_id: string;
   session_id: string;
   nickname: string | null;
   status: string | null;
@@ -61,7 +59,6 @@ export class ActivePreviousHolderError extends Error {
 
 interface SessionRefRow {
   id: string;
-  session_id: string;
   nickname: string | null;
   status: string | null;
   file_path: string;
@@ -88,14 +85,11 @@ export function validateSessionIdentityName(name: string): string {
 }
 
 function sessionRefWhere(identifier: string, startParamIndex: number): { where: string; params: string[] } {
-  if (isUuid(identifier)) {
-    return {
-      where: `(s.id = $${startParamIndex}::uuid OR s.session_id = $${startParamIndex}::text)`,
-      params: [identifier],
-    };
-  }
+  // Sessions have a single identifier now (the file UUID, in sessions.id), so the
+  // old "DB uuid OR file UUID" branch is gone. Note the id is not always uuid-shaped —
+  // subagent transcripts are `agent-<hex>` — so never cast this parameter to uuid.
   return {
-    where: `s.session_id = $${startParamIndex}`,
+    where: `s.id = $${startParamIndex}`,
     params: [identifier],
   };
 }
@@ -103,7 +97,7 @@ function sessionRefWhere(identifier: string, startParamIndex: number): { where: 
 async function resolveSessionRef(client: PoolClient, identifier: string): Promise<SessionRefRow | null> {
   const ref = sessionRefWhere(identifier, 1);
   const result = await client.query<SessionRefRow>(
-    `SELECT s.id, s.session_id, s.nickname, s.status, s.file_path
+    `SELECT s.id, s.nickname, s.status, s.file_path
        FROM sessions s
       WHERE ${ref.where}
       ORDER BY
@@ -118,8 +112,7 @@ async function resolveSessionRef(client: PoolClient, identifier: string): Promis
 function memberFromSessionRef(identityId: string, session: SessionRefRow, joinedAt: Date, currentSessionId: string | null): SessionIdentityMemberRow {
   return {
     identity_id: identityId,
-    session_db_id: session.id,
-    session_id: session.session_id,
+    session_id: session.id,
     nickname: session.nickname,
     status: session.status,
     file_path: session.file_path,
@@ -130,7 +123,7 @@ function memberFromSessionRef(identityId: string, session: SessionRefRow, joined
 
 async function getLegacyHolder(client: PoolClient, normalizedName: string, currentSessionDbId: string): Promise<SessionRefRow | null> {
   const result = await client.query<SessionRefRow>(
-    `SELECT s.id, s.session_id, s.nickname, s.status, s.file_path
+    `SELECT s.id, s.nickname, s.status, s.file_path
        FROM sessions s
       WHERE LOWER(s.nickname) = $1
         AND s.id <> $2
@@ -177,7 +170,6 @@ async function insertMember(client: PoolClient, identityId: string, sessionId: s
 async function loadMembers(client: PoolClient, identityId: string, currentSessionId: string | null): Promise<SessionIdentityMemberRow[]> {
   const result = await client.query<{
     identity_id: string;
-    session_db_id: string;
     session_id: string;
     nickname: string | null;
     status: string | null;
@@ -185,8 +177,7 @@ async function loadMembers(client: PoolClient, identityId: string, currentSessio
     joined_at: Date;
   }>(
     `SELECT sim.identity_id,
-            s.id AS session_db_id,
-            s.session_id,
+            s.id AS session_id,
             s.nickname,
             s.status,
             s.file_path,
@@ -200,7 +191,7 @@ async function loadMembers(client: PoolClient, identityId: string, currentSessio
 
   return result.rows.map((row) => ({
     ...row,
-    is_current: row.session_db_id === currentSessionId,
+    is_current: row.session_id === currentSessionId,
   }));
 }
 
@@ -209,14 +200,14 @@ async function loadArtifactCounts(client: PoolClient, identityId: string, member
     `SELECT COUNT(*)::text AS count
        FROM session_summary_snapshots
       WHERE identity_id = $1
-         OR (identity_id IS NULL AND session_id = ANY($2::uuid[]))`,
+         OR (identity_id IS NULL AND session_id = ANY($2::text[]))`,
     [identityId, memberSessionIds]
   );
   const compactionResult = await client.query<{ count: string }>(
     `SELECT COUNT(*)::text AS count
        FROM session_compactions
       WHERE identity_id = $1
-         OR (identity_id IS NULL AND session_id = ANY($2::uuid[]))`,
+         OR (identity_id IS NULL AND session_id = ANY($2::text[]))`,
     [identityId, memberSessionIds]
   );
 
@@ -241,7 +232,7 @@ export async function getSessionIdentityByName(name: string): Promise<AssumeSess
 
     const members = await loadMembers(client, row.id, row.current_session_id);
     const currentHolder = members.find((member) => member.is_current) ?? null;
-    const artifactCounts = await loadArtifactCounts(client, row.id, members.map((member) => member.session_db_id));
+    const artifactCounts = await loadArtifactCounts(client, row.id, members.map((member) => member.session_id));
 
     return { identity: row, previous_holder: null, current_holder: currentHolder, members, artifact_counts: artifactCounts };
   } finally {
@@ -261,7 +252,6 @@ export async function getSessionIdentityScopeByName(name: string): Promise<Sessi
 
   const members = await query<{
     identity_id: string;
-    session_db_id: string;
     session_id: string;
     nickname: string | null;
     status: string | null;
@@ -269,8 +259,7 @@ export async function getSessionIdentityScopeByName(name: string): Promise<Sessi
     joined_at: Date;
   }>(
     `SELECT sim.identity_id,
-            s.id AS session_db_id,
-            s.session_id,
+            s.id AS session_id,
             s.nickname,
             s.status,
             s.file_path,
@@ -286,7 +275,7 @@ export async function getSessionIdentityScopeByName(name: string): Promise<Sessi
     identity,
     members: members.map((row) => ({
       ...row,
-      is_current: row.session_db_id === identity.current_session_id,
+      is_current: row.session_id === identity.current_session_id,
     })),
   };
 }
@@ -355,12 +344,12 @@ export async function assumeSessionIdentity(
     if (identity.current_session_id === currentSession.id) {
       await insertMember(client, identity.id, currentSession.id);
       const members = await loadMembers(client, identity.id, identity.current_session_id);
-      const artifactCounts = await loadArtifactCounts(client, identity.id, members.map((member) => member.session_db_id));
+      const artifactCounts = await loadArtifactCounts(client, identity.id, members.map((member) => member.session_id));
       await client.query('COMMIT');
       return {
         identity,
         previous_holder: null,
-        current_holder: members.find((member) => member.session_db_id === currentSession.id) ?? null,
+        current_holder: members.find((member) => member.session_id === currentSession.id) ?? null,
         members,
         artifact_counts: artifactCounts,
       };
@@ -369,7 +358,7 @@ export async function assumeSessionIdentity(
     let previousSession: SessionRefRow | null = null;
     if (identity.current_session_id && identity.current_session_id !== currentSession.id) {
       const previousResult = await client.query<SessionRefRow>(
-        `SELECT id, session_id, nickname, status, file_path
+        `SELECT id, nickname, status, file_path
            FROM sessions
           WHERE id = $1`,
         [identity.current_session_id]
@@ -450,14 +439,14 @@ export async function assumeSessionIdentity(
     );
     const updatedIdentity = updatedIdentityResult.rows[0];
     const members = await loadMembers(client, identity.id, updatedIdentity.current_session_id);
-    const currentHolder = members.find((member) => member.session_db_id === currentSession.id);
-    const artifactCounts = await loadArtifactCounts(client, identity.id, members.map((member) => member.session_db_id));
+    const currentHolder = members.find((member) => member.session_id === currentSession.id);
+    const artifactCounts = await loadArtifactCounts(client, identity.id, members.map((member) => member.session_id));
 
     await client.query('COMMIT');
 
     return {
       identity: updatedIdentity,
-      previous_holder: previousSession ? members.find((member) => member.session_db_id === previousSession!.id) ?? previousMember : null,
+      previous_holder: previousSession ? members.find((member) => member.session_id === previousSession!.id) ?? previousMember : null,
       current_holder: currentHolder ?? null,
       members,
       artifact_counts: artifactCounts,

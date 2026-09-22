@@ -78,7 +78,7 @@ export function formatSessionSearchResults(data: any, args: Record<string, unkno
 
   lines.push('');
   if (target === 'summaries') {
-    lines.push('Tip: Use get_session_summary(session_uuid) for the full summary, or get_session_by_id(session_id) for session details.');
+    lines.push('Tip: Use get_session_summary(session_id) for the full summary, or get_session_by_id(session_id) for session details.');
   } else {
     lines.push('Tip: Use get_session_by_id(session_id) to get full session details.');
   }
@@ -167,7 +167,7 @@ export function formatSyncedSessionList(data: any): string {
   const offset = pagination?.offset ?? 0;
   for (let i = 0; i < sessions.length; i++) {
     const s = sessions[i];
-    const sessionId = s.session_id || s.id || '';
+    const sessionId = s.id || '';
     const project = s.project_handle || s.project_name || '';
     const assistant = s.assistant?.handle || s.assistant_handle || '';
     const messages = s.message_count != null ? `${s.message_count} msgs` : '';
@@ -198,7 +198,7 @@ export function formatSyncedSession(data: any): string {
   const lines: string[] = [];
   const s = data.session || data;
 
-  const sessionId = s.session_id || s.id || '';
+  const sessionId = s.id || '';
   const project = s.project_handle || s.project_name || '';
   const assistant = s.assistant?.handle || s.assistant_handle || '';
   const messages = s.message_count != null ? `${s.message_count} msgs` : '';
@@ -239,6 +239,30 @@ export function formatSyncedSession(data: any): string {
     }
   }
 
+  return lines.join('\n').trimEnd();
+}
+
+export function formatSessionChunk(data: any): string {
+  const chunk = data.chunk || {};
+  const session = data.session || {};
+  const project = session.project?.handle || session.project?.display_name || session.project?.name || '';
+  const assistant = session.assistant?.handle || '';
+  const nickname = session.nickname ? ` (${session.nickname})` : '';
+
+  const lines = [
+    `# Session Chunk: ${chunk.id || ''}`,
+    `Session: ${session.id || chunk.session_id || ''}${nickname}`,
+  ];
+  const context: string[] = [];
+  if (project) context.push(`Project: ${project}`);
+  if (assistant) context.push(`Assistant: ${assistant}`);
+  if (context.length) lines.push(context.join(' | '));
+
+  const chunkMeta = [`Index: ${chunk.chunk_index ?? '?'}`];
+  if (chunk.message_count != null) {
+    chunkMeta.push(`${chunk.message_count} message${chunk.message_count === 1 ? '' : 's'}`);
+  }
+  lines.push(chunkMeta.join(' | '), '', '## Content', chunk.content || '');
   return lines.join('\n').trimEnd();
 }
 

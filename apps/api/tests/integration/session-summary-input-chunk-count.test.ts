@@ -78,7 +78,7 @@ describe('Phase 0 — summary_input_chunk_count boundary', () => {
     const fileUuid = crypto.randomUUID();
     sessionUuids.push(fileUuid);
     const res = await client.query<{ id: string }>(
-      `INSERT INTO sessions (session_id, assistant_id, file_path, status)
+      `INSERT INTO sessions (id, assistant_id, file_path, status)
        VALUES ($1, $2, $3, 'active') RETURNING id`,
       [fileUuid, assistantId, `/tmp/test-phase0-${label}-${fileUuid}.jsonl`]
     );
@@ -208,7 +208,7 @@ describe('Phase 0 — summary_input_chunk_count boundary', () => {
       await client.query('DELETE FROM session_identities WHERE normalized_name = ANY($1::text[])', [identityNames]);
     }
     if (sessionUuids.length > 0) {
-      await client.query('DELETE FROM sessions WHERE session_id = ANY($1::text[])', [sessionUuids]);
+      await client.query('DELETE FROM sessions WHERE id = ANY($1::text[])', [sessionUuids]);
     }
     for (const h of createdPromptHandles) {
       if (h.startsWith('__def:')) {
@@ -229,7 +229,7 @@ describe('Phase 0 — summary_input_chunk_count boundary', () => {
            SELECT j.id FROM kdag.jobs j
            JOIN kdag.job_inputs ji ON ji.job_id = j.id
            JOIN sessions s ON s.id = ji.ref_id
-           WHERE s.session_id = ANY($1::text[])
+           WHERE s.id = ANY($1::text[])
          )`,
         [sessionUuids]
       );
@@ -520,7 +520,7 @@ describe('Phase 0 — summary_input_chunk_count boundary', () => {
       expect(res.statusCode).toBe(200);
       const body = JSON.parse(res.payload);
       expect(body.identity.name).toBe(identity.name);
-      expect(body.identity.members.map((m: any) => m.session_db_id).sort()).toEqual([previous.dbId, current.dbId].sort());
+      expect(body.identity.members.map((m: any) => m.session_id).sort()).toEqual([previous.dbId, current.dbId].sort());
       expect(body.summary.content).toBe('summary from previous holder');
       expect(body.summary.source_session_id).toBe(previous.fileUuid);
       expect(body.snapshots.map((s: any) => s.id)).toContain(prior.snapshotId);

@@ -8,7 +8,9 @@ import { Client } from 'pg';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 expand(dotenv.config({ path: resolve(__dirname, '..', '.env') }));
 
-const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL || 'postgresql://postgres@localhost:5433/khef_test';
+// Fallback only — .env sets TEST_DATABASE_URL from TEST_POSTGRES_PORT, so this
+// is used only when .env is missing. Keep the port in step with .env.example.
+const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL || 'postgresql://postgres@localhost:5435/khef_test';
 
 export async function setupTestDb() {
   const client = new Client({
@@ -46,6 +48,7 @@ export async function setupTestDb() {
     DROP TABLE IF EXISTS session_teams CASCADE;
     DROP TABLE IF EXISTS session_compactions CASCADE;
     DROP TABLE IF EXISTS session_chunks CASCADE;
+    DROP TABLE IF EXISTS session_usage_daily CASCADE;
     DROP TABLE IF EXISTS sessions CASCADE;
     DROP TABLE IF EXISTS gemini_messages CASCADE;
     DROP TABLE IF EXISTS gemini_conversations CASCADE;

@@ -41,11 +41,14 @@ import type {
   StatsOverviewResponse,
   StatsMemoryResponse,
   StatsUsageResponse,
+  StatsUsageTodayResponse,
   StatsSystemResponse,
   SessionProjectsResponse,
   SessionListResponse,
   SessionFileDetailResponse,
   SessionDetailResponse,
+  SessionContextBudgetResponse,
+  ProjectContextBudgetResponse,
   SessionsResponse,
   SessionSearchResponse,
   SessionKeywordSearchResponse,
@@ -251,9 +254,11 @@ export async function searchMemories(params: SearchParams): Promise<SearchRespon
   const searchParams = new URLSearchParams()
 
   if (params.q) searchParams.set('q', params.q)
+  if (params.mode) searchParams.set('mode', params.mode)
   if (params.project_id) searchParams.set('project_id', params.project_id)
   if (params.type) searchParams.set('type', params.type)
   if (params.tag) searchParams.set('tag', params.tag)
+  if (params.externalUrl) searchParams.set('external_url', params.externalUrl)
   if (params.handle) searchParams.set('handle', params.handle)
   if (params.status) searchParams.set('status', params.status)
   if (params.sort) searchParams.set('sort', params.sort)
@@ -268,6 +273,7 @@ export async function searchMemories(params: SearchParams): Promise<SearchRespon
   if (params.pinned) searchParams.set('pinned', 'true')
   if (params.syncedClaude) searchParams.set('synced_claude', 'true')
   if (params.syncedCodex) searchParams.set('synced_codex', 'true')
+  if (params.minLength) searchParams.set('min_length', String(params.minLength))
 
   return client.get('memories', { searchParams }).json()
 }
@@ -737,7 +743,6 @@ export type ArchiveLargestFile = {
   size: number
   size_human: string
   modified_at: string
-  session_db_id: string | null
   session_id: string | null
   nickname: string | null
   project_handle: string | null
@@ -1333,8 +1338,8 @@ export async function getSessionTranscript(
     .json()
 }
 
-// Read a synced session's raw transcript by id (DB row id or file UUID). Works
-// for both Claude and Codex — the API resolves file_path from the sessions row.
+// Read a synced session's raw transcript by its session id. Works for both
+// Claude and Codex — the API resolves file_path from the sessions row.
 export async function getSessionRaw(
   sessionId: string,
   params?: { limit?: number; offset?: number }
@@ -1456,7 +1461,6 @@ export interface SessionTeam {
 
 export interface SessionTeamMember {
   session_id: string
-  db_id: string | null
   nickname: string | null
   status: string | null
   summary: string | null
@@ -1534,6 +1538,7 @@ export async function getSessions(params: {
   nickname?: string
   session_id?: string
   no_summary?: boolean
+  has_summary?: boolean
   no_nickname?: boolean
   max_messages?: number
   limit?: number
@@ -1550,6 +1555,7 @@ export async function getSessions(params: {
   if (params.nickname) searchParams.set('nickname', params.nickname)
   if (params.session_id) searchParams.set('session_id', params.session_id)
   if (params.no_summary) searchParams.set('no_summary', 'true')
+  if (params.has_summary) searchParams.set('has_summary', 'true')
   if (params.no_nickname) searchParams.set('no_nickname', 'true')
   if (params.max_messages !== undefined) searchParams.set('max_messages', String(params.max_messages))
   if (params.limit !== undefined) searchParams.set('limit', String(params.limit))
@@ -1574,6 +1580,14 @@ export async function getSessionCounts(): Promise<{ counts: SessionCount[] }> {
 }
 
 // Get session by database ID with chunks
+export async function getProjectContextBudget(projectId: string): Promise<ProjectContextBudgetResponse> {
+  return client.get(`projects/${encodeURIComponent(projectId)}/context-budget`).json()
+}
+
+export async function getSessionContextBudget(id: string): Promise<SessionContextBudgetResponse> {
+  return client.get(`sessions/${encodeURIComponent(id)}/context-budget`).json()
+}
+
 export async function getSession(id: string, includeChunks = true): Promise<SessionDetailResponse> {
   const searchParams = new URLSearchParams()
   if (includeChunks) searchParams.set('include_chunks', 'true')
@@ -2169,13 +2183,15 @@ export async function deleteMemoryFile(
 
 // Stats
 
-type StatsFilters = { project?: string; since?: string; until?: string }
+export type UsageAssistant = 'claude-code' | 'codex-cli'
+type StatsFilters = { project?: string; since?: string; until?: string; assistant?: UsageAssistant }
 
 function statsQuery(filters?: StatsFilters): string {
   const params = new URLSearchParams()
   if (filters?.project) params.set('project', filters.project)
   if (filters?.since) params.set('since', filters.since)
   if (filters?.until) params.set('until', filters.until)
+  if (filters?.assistant) params.set('assistant', filters.assistant)
   const qs = params.toString()
   return qs ? `?${qs}` : ''
 }
@@ -2198,8 +2214,25 @@ export async function getStatsUsage(filters?: StatsFilters): Promise<StatsUsageR
   return client.get(`stats/usage${statsQuery(filters)}`).json()
 }
 
+export async function getStatsUsageToday(assistant: UsageAssistant = 'claude-code'): Promise<StatsUsageTodayResponse> {
+  return client.get(`stats/usage/today?assistant=${encodeURIComponent(assistant)}`).json()
+}
+
 export async function getStatsSystem(): Promise<StatsSystemResponse> {
   return client.get('stats/system').json()
+}
+
+/**
+ * Signal a process shown on the Stats page. `name` is the process name the row
+ * displayed — the server refuses the kill when the live command line no longer
+ * matches, which guards against acting on a stale row whose PID was recycled.
+ */
+export async function killStatsProcess(
+  pid: number,
+  signal: 'SIGTERM' | 'SIGKILL',
+  name?: string
+): Promise<{ killed: boolean; pid: number; signal: string; matched_name?: string }> {
+  return client.post(`stats/processes/${pid}/kill`, { json: { signal, name } }).json()
 }
 
 // ============ Memory Types API ============
@@ -2686,6 +2719,35 @@ export async function createKdagJob(body: {
 
 export async function runKdagJob(jobId: string, opts?: { assistant_handle?: string; model?: string; step_timeout_ms?: number; notify_os_banner?: boolean }): Promise<{ status: string; job_id: string }> {
   return client.post(`kdag/job/${jobId}/run`, { json: opts || {} }).json()
+}
+
+/**
+ * Dry-run a session_summary job to get the EXACT batch/LLM-call count without
+ * creating anything. Runs the same splitIntoBatches the executor uses, so the
+ * count matches the real run — the arithmetic estimate on the summary endpoint
+ * undercounts (see SessionSummaryResponse.batches).
+ *
+ * Server-local work: the transcript is assembled on the API side and only sizes
+ * come back.
+ *
+ * Throws on failure, and callers must distinguish three cases:
+ *   - 400 whose message matches "no new session content" — AUTHORITATIVE zero.
+ *     The endpoint confirmed an incremental run would have no input; disable
+ *     the control rather than falling back to a stale non-zero estimate.
+ *   - Any other 4xx — a real preflight error. Surface it and keep the run
+ *     disabled. The documented 409s are a conflicting summary run already in
+ *     flight ("A pending/running summary run already exists for this session")
+ *     and a full worker pool.
+ *   - Transport failures and 5xx — fall back to the arithmetic estimate,
+ *     clearly marked as approximate.
+ */
+export async function planSessionSummary(
+  sessionId: string,
+  mode: 'full' | 'incremental' | 'consolidate'
+): Promise<{ plan: import('../types').KdagJobPlan }> {
+  return client.post('kdag/job/plan', {
+    json: { job_type: 'session_summary', session_id: sessionId, mode },
+  }).json()
 }
 
 export async function retryKdagJob(jobId: string, opts?: { assistant_handle?: string; model?: string; step_timeout_ms?: number }): Promise<{ status: string; job_id: string; run_id: string }> {

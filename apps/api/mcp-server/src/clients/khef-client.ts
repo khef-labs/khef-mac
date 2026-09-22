@@ -119,10 +119,15 @@ export class KhefClient {
       offset?: number;
       compact?: boolean;
       pinned?: boolean;
+      min_length?: number;
+      /** Retrieval strategy. Orthogonal to search_mode, which selects which
+       *  fields the lexical strategy searches. */
+      mode?: 'keyword' | 'semantic' | 'hybrid';
     } = {}
   ) {
     const params = new URLSearchParams();
     if (options.q) params.set("q", options.q);
+    if (options.mode) params.set("mode", options.mode);
     if (options.search_mode) params.set("search_mode", options.search_mode);
     if (options.type) params.set("type", options.type);
     if (options.tag) params.set("tag", options.tag);
@@ -135,6 +140,7 @@ export class KhefClient {
     if (options.offset) params.set("offset", String(options.offset));
     if (options.compact !== undefined) params.set("compact", String(options.compact));
     if (options.pinned !== undefined) params.set("pinned", String(options.pinned));
+    if (options.min_length !== undefined) params.set("min_length", String(options.min_length));
 
     const query = params.toString();
 
@@ -310,10 +316,12 @@ export class KhefClient {
     content: string,
     type: string,
     tags?: string[],
-    metadata?: Record<string, string>
+    metadata?: Record<string, string>,
+    parentType?: string
   ) {
     const pid = await this.resolveProjectId(projectId);
     const body: Record<string, unknown> = { handle, title, content, type, tags };
+    if (parentType) body.parent_type = parentType;
     if (metadata && Object.keys(metadata).length > 0) body.metadata = metadata;
     return this.request(`/api/projects/${pid}/memories?compact=true`, {
       method: "POST",
@@ -328,6 +336,7 @@ export class KhefClient {
       title?: string;
       content?: string;
       type?: string;
+      parent_type?: string;
       tags?: string[];
       metadata?: Record<string, string>;
     },
@@ -632,6 +641,17 @@ export class KhefClient {
 
   async scanActiveSessions() {
     return this.request('/api/active-sessions/scan', { method: 'POST' });
+  }
+
+  async listVoiceInstances() {
+    return this.request('/api/voice/instances');
+  }
+
+  async sendVoiceReply(instanceId: string, content: string, sourceSessionId: string) {
+    return this.request(`/api/voice/replies/${encodeURIComponent(instanceId)}`, {
+      method: 'POST',
+      body: JSON.stringify({ content, source_session_id: sourceSessionId }),
+    });
   }
 
   async getActiveSessionBySessionId(sessionId: string) {
@@ -1157,11 +1177,12 @@ export class KhefClient {
     assistantHandle: string,
     projectDir: string,
     sessionId: string,
-    options: { limit?: number; offset?: number } = {}
+    options: { limit?: number; offset?: number; tail?: number } = {}
   ) {
     const params = new URLSearchParams();
     if (options.limit) params.set("limit", String(options.limit));
     if (options.offset) params.set("offset", String(options.offset));
+    if (options.tail) params.set("tail", String(options.tail));
     const qs = params.toString();
     return this.request(
       `/api/assistants/${assistantHandle}/sessions/${encodeURIComponent(projectDir)}/${sessionId}${qs ? `?${qs}` : ""}`
@@ -1286,9 +1307,8 @@ export class KhefClient {
     return this.request(`/api/sessions/${id}${params}`);
   }
 
-  async getSyncedSessionByUuid(sessionUuid: string, includeChunks?: boolean) {
-    const params = includeChunks ? '?include_chunks=true' : '';
-    return this.request(`/api/sessions/by-session-id/${sessionUuid}${params}`);
+  async getSessionChunkById(chunkId: string) {
+    return this.request(`/api/sessions/chunks/${encodeURIComponent(chunkId)}`);
   }
 
   async updateSession(id: string, data: { summary?: string; name?: string }) {
@@ -1307,8 +1327,8 @@ export class KhefClient {
     return this.request('/api/sessions/sync/status');
   }
 
-  async getSessionSummary(sessionDbId: string) {
-    return this.request(`/api/sessions/${sessionDbId}/summary`);
+  async getSessionSummary(sessionId: string) {
+    return this.request(`/api/sessions/${sessionId}/summary`);
   }
 
   // Memory section methods
@@ -1622,11 +1642,15 @@ export class KhefClient {
   }
 
   async createKdagJob(body: {
-    definition_key: string;
+    definition_key?: string;
+    job_type?: string;
+    session_id?: string;
+    mode?: 'full' | 'incremental' | 'consolidate';
+    model?: string;
     assistant_handle?: string;
     inputs?: Record<string, string>;
     project_id?: string;
-    notify_live_session_id?: string | null;
+    notify_session_id?: string | null;
     notify_os_banner?: boolean;
   }) {
     return this.request('/api/kdag/job', {
@@ -1635,13 +1659,20 @@ export class KhefClient {
     });
   }
 
-  async runKdagJob(jobId: string, opts?: { from_step?: string; from_batch?: number; model?: string; step_timeout_ms?: number; batch_delay_ms?: number; queue?: boolean; notify_live_session_id?: string | null; notify_os_banner?: boolean }) {
+  async planKdagJob(body: Parameters<KhefClient['createKdagJob']>[0]): Promise<{ plan: any }> {
+    return this.request('/api/kdag/job/plan', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  async runKdagJob(jobId: string, opts?: { from_step?: string; from_batch?: number; model?: string; step_timeout_ms?: number; batch_delay_ms?: number; queue?: boolean; notify_session_id?: string | null; notify_os_banner?: boolean }) {
     const body: Record<string, unknown> = {};
     if (opts?.model) body.model = opts.model;
     if (opts?.step_timeout_ms) body.step_timeout_ms = opts.step_timeout_ms;
     if (opts?.batch_delay_ms) body.batch_delay_ms = opts.batch_delay_ms;
     if (opts?.queue !== undefined) body.queue = opts.queue;
-    if (opts?.notify_live_session_id !== undefined) body.notify_live_session_id = opts.notify_live_session_id;
+    if (opts?.notify_session_id !== undefined) body.notify_session_id = opts.notify_session_id;
     if (opts?.notify_os_banner !== undefined) body.notify_os_banner = opts.notify_os_banner;
     if (opts?.from_step) {
       body.from_step = opts.from_step;

@@ -336,7 +336,16 @@
   color: var(--muted);
   line-height: var(--leading-relaxed);
   white-space: pre-wrap;
-  word-break: break-word;
+  /* break-word, not break-all: never split a long token mid-word */
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+/* Full subject line shown when the message is expanded */
+.commitBodySubject {
+  margin-bottom: var(--space-2);
+  color: var(--fg);
+  font-weight: 600;
 }
 
 .diffContent {

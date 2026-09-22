@@ -3,9 +3,9 @@
 # seed-and-sync: Load seed files into DB, then regenerate KF-*.md files on disk.
 #
 # Usage:
-#   npm run db:seed:sync              # Seed all projects, sync user rules + knowledge
+#   npm run db:seed:sync              # Seed all projects, sync user rules + knowledge + glossary
 #   npm run db:seed:sync -- khef      # Seed khef project, sync its rules + knowledge
-#   npm run db:seed:sync -- user      # Seed user project, sync user rules + knowledge
+#   npm run db:seed:sync -- user      # Provision shared user rules + knowledge + glossary
 #
 # Requires: khef API running (default http://localhost:3201)
 

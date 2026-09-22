@@ -1,7 +1,8 @@
 import { useState, useEffect, useMemo, useRef, useCallback } from 'preact/hooks'
 import { Link, useLocation } from 'wouter-preact'
 import { Clock, FileText, User, Bot, X, ChevronLeft, ChevronRight, Sparkles, ChevronDown, ChevronUp, Loader, AlertTriangle, Pencil, Check, Copy, MessageSquareText, Code, Square, Play, Trash2, Archive } from 'lucide-preact'
-import { getSession, getActiveSessions, terminateActiveSession, getSessionSummary, getSessionSummarySnapshot, createKdagJob, runKdagJob, retryKdagJob, getKdagJob, updateSessionSummary, exportSessionSummary, deleteSessionSummarySnapshot, deleteSessionSummary, patchSession, bulkDeleteSessions, sendLiveMessage, triggerSessionSync, getSessionRaw, getSessionLiveMemory, type SessionLiveMemory } from '../lib/api'
+import { InfoPopover } from '../components/ui'
+import { getSession, getSessionContextBudget, getActiveSessions, terminateActiveSession, getSessionSummary, getSessionSummarySnapshot, createKdagJob, runKdagJob, retryKdagJob, getKdagJob, updateSessionSummary, exportSessionSummary, deleteSessionSummarySnapshot, deleteSessionSummary, patchSession, bulkDeleteSessions, sendLiveMessage, triggerSessionSync, getSessionRaw, getSessionLiveMemory, planSessionSummary, type SessionLiveMemory } from '../lib/api'
 import { CodeEditor } from '../components/editor/CodeEditor'
 import { renderMarkdown } from '../lib/markdown'
 import { normalizeRawEntries, toolResultText } from '../lib/sessionRawNormalize'
@@ -16,13 +17,13 @@ import { loadSession, saveSession } from '../lib/store'
 import { getSettings } from '../lib/settings'
 import { AssistantBadge, CopyButton, ConfirmModal, useToast, LoadingMessage, VirtualList } from '../components/ui'
 import { useDocumentTitle } from '../hooks'
-import { ArchiveBadge, ChatInput, SessionTerminal, SessionToolbar } from '../components/session'
+import { ArchiveBadge, ChatInput, SessionTerminal, SessionToolbar, ContextBudgetPanel } from '../components/session'
 import type { ViewMode, SortOrder } from '../components/session'
 import { useKdagBackends } from '../hooks/useKdagBackends'
 import { useLiveUpdates } from '../hooks/useLiveUpdates'
 import { SessionContextMenu } from '../components/shared/SessionContextMenu'
 import clsx from 'clsx'
-import type { SessionDetail, SessionChunk, SessionSummaryResponse, KdagJobStatus, SessionEntry, SessionContentBlock } from '../types'
+import type { SessionDetail, SessionChunk, SessionSummaryResponse, KdagJobStatus, KdagJobPlan, SessionEntry, SessionContentBlock } from '../types'
 import styles from './SessionPage.module.css'
 
 interface SessionPageProps {
@@ -33,6 +34,7 @@ interface SessionPageProps {
 type SegmentRole = 'user' | 'assistant' | 'thinking' | 'tool_use' | 'tool_result'
 
 interface ParsedSegment {
+  key: string
   role: SegmentRole
   content: string
   chunkId: string
@@ -54,7 +56,12 @@ function parseChunkContent(content: string, chunkId: string): ParsedSegment[] {
 
   const flush = () => {
     if (currentRole && currentContent.length > 0) {
-      const seg: ParsedSegment = { role: currentRole, content: currentContent.join('\n'), chunkId }
+      const seg: ParsedSegment = {
+        key: `${chunkId}:${segments.length}`,
+        role: currentRole,
+        content: currentContent.join('\n'),
+        chunkId,
+      }
       if ((currentRole === 'tool_use' || currentRole === 'tool_result') && currentToolName) seg.toolName = currentToolName
       segments.push(seg)
     }
@@ -167,7 +174,11 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
   const [liveMemory, setLiveMemory] = useState<SessionLiveMemory | null>(null)
   const [describeLoading, setDescribeLoading] = useState(false)
   const [describeJobId, setDescribeJobId] = useState<string | null>(null)
-  const [contextMenu, setContextMenu] = useState<{ chunkId: string; position: { x: number; y: number } } | null>(null)
+  const [contextMenu, setContextMenu] = useState<{
+    chunkId: string
+    text: string
+    position: { x: number; y: number }
+  } | null>(null)
   const sessionTitleLabel = session?.nickname || session?.name || session?.summary
   useDocumentTitle(sessionTitleLabel ? `Session - ${sessionTitleLabel}` : 'Session - Loading')
 
@@ -232,6 +243,29 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
   const [summaryExpanded, setSummaryExpanded] = useState(false)
   const [summaryLoading, setSummaryLoading] = useState(false)
   const [summaryEditing, setSummaryEditing] = useState(false)
+  // Exact batch/LLM-call counts from POST /api/kdag/job/plan, per mode. The
+  // summary endpoint's `batches` is arithmetic (ceil(chars/chunk_size)) and
+  // undercounts, because the real run packs greedily on \n\n and never splits a
+  // segment. We prefer these and fall back to the estimate while in flight.
+  //
+  // `session_id` stamps which session the plans belong to — a plan is only ever
+  // read when it matches the current session, so a slow response from a
+  // previous session can never paint as this one's count.
+  // A mode's value of 'empty' is the authoritative "nothing to run" answer from
+  // a 400: it disables the control instead of degrading to a stale estimate.
+  const [summaryPlan, setSummaryPlan] = useState<{
+    session_id?: string
+    full?: KdagJobPlan | 'empty'
+    incremental?: KdagJobPlan | 'empty'
+  }>({})
+  // Preflight errors worth surfacing (unexpected 4xx). Transport/5xx stay null
+  // so the UI quietly falls back to the marked estimate.
+  const [planError, setPlanError] = useState<Partial<Record<'full' | 'incremental', string | null>>>({})
+  const [planLoading, setPlanLoading] = useState(false)
+  // Monotonic request counter — only the newest in-flight plan request may
+  // write state or clear loading. Guards against both overlapping requests and
+  // responses that land after the user navigates to another session.
+  const planGenerationRef = useRef(0)
   const [summaryMode, setSummaryMode] = useState<'edit' | 'preview'>('edit')
   const [summaryDraft, setSummaryDraft] = useState('')
   const [summarySaving, setSummarySaving] = useState(false)
@@ -256,10 +290,19 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
   // Navigation state
   const [navPosition, setNavPosition] = useState<{ current: number; total: number } | null>(null)
 
+  // Arrow navigation stays on whichever route shape the user is already on:
+  // project-scoped rows keep their /projects/:id prefix (dropping it made the
+  // nav bar vanish after one press), and rows opened from the global list stay
+  // on /sessions/:id rather than acquiring a prefix mid-walk.
+  const sessionUrl = useCallback(
+    (sessionId: string) => (projectId ? `/projects/${projectId}/sessions/${sessionId}` : `/sessions/${sessionId}`),
+    [projectId]
+  )
+
   // Set up navigation position from context
   useEffect(() => {
     const context = getSessionNavContext()
-    if (!context || !projectId) {
+    if (!context) {
       setNavPosition(null)
       return
     }
@@ -281,16 +324,16 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
   const navigatePrev = useCallback(() => {
     const prevId = getPrevSessionId()
     if (prevId) {
-      setLocation(`/sessions/${prevId}`)
+      setLocation(sessionUrl(prevId))
     }
-  }, [setLocation])
+  }, [setLocation, sessionUrl])
 
   const navigateNext = useCallback(() => {
     const nextId = getNextSessionId()
     if (nextId) {
-      setLocation(`/sessions/${nextId}`)
+      setLocation(sessionUrl(nextId))
     }
-  }, [setLocation])
+  }, [setLocation, sessionUrl])
 
   // Get stored back URL and clear it (only used when not in project context)
   const [storedBackUrl] = useState(() => {
@@ -358,13 +401,13 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
     getActiveSessions(session.project ? { project_id: session.project.id } : undefined)
       .then((data) => {
         if (mounted) {
-          const row = (data.sessions || []).find(s => s.session_id === session.session_id)
+          const row = (data.sessions || []).find(s => s.id === session.id)
           setIsActive(!!row && row.pid != null && !row.pid_is_self)
         }
       })
       .catch(() => {})
     return () => { mounted = false }
-  }, [session?.session_id])
+  }, [session?.id])
 
   // Fetch live phys_footprint for the session's PID (server hits a 30s cache).
   useEffect(() => {
@@ -583,6 +626,89 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
     }
   }, [session?.id, refreshSummary, stopSummaryPolling])
 
+  // Exact batch count via the plan (dry-run) endpoint. The summary endpoint's
+  // `batches` is arithmetic and undercounts, so we overwrite it with the real
+  // greedy-split count. Deliberately NOT on the 10s active-session poll —
+  // prepareJob assembles the full transcript server-side, which is fine
+  // on-demand but not on a timer. Staleness between paints is bounded by the
+  // modal-open refetch below, which is the authoritative count before create.
+  //
+  // Concurrency: the load effect and a modal click can both be in flight, and
+  // the user can navigate mid-request. Every call takes a monotonic generation;
+  // only the newest generation may write state or clear loading, so a stale
+  // response can never repaint a newer session's count or prematurely enable
+  // Confirm. Plans are keyed by session id as well as mode so a previous
+  // session's exact count is never shown as this session's.
+  const fetchPlan = useCallback(async (sessionId: string, mode: 'full' | 'incremental') => {
+    const generation = ++planGenerationRef.current
+    const isCurrent = () => planGenerationRef.current === generation
+    setPlanLoading(true)
+    try {
+      const { plan } = await planSessionSummary(sessionId, mode)
+      if (!isCurrent()) return null
+      setSummaryPlan(prev => ({ ...prev, session_id: sessionId, [mode]: plan }))
+      setPlanError(prev => ({ ...prev, [mode]: null }))
+      return plan
+    } catch (err: any) {
+      if (!isCurrent()) return null
+      const status = err?.response?.status
+      const message = typeof err?.message === 'string' ? err.message : ''
+      // A 400 whose body says there is nothing new is AUTHORITATIVE, not a
+      // failure: the exact endpoint has confirmed an incremental run would have
+      // no input. Record it as a hard zero so the control disables, rather than
+      // falling back to a stale non-zero estimate and letting the user confirm
+      // a request we already know will 400.
+      if (status === 400 && /no new session content/i.test(message)) {
+        setSummaryPlan(prev => ({ ...prev, session_id: sessionId, [mode]: 'empty' }))
+        setPlanError(prev => ({ ...prev, [mode]: null }))
+        return null
+      }
+      // Any OTHER client error (4xx) is a real preflight failure — surface it
+      // and keep Confirm disabled rather than silently degrading to the
+      // estimate. /job/plan has a documented 409 surface (job already
+      // completed) alongside its 400s, so this must not be narrowed to 400.
+      // Only transport failures and 5xx fall back to the marked estimate.
+      const isClientError = typeof status === 'number' && status >= 400 && status < 500
+      setSummaryPlan(prev => {
+        const next = { ...prev }
+        delete next[mode]
+        return next
+      })
+      setPlanError(prev => ({
+        ...prev,
+        [mode]: isClientError
+          ? (message || `Preflight failed (${status})`)
+          : null, // transport/5xx: no error banner, fall back to the estimate
+      }))
+      return null
+    } finally {
+      // Only the newest request owns the loading flag — an older one finishing
+      // must not enable Confirm while the current request is still pending.
+      if (isCurrent()) setPlanLoading(false)
+    }
+  }, [])
+
+  // Once the summary resolves we know which mode the visible control would run
+  // (incremental when a summary exists, else full) — plan exactly that one so
+  // the badge is exact on first paint.
+  useEffect(() => {
+    if (!session || !summaryData) return
+    const jobBusy = summaryData.job?.status === 'pending' || summaryData.job?.status === 'running'
+    if (jobBusy) return
+    const mode: 'full' | 'incremental' = summaryData.summary ? 'incremental' : 'full'
+    void fetchPlan(session.id, mode)
+  }, [session?.id, summaryData?.summary?.id, summaryData?.job?.status, fetchPlan])
+
+  // Drop plans belonging to a previous session immediately on navigation, so
+  // the badge falls back to the estimate rather than showing the prior
+  // session's exact count while the new request is in flight.
+  useEffect(() => {
+    planGenerationRef.current++
+    setSummaryPlan({})
+    setPlanError({})
+    setPlanLoading(false)
+  }, [session?.id])
+
   // Cleanup polling on unmount
   useEffect(() => {
     return () => {
@@ -651,7 +777,6 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
       setSummaryData({
         session: summaryData?.session ?? {
           id: session.id,
-          session_id: session.session_id,
           nickname: session.nickname ?? null,
           project_handle: session.project?.handle ?? null,
           project_name: session.project?.name ?? null,
@@ -710,7 +835,7 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
     try {
       const { job } = await createKdagJob({
         definition_key: 'describe-session',
-        inputs: { session_id: session.session_id },
+        inputs: { session_id: session.id },
       })
       await runKdagJob(job.id)
       setDescribeJobId(job.id)
@@ -897,8 +1022,8 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
 
   // Live updates: refetch session data when the watcher pushes a delta for this session.
   const liveRooms = useMemo(
-    () => (session?.session_id ? [`session:${session.session_id}`] : []),
-    [session?.session_id]
+    () => (session?.id ? [`session:${session.id}`] : []),
+    [session?.id]
   )
   useLiveUpdates(
     liveRooms,
@@ -925,7 +1050,7 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
     if (!session || !isActive) return
     setIsSending(true)
     try {
-      await sendLiveMessage(session.session_id, content)
+      await sendLiveMessage(session.id, content)
       showToast('Message sent')
     } catch (err: any) {
       showToast(err.message || 'Failed to send message')
@@ -938,7 +1063,7 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
     if (!session || !isActive) return
     setIsTerminating(true)
     try {
-      await terminateActiveSession(session.session_id)
+      await terminateActiveSession(session.id)
       setIsActive(false)
       showToast('Session terminated')
     } catch {
@@ -951,7 +1076,7 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
   const handleDelete = useCallback(async () => {
     if (!session) return
     try {
-      await bulkDeleteSessions('claude-code', { sessionIds: [session.session_id] })
+      await bulkDeleteSessions('claude-code', { sessionIds: [session.id] })
       // Navigate back to the sessions list
       const backUrl = projectId
         ? `/projects/${projectId}/sessions`
@@ -971,6 +1096,7 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
   // session content since the last summary (the "New Summary" button). The
   // modal hosts the assistant + model pickers for both.
   const [summarizeModalMode, setSummarizeModalMode] = useState<'full' | 'incremental'>('full')
+  // (plan state lives with the other summary state, above)
 
   const jobStatus = summaryData?.job?.status
   const hasSummary = !!summaryData?.summary
@@ -992,7 +1118,13 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
     const handleKeyDown = (e: KeyboardEvent) => {
       // Cmd/Ctrl+F is intentionally left to the browser's native page find.
 
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return
+      const target = e.target as HTMLElement | null
+      if (
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target instanceof HTMLSelectElement ||
+        target?.isContentEditable
+      ) return
 
       if (e.key === 'Escape') {
         if (summaryEditing) {
@@ -1142,18 +1274,102 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
     const maxTokens = getContextWindowSize(session.model)
     const pct = maxTokens ? Math.round((ctxTokens / maxTokens) * 100) : null
     const overThreshold = ctxTokens >= ADVISE_SUMMARIZE_TOKENS
+    // Composition split: what part of the window a summary can see vs tool
+    // results (stripped from session chunks) vs everything else (system prompt,
+    // rules, knowledge). Chars → tokens at ~4 chars/token, so an estimate. The
+    // counters cover everything since the last /compact, but Claude Code clears
+    // old tool results from the window as it fills, so the raw estimate can
+    // exceed the chip; when it does, scale both parts into the window and
+    // report no remainder.
+    // The baseline (first turn's usage after the last compaction) is measured,
+    // not estimated, so it is never scaled; the char-based estimates share
+    // whatever the window leaves after it. When the baseline is not measured
+    // (null) the remainder is "system prompt and other" as before.
+    const proseChars = session.context_prose_chars ?? 0
+    const toolChars = session.context_tool_result_chars ?? 0
+    const baselineTok = session.context_baseline_tokens != null && session.context_baseline_tokens > 0
+      ? Math.min(session.context_baseline_tokens, ctxTokens)
+      : null
+    const composition = proseChars + toolChars > 0 || baselineTok != null
+      ? (() => {
+          let proseTok = Math.round(proseChars / 4)
+          let toolTok = Math.round(toolChars / 4)
+          const room = ctxTokens - (baselineTok ?? 0)
+          const est = proseTok + toolTok
+          let otherTok = 0
+          if (est > room) {
+            proseTok = est > 0 ? Math.round((proseTok / est) * room) : 0
+            toolTok = Math.max(0, room - proseTok)
+          } else {
+            otherTok = room - est
+          }
+          const pctOf = (n: number) => `${Math.round((n / ctxTokens) * 100)}%`
+          return { baselineTok, proseTok, toolTok, otherTok, pctOf }
+        })()
+      : null
+    // The native title lives on the bar+numbers span only, so hovering the
+    // info icon shows just its popover and not a second tooltip on top.
     return (
-      <span
-        class={`${styles.contextUsage}${overThreshold ? ` ${styles.contextUsageHot}` : ''}`}
-        title={`Context: ${formatTokenCount(ctxTokens)}${maxTokens ? ` / ${formatTokenCount(maxTokens)}` : ''} tokens (last turn)${overThreshold ? ` — past the ${formatTokenCount(ADVISE_SUMMARIZE_TOKENS)} summarize threshold` : ''}`}
-      >
-        {maxTokens && (
-          <span class={styles.contextBar}>
-            <span class={styles.contextFill} style={{ width: `${Math.min(pct!, 100)}%` }} />
+      <span class={`${styles.contextUsage}${overThreshold ? ` ${styles.contextUsageHot}` : ''}`}>
+        <span
+          class={styles.contextReading}
+          title={`Context: ${formatTokenCount(ctxTokens)}${maxTokens ? ` / ${formatTokenCount(maxTokens)}` : ''} tokens (last turn)${overThreshold ? ` — past the ${formatTokenCount(ADVISE_SUMMARIZE_TOKENS)} summarize threshold` : ''}`}
+        >
+          {maxTokens && (
+            <span class={styles.contextBar}>
+              <span class={styles.contextFill} style={{ width: `${Math.min(pct!, 100)}%` }} />
+            </span>
+          )}
+          <span>{formatTokenCount(ctxTokens)}{maxTokens ? `/${formatTokenCount(maxTokens)}` : ''}</span>
+          {pct != null && <span class={styles.contextPct}>({pct}%)</span>}
+        </span>
+        {composition && (
+          <span class={styles.contextInfo}>
+            <InfoPopover label="What fills the context window" testId="session-page--context-composition">
+              <div class={styles.compositionTitle}>
+                <span>Context window</span>
+                <span class={styles.compositionTotal}>{formatTokenCount(ctxTokens)}</span>
+              </div>
+              <div class={styles.compositionBar} aria-hidden="true">
+                {composition.baselineTok != null && (
+                  <span class={`${styles.compositionSeg} ${styles.segBaseline}`} style={{ width: composition.pctOf(composition.baselineTok) }} />
+                )}
+                <span class={`${styles.compositionSeg} ${styles.segProse}`} style={{ width: composition.pctOf(composition.proseTok) }} />
+                <span class={`${styles.compositionSeg} ${styles.segTool}`} style={{ width: composition.pctOf(composition.toolTok) }} />
+                <span class={`${styles.compositionSeg} ${styles.segOther}`} style={{ width: composition.pctOf(composition.otherTok) }} />
+              </div>
+              <div class={styles.compositionRows}>
+                <div class={styles.compositionRow}>
+                  <span class={`${styles.compositionDot} ${styles.segBaseline}`} />
+                  <span class={styles.compositionLabel}>System prompt, rules, tools</span>
+                  {composition.baselineTok != null
+                    ? <span class={styles.compositionValue}>{formatTokenCount(composition.baselineTok)} <span class={styles.compositionPct}>{composition.pctOf(composition.baselineTok)}</span></span>
+                    : <span class={`${styles.compositionValue} ${styles.compositionUnmeasured}`}>not measured</span>}
+                </div>
+                <div class={styles.compositionRow}>
+                  <span class={`${styles.compositionDot} ${styles.segProse}`} />
+                  <span class={styles.compositionLabel}>Summarizable text</span>
+                  <span class={styles.compositionValue}>~{formatTokenCount(composition.proseTok)} <span class={styles.compositionPct}>{composition.pctOf(composition.proseTok)}</span></span>
+                </div>
+                <div class={styles.compositionRow}>
+                  <span class={`${styles.compositionDot} ${styles.segTool}`} />
+                  <span class={styles.compositionLabel}>Tool results</span>
+                  <span class={styles.compositionValue}>~{formatTokenCount(composition.toolTok)} <span class={styles.compositionPct}>{composition.pctOf(composition.toolTok)}</span></span>
+                </div>
+                <div class={styles.compositionRow}>
+                  <span class={`${styles.compositionDot} ${styles.segOther}`} />
+                  <span class={styles.compositionLabel}>{composition.baselineTok != null ? 'Cleared or unaccounted' : 'System prompt and other'}</span>
+                  <span class={styles.compositionValue}>~{formatTokenCount(composition.otherTok)} <span class={styles.compositionPct}>{composition.pctOf(composition.otherTok)}</span></span>
+                </div>
+              </div>
+              <div class={styles.compositionNote}>
+                {composition.baselineTok != null
+                  ? 'Baseline is the first turn\u2019s usage after the last compaction, measured. Text and tool results are estimated at 4 chars per token. Summaries see messages, thinking, and tool calls; tool results are dropped.'
+                  : 'Summaries see messages, thinking, and tool calls. Tool results are dropped. Estimated at 4 chars per token. Baseline appears after the next sync.'}
+              </div>
+            </InfoPopover>
           </span>
         )}
-        <span>{formatTokenCount(ctxTokens)}{maxTokens ? `/${formatTokenCount(maxTokens)}` : ''}</span>
-        {pct != null && <span class={styles.contextPct}>({pct}%)</span>}
       </span>
     )
   })()
@@ -1163,8 +1379,42 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
   // calls a full summarize would run. Estimate only. Undefined until the
   // summary fetch resolves (or when the endpoint 404s for no summary/job).
   const batchProjection = summaryData?.batches
-  const newBatches = batchProjection?.new ?? null
-  const totalBatches = batchProjection?.total ?? null
+  const estNewBatches = batchProjection?.new ?? null
+  const estTotalBatches = batchProjection?.total ?? null
+
+  // Prefer the exact plan count over the arithmetic estimate. The estimate
+  // divides chars by chunk_size; the real run packs greedily on \n\n and never
+  // splits a segment, so it needs >= that many batches (nadia: 745,410 chars →
+  // estimate 15, actual 16). Fall back to the estimate only while the plan is
+  // in flight or if it failed.
+  // Only read plans stamped with the current session — a response that lands
+  // after navigation belongs to the previous session and must not paint here.
+  const planFor = (mode: 'full' | 'incremental'): KdagJobPlan | 'empty' | null => {
+    if (!session || summaryPlan.session_id !== session.id) return null
+    return summaryPlan[mode] ?? null
+  }
+  const planBatches = (mode: 'full' | 'incremental'): number | null => {
+    const plan = planFor(mode)
+    if (plan === 'empty') return 0 // authoritative: nothing to summarize
+    const mr = plan?.map_reduce
+    return mr ? mr.batch_count : null
+  }
+  const planCalls = (mode: 'full' | 'incremental'): number | null => {
+    const plan = planFor(mode)
+    if (plan === 'empty' || !plan) return null
+    return plan.map_reduce ? plan.map_reduce.llm_calls : null
+  }
+  const newBatches = planBatches('incremental') ?? estNewBatches
+  const totalBatches = planBatches('full') ?? estTotalBatches
+  // True when the displayed number came from the plan (exact) rather than the
+  // arithmetic estimate — drives the "~" prefix and tooltip wording. 'empty'
+  // counts as exact: the endpoint authoritatively said zero.
+  const newIsExact = planBatches('incremental') != null
+  const totalIsExact = planBatches('full') != null
+  // An unexpected preflight failure for the mode the control would run — keeps
+  // Confirm disabled rather than letting the user launch a doomed request.
+  const newPlanError = planError.incremental ?? null
+  const modalPlanError = planError[summarizeModalMode] ?? null
 
   const sessionTitle = session.name || (session.started_at
     ? (() => {
@@ -1172,7 +1422,7 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
         const pad = (n: number) => String(n).padStart(2, '0')
         return `session-started-${pad(d.getMonth() + 1)}-${pad(d.getDate())}-${String(d.getFullYear()).slice(2)}-${pad(d.getHours())}-${pad(d.getMinutes())}`
       })()
-    : `session-${session.session_id.slice(0, 8)}`)
+    : `session-${session.id.slice(0, 8)}`)
 
   return (
     <div class={clsx(styles.page, viewMode === 'terminal' && styles.pageWide)}>
@@ -1228,8 +1478,8 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
             <span class={styles.metaDivider} />
             {session.resumable && (() => {
               const resumeCmd = session.assistant?.handle === 'codex-cli'
-                ? `codex resume ${session.session_id}`
-                : `claude --resume ${session.session_id}`
+                ? `codex resume ${session.id}`
+                : `claude --resume ${session.id}`
               return (
                 <button
                   class={styles.resumableBadge}
@@ -1327,9 +1577,8 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
         sortOrder={sortOrder}
         onSortChange={setSortOrder}
         onRefresh={refreshSession}
-        dbSessionId={session.id}
-        onCopyDbSessionId={() => showToast('Session UUID copied')}
-        sessionId={session.session_id}
+        sessionId={session.id}
+        onCopySessionId={() => showToast('Session id copied')}
         filePath={rawFilePath || session.file_path || undefined}
         statsSlot={
           <>
@@ -1568,7 +1817,11 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
               {!hasSummary && !jobActive && !jobFailed && (
                 <button
                   class={styles.summaryBarSummarize}
-                  onClick={() => { setSummarizeModalMode('full'); setShowSummarizeModal(true) }}
+                  onClick={() => {
+                    setSummarizeModalMode('full')
+                    setShowSummarizeModal(true)
+                    if (session) void fetchPlan(session.id, 'full')
+                  }}
                   disabled={summaryLoading || backendsLoading}
                   title="Generate an AI summary of this session"
                 >
@@ -1579,16 +1832,36 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
               {hasSummary && !jobActive && !jobFailed && (
                 <button
                   class={styles.summaryBarSummarize}
-                  onClick={() => { setSummarizeModalMode('incremental'); setShowSummarizeModal(true) }}
-                  disabled={summaryLoading || newBatches === 0}
-                  title={newBatches === 0
-                    ? 'No new session content since the last summary'
-                    : `Generate a new summary that folds in session content since the last one${newBatches != null ? ` (~${newBatches} batch${newBatches === 1 ? '' : 'es'})` : ''}`}
+                  onClick={() => {
+                    setSummarizeModalMode('incremental')
+                    setShowSummarizeModal(true)
+                    // Preflight: the badge may be stale (chunks grow while the
+                    // page sits open, and the plan is deliberately off the 10s
+                    // poll). Refetch so the modal shows the count that will
+                    // actually run, and gate Confirm until it resolves.
+                    if (session) void fetchPlan(session.id, 'incremental')
+                  }}
+                  disabled={summaryLoading || newBatches === 0 || !!newPlanError}
+                  title={newPlanError
+                    ? `Preflight failed: ${newPlanError}`
+                    : newBatches === 0
+                      ? 'No new session content since the last summary'
+                      : `Generate a new summary that folds in session content since the last one${newBatches != null
+                          ? ` (${newIsExact ? '' : '~'}${newBatches} batch${newBatches === 1 ? '' : 'es'}${
+                              newIsExact && planCalls('incremental') != null ? `, ${planCalls('incremental')} LLM calls` : ''
+                            })`
+                          : ''}`}
                 >
                   <Sparkles size={12} />
                   New Summary
                   {newBatches != null && newBatches > 0 && (
-                    <span class={styles.summaryBatchBadge}>{newBatches}</span>
+                    <span
+                      class={styles.summaryBatchBadge}
+                      data-testid="session-page--summary-batch-badge"
+                      data-exact={newIsExact ? 'true' : 'false'}
+                    >
+                      {newBatches}
+                    </span>
                   )}
                 </button>
               )}
@@ -1616,15 +1889,23 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
           )}
         </div>
 
+      {/* Context budget: explains the measured baseline (the window before any
+          work in the current cycle) by sizing every input khef can see. */}
+      <ContextBudgetPanel
+        reloadKey={session.id}
+        load={() => getSessionContextBudget(session.id).then((r) => ({ budget: r.budget }))}
+        contextWindowTokens={session.context_window_tokens ?? null}
+      />
+
       <div class={styles.conversation} ref={conversationRef}>
         {/* Keep the live PTY mounted across view switches so toggling to
             Parsed or Raw does not tear down the websocket. We hide via CSS
             instead of unmounting; the existing ResizeObserver re-fits xterm
             when the host element regains layout. */}
-        {session?.session_id && (
+        {session?.id && (
           <div class={viewMode === 'terminal' ? styles.terminalShell : styles.terminalShellHidden}>
             <SessionTerminal
-              sessionId={session.session_id}
+              sessionId={session.id}
               filePath={session.file_path}
             />
           </div>
@@ -1634,7 +1915,8 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
             items={allSegments}
             containerRef={conversationRef}
             estimateHeight={120}
-            identity={`${id}-parsed-${allSegments.length}`}
+            identity={`${id}-parsed`}
+            getItemKey={(segment) => segment.key}
             renderItem={(segment) => {
               if (segment.role === 'tool_use') {
                 const isCommand = segment.toolName === 'Bash'
@@ -1643,7 +1925,7 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
                     class={styles.toolBlock}
                     onContextMenu={(e: MouseEvent) => {
                       e.preventDefault()
-                      setContextMenu({ chunkId: segment.chunkId, position: { x: e.clientX, y: e.clientY } })
+                      setContextMenu({ chunkId: segment.chunkId, text: segment.content, position: { x: e.clientX, y: e.clientY } })
                     }}
                   >
                     <div
@@ -1663,7 +1945,7 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
                     class={styles.toolBlock}
                     onContextMenu={(e: MouseEvent) => {
                       e.preventDefault()
-                      setContextMenu({ chunkId: segment.chunkId, position: { x: e.clientX, y: e.clientY } })
+                      setContextMenu({ chunkId: segment.chunkId, text: segment.content, position: { x: e.clientX, y: e.clientY } })
                     }}
                   >
                     <div class={styles.toolHeader} style={{ cursor: 'default' }}>
@@ -1679,7 +1961,7 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
                   class={`${styles.segment} ${styles[segment.role]}`}
                   onContextMenu={(e: MouseEvent) => {
                     e.preventDefault()
-                    setContextMenu({ chunkId: segment.chunkId, position: { x: e.clientX, y: e.clientY } })
+                    setContextMenu({ chunkId: segment.chunkId, text: segment.content, position: { x: e.clientX, y: e.clientY } })
                   }}
                 >
                   <div class={styles.segmentHeader}>
@@ -1734,7 +2016,8 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
             items={filteredRawEntries}
             containerRef={conversationRef}
             estimateHeight={80}
-            identity={`${id}-raw-${filteredRawEntries.length}-${sortOrder}`}
+            identity={`${id}-raw`}
+            getItemKey={(entry, index) => entry.uuid || entry.leafUuid || entry.timestamp || `${entry.type}-${index}`}
             renderItem={(entry, i) => {
               const blocks: SessionContentBlock[] = typeof entry.message?.content === 'string'
                 ? [{ type: 'text', text: entry.message.content }]
@@ -1898,16 +2181,64 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
               {summarizeModalMode === 'incremental' ? 'New Summary' : 'Summarize Session'}
             </h2>
             {(() => {
+              // An unexpected preflight failure blocks the run — say so plainly
+              // instead of showing a count the endpoint could not confirm.
+              if (modalPlanError) {
+                return (
+                  <p
+                    class={styles.modalSummaryNote}
+                    data-testid="session-page--summary-plan-note"
+                    data-state="error"
+                  >
+                    Preflight failed: {modalPlanError}
+                  </p>
+                )
+              }
               const batches = summarizeModalMode === 'incremental' ? newBatches : totalBatches
-              if (batches == null) return null
+              const isExact = summarizeModalMode === 'incremental' ? newIsExact : totalIsExact
+              const llmCalls = planCalls(summarizeModalMode)
+              if (batches == null) {
+                return planLoading
+                  ? (
+                    <p
+                      class={styles.modalSummaryNote}
+                      data-testid="session-page--summary-plan-note"
+                      data-state="calculating"
+                    >
+                      Calculating batch count…
+                    </p>
+                  )
+                  : null
+              }
+              if (batches === 0) {
+                return (
+                  <p
+                    class={styles.modalSummaryNote}
+                    data-testid="session-page--summary-plan-note"
+                    data-state="empty"
+                  >
+                    No new session content since the last summary — nothing to run.
+                  </p>
+                )
+              }
+              // Exact (from the plan): state the real map-batch and LLM-call
+              // counts. Estimated (plan in flight or failed): keep the "~" and
+              // say so, since the arithmetic estimate undercounts.
               const calls = batches === 1
                 ? 'a single pass'
-                : `~${batches} batches + synthesis`
+                : isExact
+                  ? `${batches} batches + synthesis${llmCalls != null ? ` (${llmCalls} LLM calls)` : ''}`
+                  : `~${batches} batches + synthesis (estimate)`
               return (
-                <p class={styles.modalSummaryNote}>
+                <p
+                  class={styles.modalSummaryNote}
+                  data-testid="session-page--summary-plan-note"
+                  data-state={isExact ? 'exact' : 'estimate'}
+                >
                   {summarizeModalMode === 'incremental'
                     ? `Folds in session content since the last summary — runs ${calls}.`
                     : `Summarizes the whole session — runs ${calls}.`}
+                  {planLoading && ' Recalculating…'}
                 </p>
               )
             })()}
@@ -1960,10 +2291,20 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
                   setShowSummarizeModal(false)
                   handleSummarize(summarizeModalMode)
                 }}
-                disabled={summaryLoading}
+                // Wait for the preflight plan so the user confirms against the
+                // real count, not a stale or estimated one. Also blocked when
+                // the preflight errored, or authoritatively reported nothing to
+                // run — launching either is a known-doomed request.
+                disabled={
+                  summaryLoading ||
+                  planLoading ||
+                  !!modalPlanError ||
+                  (summarizeModalMode === 'incremental' ? newBatches === 0 : totalBatches === 0)
+                }
+                data-testid="session-page--summarize-confirm"
                 type="button"
               >
-                <Sparkles size={14} />
+                {planLoading ? <Loader size={14} class={styles.spinning} /> : <Sparkles size={14} />}
                 {summarizeModalMode === 'incremental' ? 'New Summary' : 'Summarize'}
               </button>
             </div>
@@ -2013,6 +2354,9 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
       {contextMenu && (
         <SessionContextMenu
           sessionId={contextMenu.chunkId}
+          copyValue={`chunk ${contextMenu.chunkId}`}
+          copyLabel="Copy chunk reference"
+          copyText={contextMenu.text}
           position={contextMenu.position}
           onClose={() => setContextMenu(null)}
           onShowToast={showToast}

@@ -103,7 +103,7 @@ const assistantSessionRoutes: FastifyPluginAsync = async (fastify) => {
   // GET /:projectDir/:sessionId — Read session transcript
   fastify.get<{
     Params: { handle: string; projectDir: string; sessionId: string };
-    Querystring: BaseQuery & { limit?: string; offset?: string };
+    Querystring: BaseQuery & { limit?: string; offset?: string; tail?: string };
   }>('/:projectDir/:sessionId', async (request, reply) => {
     const { handle, projectDir, sessionId } = request.params;
     const check = await validateAssistant(handle);
@@ -114,6 +114,7 @@ const assistantSessionRoutes: FastifyPluginAsync = async (fastify) => {
       const result = await readSession(handle, resolvedDir, sessionId, {
         limit: request.query.limit ? parseInt(request.query.limit, 10) : undefined,
         offset: request.query.offset ? parseInt(request.query.offset, 10) : undefined,
+        tail: request.query.tail ? parseInt(request.query.tail, 10) : undefined,
         overrideBasePath: request.query._basePath,
       });
 
@@ -175,7 +176,7 @@ const assistantSessionRoutes: FastifyPluginAsync = async (fastify) => {
 
       // Also delete synced DB record
       await query(
-        `DELETE FROM sessions WHERE session_id = $1`,
+        `DELETE FROM sessions WHERE id = $1`,
         [sessionId]
       );
 
@@ -230,8 +231,8 @@ const assistantSessionRoutes: FastifyPluginAsync = async (fastify) => {
       // already pruned them), so the DB count is reported separately.
       let dbDeleted = 0;
       if (sessionIds && sessionIds.length > 0) {
-        const deletedRows = await query<{ session_id: string }>(
-          `DELETE FROM sessions WHERE session_id = ANY($1::text[]) RETURNING session_id`,
+        const deletedRows = await query<{ id: string }>(
+          `DELETE FROM sessions WHERE id = ANY($1::text[]) RETURNING id`,
           [sessionIds]
         );
         dbDeleted = deletedRows.length;

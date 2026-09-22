@@ -187,14 +187,12 @@ export function formatSessionSummary(data: any): string {
   lines.push('# Session Summary');
 
   // Session identity block — echoed back so callers (e.g. /rem-summary,
-  // session-historian) can capture session_id, nickname, project, and the
-  // DB row id without an extra round trip. Especially important on the
-  // nickname-resolution path where the caller doesn't know which session
-  // the API picked.
+  // session-historian) can capture the session id, nickname and project without
+  // an extra round trip. Especially important on the nickname-resolution path
+  // where the caller doesn't know which session the API picked.
   if (session) {
     if (session.nickname) lines.push(`Nickname: ${session.nickname}`);
-    if (session.session_id) lines.push(`Session ID: ${session.session_id}`);
-    if (session.id) lines.push(`Session DB ID: ${session.id}`);
+    if (session.id) lines.push(`Session ID: ${session.id}`);
     if (session.project_handle) lines.push(`Project: ${session.project_handle}`);
     if (session.assistant_handle) lines.push(`Assistant: ${session.assistant_handle}`);
   }

@@ -94,6 +94,7 @@ export interface FilterValues {
   subtype: string
   tag: string
   handle: string
+  externalUrl: string
   status: string
   sort: string
   date: string // Single date filter (default mode)
@@ -245,6 +246,7 @@ export function FiltersPanel({ filters, onChange, projects, typeOptions, typeHie
       subtype: '',
       tag: '',
       handle: '',
+      externalUrl: '',
       status: '',
       sort: 'created_at',
       date: '',
@@ -263,6 +265,7 @@ export function FiltersPanel({ filters, onChange, projects, typeOptions, typeHie
   if (filters.subtype) activeFilters.push(['subtype', filters.subtype])
   if (filters.tag) activeFilters.push(['tag', filters.tag])
   if (filters.handle) activeFilters.push(['handle', filters.handle])
+  if (filters.externalUrl) activeFilters.push(['externalUrl', filters.externalUrl])
   if (filters.status) activeFilters.push(['status', filters.status])
   if (filters.pinned) activeFilters.push(['pinned', filters.pinned])
   if (filters.syncedClaude) activeFilters.push(['syncedClaude', filters.syncedClaude])
@@ -480,6 +483,18 @@ export function FiltersPanel({ filters, onChange, projects, typeOptions, typeHie
           />
         </div>
 
+        <div class={`${styles.filterGroup} ${styles.externalUrlGroup}`}>
+          <label class={styles.label} for="memory-external-url-filter">External URL</label>
+          <input
+            id="memory-external-url-filter"
+            type="url"
+            class={styles.input}
+            placeholder="https://..."
+            value={filters.externalUrl}
+            onInput={(e) => updateFilter('externalUrl', (e.target as HTMLInputElement).value)}
+          />
+        </div>
+
         <div class={styles.filterGroup}>
           <label class={styles.label}>Sort</label>
           <select
@@ -593,6 +608,8 @@ export function FiltersPanel({ filters, onChange, projects, typeOptions, typeHie
               displayValue = 'Codex'
             } else if (key === 'handle') {
               displayValue = `Handle: ${value}`
+            } else if (key === 'externalUrl') {
+              displayValue = `External URL: ${value}`
             } else if (key === 'date') {
               displayValue = `Date: ${value}`
             } else if (key === 'date_from') {

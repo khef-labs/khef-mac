@@ -103,22 +103,31 @@ pre {
   }
 }
 
-/* Scrollbar */
+/* Scrollbar
+ *
+ * Scrollbar pseudo-elements resolve custom properties against their host
+ * element, so nesting is expressed by overriding these tokens on a container
+ * rather than by adding level classes or structural selectors. Any element that
+ * sets --scrollbar-thumb passes it down to everything inside it.
+ *
+ * An inner scroll container overrides them to read as subordinate to the bar
+ * around it — two identically coloured bars side by side are hard to tell
+ * apart. See .scriptEditorWrap in KapiPage.module.css for the pattern. */
 ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: var(--scrollbar-size, 8px);
+  height: var(--scrollbar-size, 8px);
 }
 
 ::-webkit-scrollbar-track {
-  background: var(--surface);
+  background: var(--scrollbar-track, var(--surface));
 }
 
 ::-webkit-scrollbar-thumb {
-  background: var(--muted);
+  background: var(--scrollbar-thumb, var(--muted));
   border-radius: var(--radius-full);
 
   &:hover {
-    background: var(--fg);
+    background: var(--scrollbar-thumb-hover, var(--fg));
   }
 }
 

@@ -45,15 +45,15 @@ export interface SessionToolbarProps {
   // Refresh (optional) — force re-syncs this session
   onRefresh?: () => void
 
-  // Copy DB session UUID (optional) — the UUID used in the URL
-  dbSessionId?: string
-  onCopyDbSessionId?: () => void
-
   // Segment count (optional)
   segmentCount?: number
 
-  // Session file info (optional, adds split copy button to row 1)
+  // Session id — one copy chip. `id` and the old `session_id` are the same
+  // value now, so the toolbar showed two controls copying an identical string.
   sessionId?: string
+  onCopySessionId?: () => void
+
+  // Transcript path on disk (optional) — genuinely distinct from the id.
   filePath?: string
 
   // Stats slot (rendered right-aligned in row 2)
@@ -74,10 +74,10 @@ export function SessionToolbar(props: SessionToolbarProps) {
     onExpandToggle,
     sortOrder, onSortChange,
     onRefresh,
-    dbSessionId,
-    onCopyDbSessionId,
+
     segmentCount,
     sessionId,
+    onCopySessionId,
     filePath,
     statsSlot,
   } = props
@@ -132,42 +132,27 @@ export function SessionToolbar(props: SessionToolbarProps) {
           </button>
         )}
 
-        {dbSessionId && (
+        {sessionId && (
           <button
             class={styles.chip}
             onClick={() => {
-              void navigator.clipboard.writeText(dbSessionId)
-              onCopyDbSessionId?.()
+              void navigator.clipboard.writeText(sessionId)
+              onCopySessionId?.()
             }}
-            title={`Copy session UUID: ${dbSessionId}`}
+            title={`Copy session id: ${sessionId}`}
           >
-            <Copy size={12} /> UUID
+            <Copy size={12} /> {sessionId.slice(0, 8)}…
           </button>
         )}
 
-        {sessionId && (
-          <span class={styles.splitBtn}>
-            <span class={styles.splitLabel}>File:</span>
-            <button
-              class={styles.splitSide}
-              onClick={() => navigator.clipboard.writeText(sessionId)}
-              title={sessionId}
-            >
-              {sessionId.slice(0, 8)}…
-            </button>
-            {filePath && (
-              <>
-                <span class={styles.splitDivider} />
-                <button
-                  class={styles.splitSide}
-                  onClick={() => navigator.clipboard.writeText(filePath)}
-                  title={filePath.split('/').pop() || filePath}
-                >
-                  Path
-                </button>
-              </>
-            )}
-          </span>
+        {filePath && (
+          <button
+            class={styles.chip}
+            onClick={() => navigator.clipboard.writeText(filePath)}
+            title={filePath}
+          >
+            <Copy size={12} /> Path
+          </button>
         )}
 
         {segmentCount != null && (

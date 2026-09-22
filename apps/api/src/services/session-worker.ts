@@ -18,6 +18,7 @@ import {
   syncAssistantSessions,
   loadSessionProjectMap,
   getSessionSyncStatus,
+  type SessionSyncOptions,
 } from './session-sync';
 import { syncSessionEmbeddings } from './session-embeddings';
 
@@ -112,7 +113,7 @@ export function isSessionWorkerRunning(): boolean {
   return embeddingInterval !== null || polledInterval !== null;
 }
 
-export async function triggerSessionSync(options?: { force?: boolean; assistant?: string }): Promise<{
+export async function triggerSessionSync(options?: SessionSyncOptions & { assistant?: string }): Promise<{
   synced: number;
   updated: number;
   skipped: number;
@@ -121,7 +122,10 @@ export async function triggerSessionSync(options?: { force?: boolean; assistant?
 }> {
   if (options?.assistant) {
     const projectMap = await loadSessionProjectMap();
-    return syncAssistantSessions(options.assistant, projectMap, { force: options.force });
+    return syncAssistantSessions(options.assistant, projectMap, {
+      force: options.force,
+      modifiedSince: options.modifiedSince,
+    });
   }
   return syncAllSessions(options);
 }

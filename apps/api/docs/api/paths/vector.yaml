@@ -5,8 +5,12 @@ VectorSearch:
       - vector
     summary: Semantic search across memories
     description: >
-      Search memories using vector embeddings for semantic similarity. Returns matching memories ranked by similarity
-      score.
+      Search memories using vector embeddings for semantic similarity. Returns matching memories ranked by relevance.
+
+      Results are deduplicated to unique memories (a memory's best-matching chunk represents it) and ordered by an
+      authority-weighted score, so an authoritative document can outrank a closer raw match. `semantic_score` remains
+      the raw cosine similarity of the best chunk, not the weighted value used for ordering. Filters are enforced in
+      PostgreSQL, so vector index metadata cannot admit a memory the filters exclude.
     parameters:
       - name: q
         in: query
@@ -18,12 +22,16 @@ VectorSearch:
         in: query
         schema:
           type: string
+          format: uuid
         description: Filter by project UUID
       - name: type
         in: query
         schema:
           type: string
-        description: Filter by memory type
+        description: >
+          Filter by memory type. A parent type expands to its family, so
+          `knowledge` also matches `context`, `pattern`, and `commands`. An
+          unrecognized type is rejected with 400 rather than ignored.
       - name: limit
         in: query
         schema:
@@ -47,7 +55,7 @@ VectorSearch:
                 memories:
                   type: array
                   items:
-                    $ref: ../components/schemas.yaml#/MemorySummary
+                    $ref: ../components/schemas.yaml#/VectorMemorySearchResult
                 pagination:
                   type: object
                   properties:
@@ -60,7 +68,9 @@ VectorSearch:
                     has_more:
                       type: boolean
       '400':
-        description: Missing required query parameter
+        description: >
+          Missing `q`, a malformed `project_id` (must be a UUID), or an
+          unrecognized `type`.
 VectorSourceSearch:
   get:
     operationId: searchSourceCode

@@ -82,7 +82,7 @@ describe('task-runner: auto-consolidate-summaries trigger', () => {
     const fileUuid = crypto.randomUUID();
     sessionUuids.push(fileUuid);
     const res = await client.query<{ id: string }>(
-      `INSERT INTO sessions (session_id, assistant_id, file_path, status)
+      `INSERT INTO sessions (id, assistant_id, file_path, status)
        VALUES ($1, $2, $3, 'active') RETURNING id`,
       [fileUuid, assistantId, `/tmp/test-trig-cons-${label}-${fileUuid}.jsonl`]
     );
@@ -118,7 +118,7 @@ describe('task-runner: auto-consolidate-summaries trigger', () => {
 
   afterAll(async () => {
     if (sessionUuids.length > 0) {
-      await client.query('DELETE FROM sessions WHERE session_id = ANY($1::varchar[])', [sessionUuids]);
+      await client.query('DELETE FROM sessions WHERE id = ANY($1::varchar[])', [sessionUuids]);
     }
     await client.end();
   });
@@ -155,7 +155,7 @@ describe('task-runner: auto-consolidate-summaries trigger', () => {
       [triggerId]
     );
     expect(fires.rowCount).toBe(1);
-    // dedupe_key carries the matched session DB id (override.session_id).
+    // dedupe_key carries the matched session id (override.session_id).
     expect(fires.rows[0].dedupe_key).toBe(`session:${session.dbId}`);
     // Test DB lacks consolidate prompt seed, so job request creation fails
     // after the override merges. Either status is acceptable evidence that
@@ -241,12 +241,12 @@ describe('task-runner: auto-consolidate-summaries trigger', () => {
     expect(count.rows[0].c).toBe(1);
   });
 
-  it('persists notify_live_session_id (file UUID) on the job row when notify_session_id: self matches the session', async () => {
+  it('persists notify_session_id (file UUID) on the job row when notify_session_id: self matches the session', async () => {
     // Exercises the 'self' resolution path: trigger seed declares
     // notify_session_id: self; processTriggers resolves the match's DB UUID
     // to the session's file UUID (sessions.session_id) and passes that to
     // createAndRunKdagJobFromRequest as the live-session target. The job row's
-    // notify_live_session_id should store the file UUID.
+    // notify_session_id should store the file UUID.
     //
     // Inserting the consolidate-session-summaries prompt inline so prepareJob's
     // prompt lookup succeeds and the job row actually gets INSERTed (and is
@@ -274,8 +274,8 @@ describe('task-runner: auto-consolidate-summaries trigger', () => {
       const result = await processTriggers();
       expect(result.firesClaimed).toBe(1);
 
-      const job = await client.query<{ id: string; notify_live_session_id: string | null }>(
-        `SELECT id, notify_live_session_id
+      const job = await client.query<{ id: string; notify_session_id: string | null }>(
+        `SELECT id, notify_session_id
            FROM kdag.jobs
           WHERE launched_by_kind = 'trigger'
             AND launched_by_id = $1
@@ -284,7 +284,7 @@ describe('task-runner: auto-consolidate-summaries trigger', () => {
         [triggerId]
       );
       expect(job.rowCount).toBe(1);
-      expect(job.rows[0].notify_live_session_id).toBe(session.fileUuid);
+      expect(job.rows[0].notify_session_id).toBe(session.fileUuid);
     } finally {
       if (weCreatedTheStub) {
         await client.query(

@@ -564,7 +564,7 @@ async function resolveBackupPath(
 export async function readSessionByFilePath(
   filePath: string,
   sessionId: string,
-  options?: { limit?: number; offset?: number; source?: 'original' | 'backup' }
+  options?: { limit?: number; offset?: number; tail?: number; source?: 'original' | 'backup' }
 ): Promise<{
   session: {
     id: string;
@@ -579,13 +579,58 @@ export async function readSessionByFilePath(
   if (!fs.existsSync(filePath)) return null;
 
   const stat = fs.statSync(filePath);
+  const stream = fs.createReadStream(filePath, { encoding: 'utf-8' });
+  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+
+  // `tail` mode returns only the most recent N entries in a single pass —
+  // no need for a first call to learn the count before requesting an offset.
+  // A bounded ring buffer holds at most `tail` entries; older ones are
+  // evicted as newer ones arrive, so by EOF it holds exactly the tail.
+  if (options?.tail !== undefined) {
+    const tail = Math.max(0, options.tail);
+    const ring: SessionEntry[] = [];
+    let lineIndex = 0;
+
+    for await (const line of rl) {
+      if (!line.trim()) continue;
+      try {
+        const entry = JSON.parse(line) as SessionEntry;
+        if (tail > 0) {
+          ring.push(entry);
+          if (ring.length > tail) ring.shift();
+        }
+        lineIndex++;
+      } catch {
+        lineIndex++;
+      }
+    }
+
+    const totalCount = lineIndex;
+    const offset = Math.max(0, totalCount - ring.length);
+
+    return {
+      session: {
+        id: sessionId,
+        size: stat.size,
+        entry_count: totalCount,
+        entries: ring,
+        source: options?.source ?? 'original',
+        file_path: filePath,
+      },
+      pagination: {
+        total_count: totalCount,
+        limit: ring.length,
+        offset,
+        has_more: false,
+      },
+    };
+  }
+
   const limit = options?.limit ?? 100;
   const offset = options?.offset ?? 0;
 
   // Read and parse all lines (needed for accurate count and pagination)
   const entries: SessionEntry[] = [];
-  const stream = fs.createReadStream(filePath, { encoding: 'utf-8' });
-  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
 
   let lineIndex = 0;
   for await (const line of rl) {
@@ -630,7 +675,7 @@ export async function readSession(
   handle: string,
   projectDir: string,
   sessionId: string,
-  options?: { limit?: number; offset?: number; overrideBasePath?: string }
+  options?: { limit?: number; offset?: number; tail?: number; overrideBasePath?: string }
 ): Promise<{
   session: {
     id: string;
@@ -665,6 +710,7 @@ export async function readSession(
   return readSessionByFilePath(filePath, sessionId, {
     limit: options?.limit,
     offset: options?.offset,
+    tail: options?.tail,
     source,
   });
 }

@@ -123,28 +123,23 @@ export async function processSchedules(): Promise<ProcessSchedulesResult> {
       }
       result.occurrencesClaimed += 1;
 
-      // Extract notify_session_id (delivery metadata, file UUID only — no
+      // Extract notify_session_id (delivery metadata — a literal session id; no
       // 'self' here because schedules have no per-fire session context) so it
       // doesn't leak into the persisted job request payload.
+      //
+      // No uuid-shape check: session ids are not all UUID-shaped (subagent
+      // transcripts use an `agent-<hex>` form), and gating on shape silently
+      // dropped the live message for those targets.
       const { notify_session_id, ...requestBody } = row.kdag_job_request;
       const request: KdagJobRequestBody = requestBody;
-      const notifyLiveSessionId =
-        notify_session_id && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(notify_session_id)
-          ? notify_session_id
-          : null;
-      if (notify_session_id && !notifyLiveSessionId) {
-        log.warn(
-          { scheduleId: row.id, notify_session_id },
-          'schedule notify_session_id is not a valid UUID — skipping live message',
-        );
-      }
+      const notifySessionId = notify_session_id || null;
 
       try {
         const { jobId, runId } = await createAndRunKdagJobFromRequest(
           request,
           {},
           { kind: 'schedule', id: row.id },
-          { liveSessionId: notifyLiveSessionId }
+          { liveSessionId: notifySessionId }
         );
         await query(
           `UPDATE kdag.schedule_fires

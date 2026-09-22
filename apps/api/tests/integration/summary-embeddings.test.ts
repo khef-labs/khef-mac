@@ -84,7 +84,7 @@ describe('Summary/compaction kvec reconcile', () => {
     const assistantId = a.rows[0].id;
     sessionFileUuid = crypto.randomUUID();
     const session = await client.query<{ id: string }>(
-      `INSERT INTO sessions (session_id, assistant_id, project_dir, file_path, file_size, status)
+      `INSERT INTO sessions (id, assistant_id, project_dir, file_path, file_size, status)
        VALUES ($1, $2, '-sumembed-test', $3, 100, 'inactive')
        RETURNING id`,
       [sessionFileUuid, assistantId, `/tmp/sumembed/${sessionFileUuid}.jsonl`]
@@ -159,10 +159,13 @@ describe('Summary/compaction kvec reconcile', () => {
     expect(meta.rows[0].metadata).toMatchObject({
       type: 'summary',
       session_id: sessionFileUuid,
-      session_db_id: sessionDbId,
       project_dir: '-sumembed-test',
       assistant_handle: 'claude-code',
     });
+    // The retired aliases must be gone from stored metadata, not merely absent from new
+    // writes -- jsonb merge cannot delete, so this is what proves the subtraction works.
+    expect(meta.rows[0].metadata).not.toHaveProperty('session_db_id');
+    expect(meta.rows[0].metadata).not.toHaveProperty('session_file_uuid');
   });
 
   it('restamps summary and compaction docs with named identity metadata', async () => {
@@ -321,7 +324,7 @@ describe('Summary/compaction kvec reconcile', () => {
     );
     const otherUuid = crypto.randomUUID();
     const other = await client.query<{ id: string }>(
-      `INSERT INTO sessions (session_id, assistant_id, project_dir, file_path, file_size, status)
+      `INSERT INTO sessions (id, assistant_id, project_dir, file_path, file_size, status)
        VALUES ($1, $2, '-sumembed-test', $3, 100, 'inactive')
        RETURNING id`,
       [otherUuid, a.rows[0].id, `/tmp/sumembed/${otherUuid}.jsonl`]
@@ -368,5 +371,55 @@ describe('Summary/compaction kvec reconcile', () => {
     const deleted = await deleteSessionKvecDocs([sessionFileUuid], collection);
     expect(deleted).toBe(4);
     expect(await trackedDocIds()).toHaveLength(0);
+  });
+
+  it('reconcile strips retired metadata keys from unchanged docs', async () => {
+    // The rev-7 warning made concrete: content-hash dedup marks an unchanged doc `unchanged`
+    // and only refreshes its metadata, and jsonb `old || new` MERGES -- it can add and
+    // overwrite but never delete. A retired key would therefore survive in kvec forever.
+    // Seed the old shape, reconcile WITHOUT changing content, and prove the key is gone.
+    await reconcileSessionDocs(sessionDbId, collection);
+
+    const before = await client.query<{ n: string }>(
+      `UPDATE kvec.tracked_files
+          SET metadata = metadata || '{"session_db_id":"stale-value"}'::jsonb
+        WHERE collection_id = $1
+        RETURNING 1`,
+      [collection.id]
+    );
+    expect(Number(before.rowCount)).toBeGreaterThan(0);
+    await client.query(
+      `UPDATE kvec.chunks SET metadata = metadata || '{"session_db_id":"stale-value"}'::jsonb
+        WHERE file_id IN (SELECT id FROM kvec.tracked_files WHERE collection_id = $1)`,
+      [collection.id]
+    );
+
+    // Content is untouched, so every doc dedups to `unchanged` -- the path that only ever
+    // refreshed metadata additively.
+    const result = await reconcileSessionDocs(sessionDbId, collection);
+    expect(result.unchanged).toBeGreaterThan(0);
+
+    const files = await client.query<{ n: string }>(
+      `SELECT count(*) AS n FROM kvec.tracked_files
+        WHERE collection_id = $1 AND metadata ? 'session_db_id'`,
+      [collection.id]
+    );
+    expect(files.rows[0].n).toBe('0');
+
+    const chunks = await client.query<{ n: string }>(
+      `SELECT count(*) AS n FROM kvec.chunks
+        WHERE file_id IN (SELECT id FROM kvec.tracked_files WHERE collection_id = $1)
+          AND metadata ? 'session_db_id'`,
+      [collection.id]
+    );
+    expect(chunks.rows[0].n).toBe('0');
+
+    // ...and the canonical key survived the subtraction.
+    const canonical = await client.query<{ n: string }>(
+      `SELECT count(*) AS n FROM kvec.tracked_files
+        WHERE collection_id = $1 AND metadata ? 'session_id'`,
+      [collection.id]
+    );
+    expect(Number(canonical.rows[0].n)).toBeGreaterThan(0);
   });
 });

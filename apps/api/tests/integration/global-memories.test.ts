@@ -184,6 +184,50 @@ describe('Global Memories Search', () => {
       expect(body.memories[0].type).toBe('decision');
     });
 
+    it('should filter memories by their exact external URL', async () => {
+      const projectRes = await app.inject({
+        method: 'POST',
+        url: '/api/projects',
+        payload: { name: 'External URL Search' }
+      });
+      const project = JSON.parse(projectRes.payload).project;
+      const externalUrl = 'https://docs.google.com/document/d/search-target/edit?tab=t.abc';
+
+      await app.inject({
+        method: 'POST',
+        url: `/api/projects/${project.id}/memories`,
+        payload: {
+          handle: 'external-target',
+          title: 'External target',
+          content: 'Shared external reference content',
+          type: 'reference',
+          metadata: { 'external-source-url': externalUrl }
+        }
+      });
+      await app.inject({
+        method: 'POST',
+        url: `/api/projects/${project.id}/memories`,
+        payload: {
+          handle: 'external-other',
+          title: 'External other',
+          content: 'Shared external reference content',
+          type: 'reference',
+          metadata: { 'external-source-url': 'https://example.com/other' }
+        }
+      });
+
+      for (const query of [
+        `external_url=${encodeURIComponent(externalUrl)}`,
+        `q=external&external_url=${encodeURIComponent(externalUrl)}`,
+      ]) {
+        const response = await app.inject({ method: 'GET', url: `/api/memories?${query}` });
+        expect(response.statusCode).toBe(200);
+        const body = JSON.parse(response.payload);
+        expect(body.memories.map((memory: any) => memory.handle)).toEqual(['external-target']);
+        expect(body.pagination.total_count).toBe(1);
+      }
+    });
+
     it('should include project handle and name in results', async () => {
       const projectRes = await app.inject({
         method: 'POST',

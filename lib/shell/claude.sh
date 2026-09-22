@@ -10,7 +10,7 @@
 #                              current project, using khef's session DB for
 #                              nicknames.
 #
-# Assistant-agnostic helpers (`kfr`, `kf`, `kv`, `clearname`, `kcr`) live in
+# Assistant-agnostic helpers (`kfr`, `kf`, `kv`, `clearname`, `kcr` / `kfcr`) live in
 # `khef.sh`. Codex equivalents live in `codex.sh`.
 
 # Fall back when khef.sh hasn't initialized these yet (allows sourcing this
@@ -47,7 +47,7 @@ clauderesume() {
                 | ($all | map(select(.project.handle == $project))) as $scoped
                 | (if ($scoped | length) > 0 then $scoped else $all end)
                 | (first // {})
-                | .session_id // empty')
+                | .id // empty')
 
         if [ -n "$nick_match" ]; then
             echo "Resuming: $prefix ($nick_match)"
@@ -81,7 +81,7 @@ clauderesume() {
     # list isn't crowded out by codex/subagent noise.
     local api_sessions=""
     api_sessions=$(curl -sf "$api/sessions?project=$project&assistant=claude-code&limit=50&sort=started_at&order=desc" 2>/dev/null)
-    api_sessions=$(echo "$api_sessions" | jq '{sessions: ([.sessions[] | select(.session_id | startswith("agent-") | not)][0:5])}' 2>/dev/null)
+    api_sessions=$(echo "$api_sessions" | jq '{sessions: ([.sessions[] | select(.id | startswith("agent-") | not)][0:5])}' 2>/dev/null)
 
     if [ -n "$api_sessions" ] && echo "$api_sessions" | jq -e '.sessions | length > 0' > /dev/null 2>&1; then
         local count=$(echo "$api_sessions" | jq '.sessions | length')
@@ -89,7 +89,7 @@ clauderesume() {
         echo "Recent sessions for $project:"
         echo ""
         for i in $(seq 0 $((count - 1))); do
-            local sid=$(echo "$api_sessions" | jq -r ".sessions[$i].session_id")
+            local sid=$(echo "$api_sessions" | jq -r ".sessions[$i].id")
             local nick=$(echo "$api_sessions" | jq -r ".sessions[$i].nickname // empty")
             local started=$(echo "$api_sessions" | jq -r ".sessions[$i].started_at // empty")
             local mod=""
@@ -108,7 +108,7 @@ clauderesume() {
 
         local idx=$((choice - 1))
         if [ $idx -ge 0 ] && [ $idx -lt $count ]; then
-            local session_id=$(echo "$api_sessions" | jq -r ".sessions[$idx].session_id")
+            local session_id=$(echo "$api_sessions" | jq -r ".sessions[$idx].id")
             local nick=$(echo "$api_sessions" | jq -r ".sessions[$idx].nickname // empty")
             echo "Resuming: ${nick:+$nick }($session_id)"
             claude --resume "$session_id"

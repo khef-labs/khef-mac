@@ -4,10 +4,11 @@ type Target = "dev" | "test";
 
 /**
  * Default test DB DSN follows the project's docker-compose.test.yml: an
- * ephemeral tmpfs Postgres bound to localhost:5433 with database `khef_test`.
+ * ephemeral tmpfs Postgres bound to localhost:5435 with database `khef_test`
+ * (TEST_POSTGRES_PORT in apps/api/.env).
  * Override via KHEF_TEST_DATABASE_URL if your local setup differs.
  */
-const DEFAULT_TEST_DSN = "postgresql://postgres@localhost:5433/khef_test";
+const DEFAULT_TEST_DSN = "postgresql://postgres@localhost:5435/khef_test";
 
 export class DbClient {
   private devPool: pg.Pool | null = null;

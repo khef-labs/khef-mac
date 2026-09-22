@@ -80,6 +80,15 @@ BEGIN
     is_secret = EXCLUDED.is_secret,
     description = EXCLUDED.description,
     updated_at = NOW();
+
+  INSERT INTO kapi.env_vars (environment_id, key, value, is_secret, description)
+  VALUES (v_env_id, 'usage_backfill_days', '30', false,
+          'Rolling file-mtime window used by the bounded daily-usage backfill request.')
+  ON CONFLICT (environment_id, key) DO UPDATE SET
+    value = EXCLUDED.value,
+    is_secret = EXCLUDED.is_secret,
+    description = EXCLUDED.description,
+    updated_at = NOW();
 END $seed$;
 
 -- ============================================================================
@@ -204,11 +213,38 @@ BEGIN
 
   INSERT INTO kapi.requests (folder_id, name, method, path, order_index) VALUES
     (v_folder_id, 'List active sessions',     'GET',  '/api/active-sessions',                                  0),
-    (v_folder_id, 'Get session by DB id',     'GET',  '/api/sessions/{{session_id}}',                          1),
-    (v_folder_id, 'Get session by file UUID', 'GET',  '/api/sessions/by-session-id/{{session_uuid}}',          2),
-    (v_folder_id, 'Get session summary',      'GET',  '/api/sessions/{{session_id}}/summary',                  3),
-    (v_folder_id, 'Most recent by nickname',  'GET',  '/api/sessions/most-recent-by-nickname/{{nickname}}',    4),
-    (v_folder_id, 'Trigger session sync',     'POST', '/api/sessions/sync',                                    5);
+    (v_folder_id, 'Get session',              'GET',  '/api/sessions/{{session_id}}',                          1),
+    (v_folder_id, 'Get session summary',      'GET',  '/api/sessions/{{session_id}}/summary',                  2),
+    (v_folder_id, 'Most recent by nickname',  'GET',  '/api/sessions/most-recent-by-nickname/{{nickname}}',    3),
+    (v_folder_id, 'Trigger session sync',     'POST', '/api/sessions/sync',                                    4);
+
+  INSERT INTO kapi.requests (
+    folder_id, name, method, path, query_params,
+    pre_script_content, test_script_content, order_index
+  ) VALUES (
+    v_folder_id,
+    'Backfill daily usage (bounded)',
+    'POST',
+    '/api/sessions/sync',
+    '[{"key":"force","value":"true","enabled":true},{"key":"assistant","value":"claude-code","enabled":true}]'::jsonb,
+    E'const rawDays = Number(env.usage_backfill_days);\nconst days = Number.isInteger(rawDays) && rawDays >= 1 ? rawDays : 30;\nconst since = new Date(Date.now() - days * 86400000).toISOString();\nconst separator = khef.request.url.includes("?") ? "&" : "?";\nkhef.request.url += separator + "modified_since=" + encodeURIComponent(since);\nkhef.log("Backfill cutoff", since, "(" + days + " days)");',
+    E'const result = JSON.parse(khef.response.body);\nkhef.expect(khef.response.status === 200, "sync returned HTTP 200");\nkhef.expect(result.errors === 0, "sync completed without file errors");',
+    5
+  );
+
+  INSERT INTO kapi.requests (
+    folder_id, name, method, path, query_params,
+    pre_script_content, test_script_content, order_index
+  ) VALUES (
+    v_folder_id,
+    'Backfill Codex daily usage (bounded)',
+    'POST',
+    '/api/sessions/sync',
+    '[{"key":"force","value":"true","enabled":true},{"key":"assistant","value":"codex-cli","enabled":true}]'::jsonb,
+    E'const rawDays = Number(env.usage_backfill_days);\nconst days = Number.isInteger(rawDays) && rawDays >= 1 ? rawDays : 30;\nconst since = new Date(Date.now() - days * 86400000).toISOString();\nconst separator = khef.request.url.includes("?") ? "&" : "?";\nkhef.request.url += separator + "modified_since=" + encodeURIComponent(since);\nkhef.log("Backfill cutoff", since, "(" + days + " days)");',
+    E'const result = JSON.parse(khef.response.body);\nkhef.expect(khef.response.status === 200, "sync returned HTTP 200");\nkhef.expect(result.errors === 0, "sync completed without file errors");',
+    6
+  );
 END $seed$;
 
 -- ---------- Kdag ------------------------------------------------------------

@@ -46,6 +46,16 @@ export interface Notification {
    *  Producers can use this as an anchor (e.g. RSS at dismiss time) to decide
    *  whether to escalate. */
   dismissed_meta?: Record<string, unknown>;
+  /** The `alert_key` this notification was last raised with, when the producer
+   *  supplied one. Compared against the incoming key to decide whether a
+   *  re-raise is a genuinely new alert condition. */
+  alert_key?: string;
+  /** Timestamp of the last raise that actually emitted a `'raised'` /
+   *  `'resurfaced'` delta — i.e. the last time the user could have been
+   *  notified. Unlike `updated_at`, a suppressed re-raise leaves this alone,
+   *  which makes the notify decision observable without watching the event
+   *  bus. */
+  notified_at?: string;
 }
 
 export interface RaiseInput {
@@ -56,6 +66,24 @@ export interface RaiseInput {
   body?: string;
   dismissible?: boolean;
   meta?: Record<string, unknown>;
+  /** Identity of the *alert condition*, distinct from the notification's `id`.
+   *
+   *  Producers that poll (watchers) re-raise the same notification on every
+   *  tick. Deciding "did anything meaningful change?" by diffing the rendered
+   *  title is a trap: a title carrying a live metric ("iTerm is using 8.31 GB",
+   *  "context at 66%") changes on almost every tick, emits a `'raised'` delta,
+   *  and re-toasts — including an OS notification — a notification the user
+   *  already dismissed. That bug shipped twice, in two separate watchers.
+   *
+   *  Set `alert_key` to something that changes only when the user should be
+   *  told again — a tier threshold, a status, a cycle id. When present it is
+   *  the sole basis for the change decision and the title is ignored, so the
+   *  title is free to carry whatever live numbers read best.
+   *
+   *  When omitted, the legacy title/body/severity diff applies, but a raise
+   *  that would re-surface a *dismissed* notification is suppressed and logged
+   *  — silence is the safe default for a notification the user dismissed. */
+  alert_key?: string;
   /** When true on a re-raise of an existing id: clears `dismissed`, bumps
    *  `revision`, and always emits a `'resurfaced'` SSE event even if visible
    *  fields are unchanged. The UI uses the `resurfaced` reason to prune its
@@ -95,25 +123,59 @@ export function raiseNotification(input: RaiseInput): Notification {
     // Drop the dismissed_meta anchor on resurface — the previous dismissal
     // is no longer the relevant state.
     dismissed_meta: isResurface ? undefined : existing?.dismissed_meta,
+    alert_key: input.alert_key,
+    notified_at: existing?.notified_at,
   };
+
+  const emit = (reason: 'raised' | 'resurfaced'): Notification => {
+    next.notified_at = now;
+    store.set(input.id, next);
+    notifyChange(reason, next.id, next.revision);
+    return next;
+  };
+
   store.set(input.id, next);
 
   if (isResurface) {
     // Always emit on resurface so the UI can prune its toast-seen cache for
     // this id even when nothing visible changed.
-    notifyChange('resurfaced', next.id, next.revision);
-  } else if (
-    !existing ||
+    return emit('resurfaced');
+  }
+
+  if (!existing) {
+    return emit('raised');
+  }
+
+  // A producer that supplies alert_key has told us exactly what constitutes a
+  // new alert condition, so the rendered title is irrelevant to the decision.
+  if (input.alert_key !== undefined) {
+    if (existing.alert_key !== input.alert_key) {
+      return emit('raised');
+    }
+    return next;
+  }
+
+  // Legacy path: diff the visible fields. This is where a title carrying a
+  // live metric silently turns into a notification storm, so refuse to
+  // re-surface a dismissed notification through it — a producer that means to
+  // do that must pass `resurface: true` deliberately.
+  const visiblyChanged =
     existing.title !== next.title ||
     existing.body !== next.body ||
     existing.severity !== next.severity ||
-    existing.dismissed !== next.dismissed
-  ) {
-    // Only emit on plain re-raise when something visible changed — identical
-    // re-raises would otherwise spam the bus.
-    notifyChange('raised', next.id, next.revision);
+    existing.dismissed !== next.dismissed;
+
+  if (!visiblyChanged) return next;
+
+  if (next.dismissed) {
+    log.debug(
+      { id: next.id, kind: next.kind },
+      'suppressed re-raise of a dismissed notification (no alert_key; pass resurface:true to force)'
+    );
+    return next;
   }
-  return next;
+
+  return emit('raised');
 }
 
 export function clearNotification(id: string): boolean {

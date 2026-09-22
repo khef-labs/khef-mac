@@ -494,6 +494,30 @@ test.describe('Memory Details Page', () => {
     await expectNoVisibleErrors(page)
   })
 
+  test('should clone a memory from the content toolbar while metadata is being edited', async ({ page }) => {
+    await page.locator('button[title="Edit metadata"]').click()
+
+    const cloneButton = page.getByRole('button', { name: 'Clone memory' })
+    await cloneButton.scrollIntoViewIfNeeded()
+    await expect(cloneButton).toBeVisible({ timeout: 10000 })
+    await cloneButton.click()
+
+    const cloneDialog = page.getByRole('dialog', { name: 'Clone Memory' })
+    await expect(cloneDialog).toBeVisible()
+    await expect(cloneDialog.locator('[data-testid="clone-memory--project-select"]')).toHaveValue(testProjectId)
+
+    await Promise.all([
+      page.waitForURL((url) =>
+        url.pathname.startsWith('/memories/') && !url.pathname.endsWith(testMemoryId)
+      ),
+      cloneDialog.getByRole('button', { name: 'Clone', exact: true }).click(),
+    ])
+
+    await expect(page.locator('h1').first()).toHaveText(`${TEST_MEMORY_TITLE} (copy)`)
+    await expect(page.locator('[data-testid="memory-page--content"]')).toContainText(TEST_MEMORY_CONTENT)
+    await expectNoVisibleErrors(page)
+  })
+
   test('should show edit button for metadata section', async ({ page }) => {
     const editButton = page.locator('button[title="Edit metadata"]')
     await expect(editButton).toBeVisible({ timeout: 10000 })

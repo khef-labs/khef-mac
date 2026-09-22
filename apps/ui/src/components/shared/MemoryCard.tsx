@@ -1,6 +1,7 @@
 import { Pin, ExternalLink } from 'lucide-preact'
 import type { Memory } from '../../types'
 import { TypeBadge, StatusBadge, TagBadge } from '../ui'
+import { CONDENSE_THRESHOLD, formatSize } from '../../lib/memorySize'
 import styles from './MemoryCard.module.css'
 
 interface MemoryCardProps {
@@ -34,6 +35,24 @@ export function MemoryCard({ memory, onClick, onContextMenu }: MemoryCardProps) 
         <TypeBadge type={memory.type} parentType={memory.parent_type} />
         <StatusBadge status={memory.status} />
         {memory.is_seeded && <span class={styles.seedBadge} title="Seeded from disk" data-testid={`memory-card--seed-badge--${memory.id}`}>Seed</span>}
+        {memory.synced_claude && (
+          <span
+            class={styles.claudeBadge}
+            title="Auto-imported into Claude's CLAUDE.md context"
+            data-testid={`memory-card--claude-badge--${memory.id}`}
+          >
+            Claude
+          </span>
+        )}
+        {memory.synced_codex && (
+          <span
+            class={styles.codexBadge}
+            title="Auto-imported into Codex's AGENTS.md context"
+            data-testid={`memory-card--codex-badge--${memory.id}`}
+          >
+            Codex
+          </span>
+        )}
         {memory.is_pinned && <Pin size={12} class={styles.pinIcon} />}
         <button
           class={styles.openButton}
@@ -54,6 +73,17 @@ export function MemoryCard({ memory, onClick, onContextMenu }: MemoryCardProps) 
       {excerpt && <p class={styles.excerpt}>{excerpt}</p>}
 
       <div class={styles.footer}>
+        {memory.content_length !== undefined && memory.content_length > 0 && (
+          <span
+            class={memory.content_length >= CONDENSE_THRESHOLD ? styles.sizeLarge : styles.size}
+            title={`${memory.content_length.toLocaleString()} characters${
+              memory.content_length >= CONDENSE_THRESHOLD ? ' — large enough to condense' : ''
+            }`}
+            data-testid={`memory-card--size--${memory.id}`}
+          >
+            {formatSize(memory.content_length)}
+          </span>
+        )}
         {memory.tags?.slice(0, 3).map((tag) => (
           <TagBadge key={tag.id} name={tag.name} />
         ))}

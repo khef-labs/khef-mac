@@ -32,7 +32,7 @@ describe('processTriggers — notification (advisory) action', () => {
     const fileUuid = crypto.randomUUID();
     sessionUuids.push(fileUuid);
     const res = await client.query<{ id: string }>(
-      `INSERT INTO sessions (session_id, assistant_id, file_path, status, context_window_tokens, nickname)
+      `INSERT INTO sessions (id, assistant_id, file_path, status, context_window_tokens, nickname)
        VALUES ($1, $2, $3, 'active', $4, $5) RETURNING id`,
       [fileUuid, assistantId, `/tmp/test-advisory-${label}-${fileUuid}.jsonl`, contextTokens, label]
     );
@@ -56,11 +56,38 @@ describe('processTriggers — notification (advisory) action', () => {
     return row.rows[0].id;
   }
 
-  async function addCompaction(sessionDbId: string, chunkIndex: number): Promise<void> {
+  /** Land a current summary covering `chunkCount` chunks. */
+  async function setCurrentSummary(sessionDbId: string, chunkCount: number): Promise<void> {
+    const job = await client.query<{ id: string }>(
+      `INSERT INTO kdag.jobs (job_type_id, assistant_id, requested_by) VALUES ($1, $2, 'test') RETURNING id`,
+      [jobTypeId, assistantId]
+    );
+    const run = await client.query<{ id: string }>(
+      `INSERT INTO kdag.job_runs (job_id, status, model) VALUES ($1, 'completed', 'test-model') RETURNING id`,
+      [job.rows[0].id]
+    );
+    const snap = await client.query<{ id: string }>(
+      `INSERT INTO session_summary_snapshots (session_id, job_run_id, content, chunk_count)
+       VALUES ($1, $2, 'summary', $3) RETURNING id`,
+      [sessionDbId, run.rows[0].id, chunkCount]
+    );
     await client.query(
-      `INSERT INTO session_compactions (session_id, chunk_index, kind, content, event_at)
-       VALUES ($1, $2, 'continuation', 'continued compaction marker', NOW())`,
-      [sessionDbId, chunkIndex]
+      `INSERT INTO session_summaries (session_id, current_snapshot_id, updated_at)
+       VALUES ($1, $2, NOW())
+       ON CONFLICT (session_id) DO UPDATE SET current_snapshot_id = EXCLUDED.current_snapshot_id`,
+      [sessionDbId, snap.rows[0].id]
+    );
+  }
+
+  /** Record a /compact. `agoMs` backdates both event_at and created_at — the
+   *  recent-compaction suppression silences the advisory for a /compact that
+   *  just landed, so a test about the NEXT cycle must age it past that window. */
+  async function addCompaction(sessionDbId: string, chunkIndex: number, agoMs = 0): Promise<void> {
+    const at = new Date(Date.now() - agoMs).toISOString();
+    await client.query(
+      `INSERT INTO session_compactions (session_id, chunk_index, kind, content, event_at, created_at)
+       VALUES ($1, $2, 'continuation', 'continued compaction marker', $3::timestamptz, $3::timestamptz)`,
+      [sessionDbId, chunkIndex, at]
     );
   }
 
@@ -88,7 +115,7 @@ describe('processTriggers — notification (advisory) action', () => {
       await client.query('DELETE FROM kdag.triggers WHERE id = ANY($1::uuid[])', [triggerIds]);
     }
     if (sessionUuids.length > 0) {
-      await client.query('DELETE FROM sessions WHERE session_id = ANY($1::varchar[])', [sessionUuids]);
+      await client.query('DELETE FROM sessions WHERE id = ANY($1::varchar[])', [sessionUuids]);
     }
     await client.end();
   });
@@ -128,7 +155,11 @@ describe('processTriggers — notification (advisory) action', () => {
     expect(notif).toBeDefined();
     expect(notif!.kind).toBe('session.context.advisory');
     expect(notif!.severity).toBe('warning');
-    expect(notif!.meta?.session_db_id).toBe(dbId);
+    expect(notif!.meta?.session_id).toBe(dbId);
+    // The retired twins must not come back on the real notification the producer emits --
+    // asserting the canonical field alone would not catch a regression that re-adds them.
+    expect(notif!.meta).not.toHaveProperty('session_db_id');
+    expect(notif!.meta).not.toHaveProperty('session_file_uuid');
   });
 
   it('does not re-notify within the same cycle (dedupe)', async () => {
@@ -152,8 +183,10 @@ describe('processTriggers — notification (advisory) action', () => {
 
     await processTriggers(); // first crossing → compaction:none
 
-    // A /compact lands → cycle identity changes → fresh advisory.
-    await addCompaction(dbId, 12);
+    // A /compact landed and the session has since climbed back to 700k. Aged
+    // past the recent-compaction suppression window — a just-landed /compact is
+    // deliberately silent (advising a compact the user just did was the bug).
+    await addCompaction(dbId, 12, 7200_000);
     await processTriggers();
 
     const fires = await fireRowsFor(triggerId);
@@ -164,5 +197,21 @@ describe('processTriggers — notification (advisory) action', () => {
     expect(keys.some(k => k.includes(':compaction:none:'))).toBe(true);
     expect(keys.some(k => k.includes(':compaction:12:'))).toBe(true);
     for (const f of fires) raisedNotificationIds.push(`trigger:${triggerId}:${f.dedupe_key}`);
+  });
+
+  it('does not advise right after a /compact — the post-compact false alarm', async () => {
+    // The reported bug end to end: the advisory arrived while catching up after
+    // /compact, telling the user to summarize before a compact they had just
+    // done. A compaction inside the suppression window must produce no fire.
+    const { dbId, fileUuid } = await newSession('just-compacted', 700000);
+    const triggerId = await createAdvisoryTrigger(fileUuid);
+    await client.query(`UPDATE kdag.triggers SET enabled = true WHERE id = $1`, [triggerId]);
+
+    await setCurrentSummary(dbId, 40);
+    await addCompaction(dbId, 40); // just now
+    await processTriggers();
+
+    const fires = await fireRowsFor(triggerId);
+    expect(fires).toHaveLength(0);
   });
 });

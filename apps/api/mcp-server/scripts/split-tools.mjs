@@ -54,7 +54,7 @@ const MODULES = {
     "list_session_projects", "list_sessions", "read_session", "delete_session",
     "bulk_delete_sessions", "sync_session_embeddings", "get_session_embedding_status",
     "search_sessions", "list_synced_sessions", "get_synced_session",
-    "trigger_session_sync", "get_session_by_id",
+    "trigger_session_sync", "get_session_by_id", "get_session_chunk_by_id",
   ],
   plans: ["get_plan_by_id", "get_plan_by_name"],
   sections: ["get_memory_outline", "get_memory_section", "update_memory_section"],

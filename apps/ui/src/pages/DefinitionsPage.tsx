@@ -243,7 +243,7 @@ export function DefinitionsPage() {
       const data = await listJobDefinitions({
         sort: 'name',
         order: 'asc',
-        limit: 200,
+        limit: 500,
         offset: 0,
       })
       setAllDefinitions(data.definitions)

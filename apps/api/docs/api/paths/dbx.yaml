@@ -1263,7 +1263,7 @@ components:
           type: array
           nullable: true
           items: { type: string }
-          description: For `value_type: enum`, the allowed values.
+          description: "For `value_type: enum`, the allowed values."
         sort_order: { type: integer }
     DbxSavedQuery:
       type: object
@@ -1293,7 +1293,7 @@ components:
       properties:
         connection_id: { type: string, format: uuid, nullable: true }
         name: { type: string }
-        handle: { type: string, description: Kebab-case (`^[a-z0-9]+(?:-[a-z0-9]+)*$`). }
+        handle: { type: string, description: "Kebab-case (`^[a-z0-9]+(?:-[a-z0-9]+)*$`)." }
         description: { type: string }
         sql: { type: string }
         schema_scope: { type: string }

@@ -86,7 +86,10 @@ export function JobsPage() {
 
   // Load definitions for filter dropdown
   useEffect(() => {
-    listJobDefinitions({ sort: 'name', order: 'asc' })
+    // Ask for the route ceiling, not a page. Without an explicit limit the
+    // route defaults to 20, which silently hides definitions past the 20th by
+    // name — they become unfilterable even though jobs for them exist.
+    listJobDefinitions({ sort: 'name', order: 'asc', limit: 500 })
       .then((data) => setDefinitions(data.definitions))
       .catch(() => {})
   }, [])

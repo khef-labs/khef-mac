@@ -123,7 +123,7 @@ export const tools: Tool[] = [
   {
   name: "query_test_db",
   description:
-    "Run a read-only SQL query against the test database (khef_test on port 5433, tmpfs/ephemeral). Pass `schema` to switch search_path to kvec or kdag (default public). Use this whenever you need to inspect test-DB state instead of `docker exec psql`. Only SELECT/WITH/EXPLAIN allowed.",
+    "Run a read-only SQL query against the test database (khef_test on port 5435, tmpfs/ephemeral). Pass `schema` to switch search_path to kvec or kdag (default public). Use this whenever you need to inspect test-DB state instead of `docker exec psql`. Only SELECT/WITH/EXPLAIN allowed.",
   inputSchema: {
     type: "object",
     properties: {
@@ -153,7 +153,7 @@ export const tools: Tool[] = [
   {
   name: "list_test_tables",
   description:
-    "List tables and views in the test database (port 5433) with estimated row counts. Same shape as list_tables but targets the test DB.",
+    "List tables and views in the test database (port 5435) with estimated row counts. Same shape as list_tables but targets the test DB.",
   inputSchema: {
     type: "object",
     properties: {
@@ -169,7 +169,7 @@ export const tools: Tool[] = [
   {
   name: "describe_test_table",
   description:
-    "Get column / constraint / index info for a table in the test database (port 5433). Same shape as describe_table but targets the test DB.",
+    "Get column / constraint / index info for a table in the test database (port 5435). Same shape as describe_table but targets the test DB.",
   inputSchema: {
     type: "object",
     properties: {

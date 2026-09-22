@@ -49,14 +49,14 @@ export function ProjectSessionTranscriptsPage({ projectId }: Props) {
   const [debouncedQuery, setDebouncedQuery] = useState('')
   const searchInputRef = useRef<HTMLInputElement>(null)
   const [activeSessions, setActiveSessions] = useState<ActiveSession[]>([])
-  const activeSessionIds = new Set(activeSessions.map(s => s.session_id))
+  const activeSessionIds = new Set(activeSessions.map(s => s.id))
   const [deleteTarget, setDeleteTarget] = useState<SyncedSession | null>(null)
   const [contextMenu, setContextMenu] = useState<{ sessionId: string; position: { x: number; y: number } } | null>(null)
 
   const handleDelete = async () => {
     if (!deleteTarget) return
     try {
-      await bulkDeleteSessions('claude-code', { sessionIds: [deleteTarget.session_id] })
+      await bulkDeleteSessions('claude-code', { sessionIds: [deleteTarget.id] })
       setDeleteTarget(null)
       // Reload sessions
       setIsLoading(true)
@@ -184,10 +184,10 @@ export function ProjectSessionTranscriptsPage({ projectId }: Props) {
                 : `/projects/${projectId}/sessions/files`
               return (
                 <Link
-                  key={session.session_id}
+                  key={session.id}
                   href={href}
                   class={styles.activeItem}
-                  onContextMenu={(e: MouseEvent) => handleContextMenu(e, session.session_id)}
+                  onContextMenu={(e: MouseEvent) => handleContextMenu(e, session.id)}
                 >
                   <span class={styles.statusDot} />
                   <span class={styles.activeItemLabel}>
@@ -264,10 +264,10 @@ export function ProjectSessionTranscriptsPage({ projectId }: Props) {
                 class={clsx(cardStyles.card, cardStyles.interactive, styles.sessionCard)}
                 data-testid={`session-card--${session.id}`}
                 onClick={() => handleSessionClick(session)}
-                onContextMenu={(e: MouseEvent) => handleContextMenu(e, session.session_id)}
+                onContextMenu={(e: MouseEvent) => handleContextMenu(e, session.id)}
               >
                 <div class={styles.sessionTitle}>
-                  {activeSessionIds.has(session.session_id) && (
+                  {activeSessionIds.has(session.id) && (
                     <span class={styles.statusDot} title="Active session" />
                   )}
                   {session.assistant && (
@@ -277,7 +277,7 @@ export function ProjectSessionTranscriptsPage({ projectId }: Props) {
                       size="sm"
                     />
                   )}
-                  {session.nickname || session.session_id}
+                  {session.nickname || session.id}
                 </div>
                 {session.summary && (
                   <div class={styles.sessionSummary}>{session.summary}</div>

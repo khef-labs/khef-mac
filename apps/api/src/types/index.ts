@@ -87,9 +87,10 @@ export interface CreateProjectInput {
   path?: string;
 }
 
-// For PATCH - partial updates (all optional, excludes immutable handle)
+// For PATCH - partial updates (all optional)
 export interface UpdateProjectInput {
   name?: string;
+  handle?: string;
   display_name?: string;
   description?: string;
   path?: string;
@@ -108,6 +109,7 @@ export interface CreateMemoryInput {
   title: string;
   content: string;
   type: MemoryType;
+  parent_type?: string;
   tags?: string[];
   metadata?: Record<string, string>;
 }
@@ -251,6 +253,7 @@ export type SearchMode = 'all' | 'content' | 'tags';
 export interface MemorySearchParams {
   type?: string;
   tag?: string;
+  external_url?: string;
   status?: string;
   q?: string;
   search_mode?: SearchMode;
@@ -280,6 +283,14 @@ export interface CompactMemory {
   parent_type_id?: string;
   status: string;
   tags: TagRef[];
+  is_pinned?: boolean;
+  is_seeded?: boolean;
+  /** True when this memory is auto-imported into Claude's CLAUDE.md chain. */
+  synced_claude?: boolean;
+  /** True when this memory is auto-imported into Codex's AGENTS.md. */
+  synced_codex?: boolean;
+  /** Full content length in characters (compact responses ship only an excerpt). */
+  content_length?: number;
   updated_at: Date;
   content_excerpt: string;
   score?: number;

@@ -151,6 +151,18 @@ Then any other request in the collection uses `{{access_token}}` in a header, pa
   - `fetch(url, { method, headers, body })` — host-bridged undici call returning a Response-lite `{ ok, status, headers, text(), json() }`. Useful for OAuth client_credentials prefetches before the main request. No redirect following; 15 s timeout; counts against the 5 s script wall-clock.
 - **UI**: the same resources are editable at `/kapi` (or `/kapi/<collection-handle>` for direct linking) — mention the link after creating things so the user can keep iterating visually. The collection dropdown sits at the top of the sidebar; its gear button opens the Collections modal for create/rename/delete. The Env dropdown beneath it has its own gear button for the Environments & variables modal.
 
+## Writing Playwright specs against the kapi UI
+
+Three traps cost real debugging time; the existing specs (`apps/ui/tests/kapi-env-refresh.spec.ts`, `kapi-response-tabs.spec.ts`) show the working patterns.
+
+- **`networkidle` never settles on `/kapi`.** The app holds a persistent event stream open, so `page.waitForLoadState('networkidle')` burns the full timeout even though the page rendered immediately. Use `domcontentloaded` and then wait on a seeded row.
+- **Locate requests through the tree filter, not by clicking folders.** Only one folder auto-expands, folder headers *toggle*, and expansion state persists in `khef-state` across page loads — so a blind "expand if hidden" click can collapse an already-open folder, and a `count()` check that runs before the tree renders will do exactly that. Fill `[data-testid="kapi--tree-filter"]` with the request name instead; it surfaces matching rows regardless of folder state.
+- **Don't derive a target host by stripping `/api` from `resolveApiBase()`.** It commonly returns the UI proxy (`localhost:5175/api`), whose own `/health` is a 2-byte `ok` rather than JSON — a post script doing `JSON.parse` on that dies with a confusing script error. Point requests at a real JSON endpoint under the resolved base (e.g. `/stats`).
+
+Seed each spec's own collection, folder, environment, and requests over the API in `beforeAll`, and delete the collection in `afterAll` — deleting the collection cascades to everything under it.
+
+To exercise a **transport error** (no response, no headers, post/test scripts skipped), point a folder's `base_url` at `http://127.0.0.1:1`. Note `folder_id` is not patchable on a request, so create the request directly in the folder you want it in.
+
 ## Anti-patterns
 
 - Don't create a new collection per request — group by API or organization (e.g. one collection per service or vendor).

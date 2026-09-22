@@ -405,7 +405,10 @@ export function getTools(): Tool[] {
     {
     name: "search_memories",
     description:
-      "Search and filter memories. Supports full-text search (mode=keyword, default) or semantic/vector search (mode=semantic). Filtering by type/tag/status and pagination. If project_id is omitted, searches across all projects.",
+      "Search and filter memories. mode=keyword (default) is PostgreSQL full-text; mode=semantic is vector similarity; mode=hybrid fuses both and recovers memories whose wording differs from the query. All three honor every filter (type/tag/status/handle/name/pinned) and take the same limit/offset, with stable ordering across pages. Counts differ: keyword reports an exact corpus count, while semantic and hybrid report the deduplicated union inside a bounded candidate window, which may be a lower bound. If project_id is omitted, searches across all projects. " +
+      "Keyword search matches handle, title, content, chunks, and tags. Passing an exact handle or UUID returns that memory first — it is a deterministic lookup ordered ahead of text relevance, so use the handle when you know it. " +
+      "Results are weighted by authority: memories with search_priority=canonical rank higher; search_priority=bookkeeping (e.g. commit-attribution logs) and closed statuses (done/completed/archived/deprecated/superseded/canceled) rank lower; context, pattern, commands, and assistant-rule are promoted as evergreen documentation. Demoted memories stay findable, and an exact handle still returns them first. " +
+      "If nothing matches, a fallback retries with per-token prefix matching under the same filters, so a partial or hyphenated query still recovers results.",
     inputSchema: {
       type: "object",
       properties: {
@@ -419,8 +422,8 @@ export function getTools(): Tool[] {
         },
         mode: {
           type: "string",
-          enum: ["keyword", "semantic"],
-          description: "Search mode: 'keyword' (default, PostgreSQL full-text) or 'semantic' (vector similarity)",
+          enum: ["keyword", "semantic", "hybrid"],
+          description: "Retrieval strategy: 'keyword' (default, PostgreSQL full-text), 'semantic' (vector similarity), or 'hybrid' (both, fused by reciprocal rank). 'semantic' and 'hybrid' require q. Prefer 'hybrid' when a keyword search returns too little — it finds documents that describe the concept in different words, while still ranking exact handle matches first.",
         },
         project_handle: {
           type: "string",
@@ -586,6 +589,10 @@ export function getTools(): Tool[] {
           description: "Memory content (auto-chunked if >2000 chars). For type='video': first line must be a video URL. Use external URLs directly (e.g. 'https://youtube.com/...'). For local files, use a stub URL (e.g. 'pending-upload') and tell the user to upload via the upload button on the memory page. Remaining lines are markdown notes below the player. Example: 'https://example.com/talk.mp4\\n\\n## Notes\\n- Key point at 2:30'. For type='diagram': Mermaid/D2/PlantUML source. For type='csv': raw CSV data.",
         },
         type: typeEnum("Type of memory. 'video' renders an inline player (content = URL on first line)."),
+        parent_type: {
+          type: "string",
+          description: "Parent type when creating a subtype (for example, parent_type='google-doc' with type='reference'). Omit to select the standalone type when one exists.",
+        },
         tags: {
           type: "array",
           items: { type: "string" },
@@ -631,6 +638,10 @@ export function getTools(): Tool[] {
           description: "New content",
         },
         type: typeEnum("New type"),
+        parent_type: {
+          type: "string",
+          description: "Parent type when changing to a subtype. Omit to select the standalone type when one exists.",
+        },
         tags: {
           type: "array",
           items: { type: "string" },
@@ -661,37 +672,36 @@ export async function handleTool(
       const fmt = (args.format as string) || "text";
       const mode = (args.mode as string) || 'keyword';
 
-      let result;
-      if (mode === 'semantic') {
-        // Semantic search via vector embeddings
-        if (!args.q) {
-          throw new Error('q (query) is required for semantic search');
-        }
-        result = await client.semanticSearch({
-          q: args.q as string,
-          project_id: args.project_id as string | undefined,
-          type: args.type as string | undefined,
-          limit: args.limit as number | undefined,
-          compact: args.compact !== undefined ? args.compact as boolean : true,
-        });
-      } else {
-        // Keyword search via PostgreSQL full-text
-        result = await client.searchMemories(args.project_id as string | undefined, {
-          q: args.q as string | undefined,
-          search_mode: 'all',
-          type: args.type as string | undefined,
-          tag: args.tag as string | undefined,
-          status: args.status as string | undefined,
-          project_handle: args.project_handle as string | undefined,
-          project_name: args.project_name as string | undefined,
-          handle: args.handle as string | undefined,
-          name: args.name as string | undefined,
-          limit: args.limit as number | undefined,
-          offset: args.offset as number | undefined,
-          compact: args.compact !== undefined ? args.compact as boolean : true,
-          pinned: args.pinned as boolean | undefined,
-        });
+      if ((mode === 'semantic' || mode === 'hybrid') && !args.q) {
+        throw new Error(`q (query) is required for mode '${mode}'`);
       }
+
+      // All three modes go through the memory search routes.
+      //
+      // `semantic` previously called /api/vector/search directly, which accepts
+      // only project and type — so a semantic search silently ignored tag,
+      // status, handle, name, and pinned, and could not paginate. Routing every
+      // mode through the same endpoint means one filter contract and one
+      // ranking, rather than a second implementation that drifts.
+      const result = await client.searchMemories(args.project_id as string | undefined, {
+        q: args.q as string | undefined,
+        mode: mode as 'keyword' | 'semantic' | 'hybrid',
+        // search_mode selects which FIELDS the lexical strategy searches and is
+        // orthogonal to mode. 'tags' is rejected by the API for semantic
+        // strategies, so it is only meaningful in keyword mode.
+        search_mode: 'all',
+        type: args.type as string | undefined,
+        tag: args.tag as string | undefined,
+        status: args.status as string | undefined,
+        project_handle: args.project_handle as string | undefined,
+        project_name: args.project_name as string | undefined,
+        handle: args.handle as string | undefined,
+        name: args.name as string | undefined,
+        limit: args.limit as number | undefined,
+        offset: args.offset as number | undefined,
+        compact: args.compact !== undefined ? args.compact as boolean : true,
+        pinned: args.pinned as boolean | undefined,
+      });
 
       return {
         content: [
@@ -760,6 +770,7 @@ export async function handleTool(
       const title = args.title as string;
       const content = args.content as string;
       const type = args.type as string;
+      const parentType = args.parent_type as string | undefined;
       const rawTags = sanitizeTags(args.tags);
       const tags = rawTags.length > 0 ? rawTags : undefined;
 
@@ -776,7 +787,7 @@ export async function handleTool(
       }
 
       const metadata = normalizeCreateMemoryMetadata(args.metadata as Record<string, string> | undefined);
-      const result = await client.createMemory(projectId, handle, title, content, type, tags, metadata);
+      const result = await client.createMemory(projectId, handle, title, content, type, tags, metadata, parentType);
       return {
         content: [
           {
@@ -797,6 +808,7 @@ export async function handleTool(
           title: args.title as string | undefined,
           content: args.content as string | undefined,
           type: args.type as string | undefined,
+          parent_type: args.parent_type as string | undefined,
           tags: sanitizedTags,
           metadata,
         },

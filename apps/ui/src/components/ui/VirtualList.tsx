@@ -3,7 +3,8 @@ import type { ComponentChildren } from 'preact'
 
 interface VirtualRowProps {
   index: number
-  onMeasure: (index: number, height: number) => void
+  itemKey: string | number
+  onMeasure: (itemKey: string | number, height: number) => void
   children: ComponentChildren
 }
 
@@ -12,7 +13,10 @@ export interface VirtualListProps<T> {
   /** Scroll container ref. If the element isn't scrollable, walks up to find the nearest scrollable ancestor. */
   containerRef: { current: HTMLElement | null }
   estimateHeight: number
+  /** Stable identity for the whole list (for example, the session id and view mode). */
   identity: unknown
+  /** Stable identity for a row so measurements survive polling and reordering. */
+  getItemKey?: (item: T, index: number) => string | number
   overscan?: number
   renderItem: (item: T, index: number) => ComponentChildren
 }
@@ -27,20 +31,20 @@ function findScrollParent(el: HTMLElement | null): HTMLElement | null {
   return document.documentElement
 }
 
-function VirtualRow({ index, onMeasure, children }: VirtualRowProps) {
+function VirtualRow({ index, itemKey, onMeasure, children }: VirtualRowProps) {
   const rowRef = useRef<HTMLDivElement>(null)
 
   useLayoutEffect(() => {
     const node = rowRef.current
     if (!node) return
 
-    const measure = () => onMeasure(index, node.offsetHeight)
+    const measure = () => onMeasure(itemKey, node.offsetHeight)
     measure()
 
     const observer = new ResizeObserver(measure)
     observer.observe(node)
     return () => observer.disconnect()
-  }, [index, onMeasure, children])
+  }, [index, itemKey, onMeasure, children])
 
   return <div ref={rowRef}>{children}</div>
 }
@@ -50,6 +54,7 @@ export function VirtualList<T>({
   containerRef,
   estimateHeight,
   identity,
+  getItemKey,
   overscan = 6,
   renderItem,
 }: VirtualListProps<T>) {
@@ -57,7 +62,7 @@ export function VirtualList<T>({
   const [viewportHeight, setViewportHeight] = useState(0)
   const [listOffset, setListOffset] = useState(0)
   const [sizeVersion, setSizeVersion] = useState(0)
-  const sizesRef = useRef<Map<number, number>>(new Map())
+  const sizesRef = useRef<Map<string | number, number>>(new Map())
   const scrollParentRef = useRef<HTMLElement | null>(null)
   const sentinelRef = useRef<HTMLDivElement>(null)
 
@@ -109,15 +114,19 @@ export function VirtualList<T>({
     return () => observer.disconnect()
   }, [identity])
 
-  const getSize = useCallback((index: number) => {
-    return sizesRef.current.get(index) ?? estimateHeight
-  }, [estimateHeight])
+  const getKey = useCallback((index: number) => {
+    return getItemKey?.(items[index], index) ?? index
+  }, [getItemKey, items])
 
-  const handleMeasure = useCallback((index: number, height: number) => {
+  const getSize = useCallback((index: number) => {
+    return sizesRef.current.get(getKey(index)) ?? estimateHeight
+  }, [estimateHeight, getKey])
+
+  const handleMeasure = useCallback((itemKey: string | number, height: number) => {
     if (!height) return
-    const prev = sizesRef.current.get(index)
+    const prev = sizesRef.current.get(itemKey)
     if (prev === height) return
-    sizesRef.current.set(index, height)
+    sizesRef.current.set(itemKey, height)
     setSizeVersion(v => v + 1)
   }, [])
 
@@ -171,8 +180,9 @@ export function VirtualList<T>({
       {windowed.topSpacer > 0 && <div style={{ height: `${windowed.topSpacer}px` }} />}
       {items.slice(windowed.start, windowed.end).map((item, visibleIdx) => {
         const index = windowed.start + visibleIdx
+        const itemKey = getKey(index)
         return (
-          <VirtualRow key={index} index={index} onMeasure={handleMeasure}>
+          <VirtualRow key={itemKey} index={index} itemKey={itemKey} onMeasure={handleMeasure}>
             {renderItem(item, index)}
           </VirtualRow>
         )

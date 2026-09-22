@@ -13,7 +13,74 @@ Create richly styled diagrams as khef `diagram`-type memories using Mermaid, D2,
 2. **Pick the best language** based on diagram type (see Language Selection below)
 3. **Apply domain-aware color grouping** -- group entities/nodes by domain and assign a consistent color palette
 4. **Wrap content in a code fence** -- `` ```mermaid ``, `` ```d2 ``, `` ```plantuml ``, or `` ```graphviz ``
-5. **Save as a `diagram`-type memory** with descriptive handle, title, and relevant tags
+5. **Verify it renders** -- POST to `/api/diagram/preview` (see Verifying a render below)
+6. **Save as a `diagram`-type memory** with descriptive handle, title, and relevant tags
+
+## Verifying a render
+
+Check the diagram compiles before saving it. One call, no browser:
+
+```bash
+curl -s -X POST http://localhost:3201/api/diagram/preview \
+  -H 'Content-Type: application/json' \
+  -d '{"type":"d2","content":"a -> b"}' | head -c 200
+```
+
+A `422` with `"Failed to render"` means it did not compile; the message names the line and column.
+
+### D2 architecture diagrams: switch the layout engine first
+
+D2's default layout engine (dagre) **crashes** on architecture diagrams once
+they have roughly 8 or more containers with edges crossing between them. The
+error names no diagram concept and looks like an internal bug:
+
+```
+failed to dagre layout: TypeError: Cannot convert undefined or null to object
+```
+
+It fails in under a second, so it reads like a syntax error and invites hunting
+for a bad line. There is no bad line. The graph is simply denser than dagre
+handles, and no amount of editing the nodes will fix it.
+
+**The fix is one line at the top of the diagram:**
+
+```
+vars: { d2-config: { layout-engine: elk } }
+```
+
+ELK renders the same graphs dagre crashes on, in about two seconds. Measured on
+this Kroki: 8 containers x 6 nodes with 48 cross-container edges crashes dagre
+and renders fine under ELK; so does 10 x 8.
+
+Reach for this the moment a container-heavy D2 diagram fails, before simplifying
+the diagram or removing lines. Adding it pre-emptively to any D2 architecture
+diagram is reasonable -- it costs nothing on small graphs.
+
+### Stop after two failed attempts
+
+This is a hard limit. Diagram syntax is a place where a plausible-looking fix
+often produces a new error, and it is easy to burn a long stretch of a session
+cycling through variations.
+
+1. **First failure** -- read the error, fix that specific thing, retry once.
+2. **Second failure** -- stop. Do not try a third variation of the same
+   approach.
+
+At the stop point, pick one:
+
+- **Switch the D2 layout engine to ELK** if you have not already, and the
+  failure mentions `dagre` (see above). This is the single most common cause of
+  a D2 architecture diagram that will not render.
+- **Switch to Mermaid.** It is the best-documented language here and handles
+  most diagram types. Rewriting in Mermaid beats a third D2 attempt.
+- **Simplify.** Drop styling, containers, and icons; get the plain structure
+  rendering first, then add styling back one layer at a time.
+- **Hand it back.** Save what you have with the error noted, or tell the user
+  what is failing. A described diagram is worth more than a long silent retry
+  loop.
+
+Never let a diagram consume more than a few minutes of a session. The diagram
+is rarely the task -- it illustrates the task.
 
 ## Language Selection
 
@@ -23,7 +90,7 @@ Create richly styled diagrams as khef `diagram`-type memories using Mermaid, D2,
 | Flowchart | **Mermaid** | `flowchart TD/LR` with subgraphs |
 | Sequence | **Mermaid** or **D2** | Mermaid for simple, D2 for nested |
 | State machine | **Mermaid** or **Graphviz** | Graphviz for complex multi-record states |
-| Architecture / component | **D2** | Nested containers with per-layer styling |
+| Architecture / component | **D2** | Nested containers with per-layer styling. Add `vars: { d2-config: { layout-engine: elk } }` -- the default engine crashes on dense container graphs. If it still fights back twice, switch to Mermaid `flowchart` with `subgraph`. |
 | Dependency graph | **Graphviz** | `digraph` with `subgraph cluster_*` grouping |
 | Class diagram | **Mermaid** | `classDiagram` with interfaces and relationships |
 | Activity / workflow | **PlantUML** | `skinparam` for global theming |
@@ -147,14 +214,17 @@ Follow these to avoid Kroki parse errors:
 - **Mermaid ERD classDef**: Place definitions after `erDiagram`, assignments after attribute blocks
 - **Mermaid XY charts**: Quote titles containing parentheses: `title "Response Time (ms)"`
 - **Mermaid reserved words**: `graph`, `subgraph`, `end`, `style`, `class`, `click` cannot be bare node IDs -- wrap in brackets: `endNode[end]`
-- **D2**: Always quote hex colors in `style.*` properties
+- **D2**: Always quote hex colors in `style.*` properties. Unquoted `style.fill: #dbeafe` fails with `missing value after colon` -- the `#` starts a comment.
+- **D2 reserved keywords**: these cannot be a bare node id -- `style`, `shape`, `label`, `icon`, `direction`, `near`, `link`, `class`, `classes`, `vars`, `layers`, `width`, `height`, `grid-rows`. Give the node a real id and put the word in the label (`styleNode: style`), or quote it (`"style" -> b`).
+- **D2 dagre layout crashes on dense container graphs** (~8+ containers with cross-container edges) with `failed to dagre layout: TypeError`. Add `vars: { d2-config: { layout-engine: elk } }` -- it is a layout limit, not a syntax error.
+- **D2 does not reject Mermaid syntax** -- it renders it as literal nodes. Pasting `flowchart TD` into a `d2` block produces a box labeled "flowchart TD" and disconnected nodes rather than an error. If a D2 diagram renders but looks wrong, check the fence language first.
 - **All languages**: Wrap content in a code fence matching the language
 
 ## Tips
 
 - Always group related entities by domain before assigning colors
 - For ERDs with many tables, keep entity attribute blocks concise -- 4-6 key columns, not every field
-- Test diagrams in the khef UI preview before finalizing
+- Verify with `/api/diagram/preview` before saving; the khef UI preview works too but the curl is faster
 - For large ERDs, set `svg-max-width: 1250` in frontmatter for better readability
 - When the user describes a system, infer logical domain groupings and suggest colors
 - Sequence diagrams generally do not need custom colors -- Mermaid themes handle them

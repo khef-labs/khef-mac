@@ -83,9 +83,21 @@ export interface Settings {
     watchEnabled: boolean
     tiers: Array<{ threshold: number; severity: 'info' | 'warning' | 'error' }>
   }
+  usage: {
+    dailyLimitUsd: number
+    warnPercent: number
+    timezone: string
+    bellEnabled: boolean
+    codex: {
+      dailyLimitUsd: number
+      dailyWarnPercent: number
+      quotaWarnPercent: number
+      bellEnabled: boolean
+    }
+  }
   /** Notification channel toggles.
    *  - triggered.bell: in-app bell + toast for triggered-job completion only.
-   *  - kdag.liveMessage: live-message delivery on any job with notify_live_session_id set.
+   *  - kdag.liveMessage: live-message delivery on any job with notify_session_id set.
    *  - desktop.osBanner: server-side native macOS banners for opted-in advisories/jobs. */
   notifications: {
     triggered: {
@@ -215,6 +227,18 @@ const DEFAULT_SETTINGS: Settings = {
       { threshold: 0.75, severity: 'warning' },
       { threshold: 0.9, severity: 'error' },
     ],
+  },
+  usage: {
+    dailyLimitUsd: 250,
+    warnPercent: 85,
+    timezone: '',
+    bellEnabled: true,
+    codex: {
+      dailyLimitUsd: 0,
+      dailyWarnPercent: 85,
+      quotaWarnPercent: 85,
+      bellEnabled: true,
+    },
   },
   notifications: {
     triggered: {
@@ -426,6 +450,22 @@ function flatToNested(
         } catch { return DEFAULT_SETTINGS.sessionContext.tiers }
       })(),
     },
+    usage: {
+      dailyLimitUsd: getTypedValue('usage.dailyLimitUsd', DEFAULT_SETTINGS.usage.dailyLimitUsd),
+      warnPercent: getTypedValue('usage.warnPercent', DEFAULT_SETTINGS.usage.warnPercent),
+      timezone: getStringValue('usage.timezone', DEFAULT_SETTINGS.usage.timezone),
+      bellEnabled: flat['usage.bellEnabled'] !== undefined
+        ? flat['usage.bellEnabled'] === 'true'
+        : DEFAULT_SETTINGS.usage.bellEnabled,
+      codex: {
+        dailyLimitUsd: getTypedValue('usage.codex.dailyLimitUsd', DEFAULT_SETTINGS.usage.codex.dailyLimitUsd),
+        dailyWarnPercent: getTypedValue('usage.codex.dailyWarnPercent', DEFAULT_SETTINGS.usage.codex.dailyWarnPercent),
+        quotaWarnPercent: getTypedValue('usage.codex.quotaWarnPercent', DEFAULT_SETTINGS.usage.codex.quotaWarnPercent),
+        bellEnabled: flat['usage.codex.bellEnabled'] !== undefined
+          ? flat['usage.codex.bellEnabled'] === 'true'
+          : DEFAULT_SETTINGS.usage.codex.bellEnabled,
+      },
+    },
     notifications: {
       triggered: {
         bell: flat['notifications.triggered.bell'] !== undefined
@@ -571,6 +611,30 @@ function nestedToFlat(settings: Partial<Settings>): Record<string, string> {
   }
   if (settings.sessionContext?.tiers !== undefined) {
     flat['session.context.warn.tiers'] = JSON.stringify(settings.sessionContext.tiers)
+  }
+  if (settings.usage?.dailyLimitUsd !== undefined) {
+    flat['usage.dailyLimitUsd'] = String(settings.usage.dailyLimitUsd)
+  }
+  if (settings.usage?.warnPercent !== undefined) {
+    flat['usage.warnPercent'] = String(settings.usage.warnPercent)
+  }
+  if (settings.usage?.timezone !== undefined) {
+    flat['usage.timezone'] = settings.usage.timezone
+  }
+  if (settings.usage?.bellEnabled !== undefined) {
+    flat['usage.bellEnabled'] = String(settings.usage.bellEnabled)
+  }
+  if (settings.usage?.codex?.dailyLimitUsd !== undefined) {
+    flat['usage.codex.dailyLimitUsd'] = String(settings.usage.codex.dailyLimitUsd)
+  }
+  if (settings.usage?.codex?.dailyWarnPercent !== undefined) {
+    flat['usage.codex.dailyWarnPercent'] = String(settings.usage.codex.dailyWarnPercent)
+  }
+  if (settings.usage?.codex?.quotaWarnPercent !== undefined) {
+    flat['usage.codex.quotaWarnPercent'] = String(settings.usage.codex.quotaWarnPercent)
+  }
+  if (settings.usage?.codex?.bellEnabled !== undefined) {
+    flat['usage.codex.bellEnabled'] = String(settings.usage.codex.bellEnabled)
   }
   if (settings.notifications?.triggered?.bell !== undefined) {
     flat['notifications.triggered.bell'] = String(settings.notifications.triggered.bell)

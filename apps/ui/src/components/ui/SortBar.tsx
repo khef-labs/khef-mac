@@ -19,14 +19,14 @@ interface SortBarProps {
   onChange: (state: SortState) => void
 }
 
-const DATE_KEYS = new Set(['updated_at', 'added_at', 'created_at', 'last_used', 'date', 'timestamp'])
+const DESCENDING_DEFAULT_KEYS = new Set(['relevance', 'updated_at', 'added_at', 'created_at', 'last_used', 'date', 'timestamp'])
 
 export function SortBar({ fields, value, onChange }: SortBarProps) {
   const handleClick = (key: string) => {
     if (value.field === key) {
       onChange({ field: key, direction: value.direction === 'asc' ? 'desc' : 'asc' })
     } else {
-      const defaultDir: SortDirection = DATE_KEYS.has(key) ? 'desc' : 'asc'
+      const defaultDir: SortDirection = DESCENDING_DEFAULT_KEYS.has(key) ? 'desc' : 'asc'
       onChange({ field: key, direction: defaultDir })
     }
   }

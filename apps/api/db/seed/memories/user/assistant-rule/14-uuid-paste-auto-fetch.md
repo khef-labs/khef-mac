@@ -32,6 +32,7 @@ When the user prefaces a UUID with a resource type, fetch that resource type ins
 | `comment` | `get_comment_by_id(comment_id: "<uuid>")` |
 | `collection` | `get_collection(collection_id: "<uuid>")` |
 | `session` | `get_session_by_id(session_id: "<uuid>")` |
+| `chunk` | `get_session_chunk_by_id(chunk_id: "<uuid>")` |
 | `project` | `get_project(project_id: "<uuid>")` |
 | `job` | `get_kdag_job(job_id: "<uuid>")` |
 | `definition` | `get_job_definition(definition_id: "<uuid>")` |

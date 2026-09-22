@@ -70,16 +70,38 @@ export default async function activeSessionRoutes(fastify: FastifyInstance) {
    * POST /api/active-sessions/heartbeat - Register/refresh a session via hook
    */
   fastify.post('/heartbeat', async (
-    request: FastifyRequest<{ Body: { session_id: string; file_path: string; pid?: number; terminal_session_id?: string } }>,
+    request: FastifyRequest<{ Body: { session_id: string; file_path: string; pid?: number; terminal_session_id?: string; voice_reply_version?: number } }>,
     reply: FastifyReply
   ) => {
-    const { session_id, file_path, pid, terminal_session_id } = request.body ?? {};
+    const { session_id, file_path, pid, terminal_session_id, voice_reply_version } = request.body ?? {};
 
     if (!session_id || !file_path) {
       return reply.status(400).send({ error: 'session_id and file_path are required' });
     }
 
-    await heartbeatSession(session_id, file_path, { pid, terminalSessionId: terminal_session_id });
+    // A malformed version must not be treated as "capable". The wire contract
+    // is a JSON number, and it is NOT coerced: `Number("1")` would have
+    // accepted the string "1", quietly widening the contract to whatever a
+    // caller happened to send. A hook that cannot format a JSON number
+    // correctly is not one whose capability claim should be believed, so this
+    // fails closed rather than guessing at intent.
+    let capabilityVersion: number | undefined;
+    if (voice_reply_version != null) {
+      if (typeof voice_reply_version === 'number' && Number.isInteger(voice_reply_version) && voice_reply_version > 0) {
+        capabilityVersion = voice_reply_version;
+      } else {
+        request.log.warn(
+          { session_id, voice_reply_version, type: typeof voice_reply_version },
+          'Ignoring malformed voice_reply_version in heartbeat',
+        );
+      }
+    }
+
+    await heartbeatSession(session_id, file_path, {
+      pid,
+      terminalSessionId: terminal_session_id,
+      voiceReplyVersion: capabilityVersion,
+    });
 
     return reply.status(204).send();
   });

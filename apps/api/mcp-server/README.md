@@ -59,7 +59,10 @@ This enables a pre-commit hook that rebuilds the MCP server and blocks the commi
 Helpful scripts from repo root:
 
 - `npm run mcp:build` – build the MCP server
-- `npm run mcp:verify` – build and verify that `mcp-server/build` matches source
+
+After editing anything under `src/`, run `npm run mcp:build` and then restart
+Claude Code. The server is loaded from `build/index.js` at startup, so a rebuild
+alone does not reach a running session.
 
 At runtime, the MCP server logs a warning if the build is older than the source: run `npm run mcp:build` to refresh.
 

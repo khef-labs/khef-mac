@@ -103,7 +103,7 @@ beforeEach(async () => {
     `SELECT id FROM assistants WHERE handle = 'claude-code' LIMIT 1`
   );
   await client.query(
-    `INSERT INTO sessions (session_id, assistant_id, file_path, file_size, message_count, nickname)
+    `INSERT INTO sessions (id, assistant_id, file_path, file_size, message_count, nickname)
      VALUES ($1, $2, $3, $4, $5, $6)`,
     [SESSION_UUID, assistantRow.rows[0].id, sessionFilePath, fs.statSync(sessionFilePath).size, 5, 'griptest']
   );
@@ -176,7 +176,7 @@ describe('POST /api/sessions/grep', () => {
 
   it('resolves nickname through named identity members before legacy nickname fallback', async () => {
     const firstSession = await client.query<{ id: string }>(
-      `SELECT id FROM sessions WHERE session_id = $1`,
+      `SELECT id FROM sessions WHERE id = $1`,
       [SESSION_UUID]
     );
     const assistantRow = await client.query<{ id: string }>(
@@ -190,7 +190,7 @@ describe('POST /api/sessions/grep', () => {
     ].join('\n'));
 
     const secondSession = await client.query<{ id: string }>(
-      `INSERT INTO sessions (session_id, assistant_id, file_path, file_size, message_count, nickname)
+      `INSERT INTO sessions (id, assistant_id, file_path, file_size, message_count, nickname)
        VALUES ($1, $2, $3, $4, $5, $6)
        RETURNING id`,
       [SECOND_SESSION_UUID, assistantRow.rows[0].id, secondPath, fs.statSync(secondPath).size, 2, 'griptest~1']
@@ -272,7 +272,7 @@ describe('named identity session search scoping', () => {
 
   async function getFixtureSessionId() {
     const session = await client.query<{ id: string }>(
-      `SELECT id FROM sessions WHERE session_id = $1`,
+      `SELECT id FROM sessions WHERE id = $1`,
       [SESSION_UUID]
     );
     return session.rows[0].id;
@@ -281,7 +281,7 @@ describe('named identity session search scoping', () => {
   async function insertSearchSession(sessionId: string, nickname: string, content: string, startedAt: string) {
     const assistantId = await getAssistantId();
     const session = await client.query<{ id: string }>(
-      `INSERT INTO sessions (session_id, assistant_id, file_path, file_size, message_count, nickname, started_at)
+      `INSERT INTO sessions (id, assistant_id, file_path, file_size, message_count, nickname, started_at)
        VALUES ($1, $2, $3, 10, 1, $4, $5)
        RETURNING id`,
       [sessionId, assistantId, `/tmp/${sessionId}.jsonl`, nickname, startedAt]
@@ -337,7 +337,7 @@ describe('named identity session search scoping', () => {
     });
 
     expect(named.statusCode).toBe(200);
-    const namedIds = JSON.parse(named.payload).results.map((result: any) => result.session_id).sort();
+    const namedIds = JSON.parse(named.payload).results.map((result: any) => result.id).sort();
     expect(namedIds).toEqual([SESSION_UUID, SECOND_SESSION_UUID].sort());
 
     const physical = await app.inject({
@@ -346,7 +346,7 @@ describe('named identity session search scoping', () => {
     });
 
     expect(physical.statusCode).toBe(200);
-    const physicalIds = JSON.parse(physical.payload).results.map((result: any) => result.session_id);
+    const physicalIds = JSON.parse(physical.payload).results.map((result: any) => result.id);
     expect(physicalIds).toEqual([SECOND_SESSION_UUID]);
   });
 
@@ -372,7 +372,7 @@ describe('named identity session search scoping', () => {
     });
 
     expect(response.statusCode).toBe(200);
-    const ids = JSON.parse(response.payload).sessions.map((session: any) => session.session_id).sort();
+    const ids = JSON.parse(response.payload).sessions.map((session: any) => session.id).sort();
     expect(ids).toEqual([SESSION_UUID, SECOND_SESSION_UUID].sort());
   });
 });
@@ -394,7 +394,7 @@ describe('GET /api/sessions — meta_q metadata search', () => {
 
     // Three sessions with distinct metadata; none mention the others' terms.
     await client.query(
-      `INSERT INTO sessions (session_id, assistant_id, file_path, file_size, message_count, name, nickname, summary, project_id)
+      `INSERT INTO sessions (id, assistant_id, file_path, file_size, message_count, name, nickname, summary, project_id)
        VALUES
          ('11111111-0000-0000-0000-000000000001', $1, '/tmp/meta-s1.jsonl', 10, 1, 'Refactor the auth layer', 'daveen', 'Short label about tokens', $2),
          ('22222222-0000-0000-0000-000000000002', $1, '/tmp/meta-s2.jsonl', 10, 1, 'Unrelated work', 'zelda', 'nothing notable here', NULL),
@@ -412,27 +412,27 @@ describe('GET /api/sessions — meta_q metadata search', () => {
     expect(res.statusCode).toBe(200);
     const body = JSON.parse(res.payload);
     expect(body.sessions).toHaveLength(1);
-    expect(body.sessions[0].session_id).toBe('11111111-0000-0000-0000-000000000001');
+    expect(body.sessions[0].id).toBe('11111111-0000-0000-0000-000000000001');
   });
 
   it('matches on session name, case-insensitive substring', async () => {
     const res = await app.inject({ method: 'GET', url: '/api/sessions?meta_q=AUTH' });
     expect(res.statusCode).toBe(200);
     const body = JSON.parse(res.payload);
-    expect(body.sessions.map((s: any) => s.session_id)).toContain('11111111-0000-0000-0000-000000000001');
+    expect(body.sessions.map((s: any) => s.id)).toContain('11111111-0000-0000-0000-000000000001');
   });
 
   it('matches on the short summary label', async () => {
     const res = await app.inject({ method: 'GET', url: '/api/sessions?meta_q=tokens' });
     expect(res.statusCode).toBe(200);
     const body = JSON.parse(res.payload);
-    expect(body.sessions.map((s: any) => s.session_id)).toContain('11111111-0000-0000-0000-000000000001');
+    expect(body.sessions.map((s: any) => s.id)).toContain('11111111-0000-0000-0000-000000000001');
   });
 
   it('matches on project handle', async () => {
     const res = await app.inject({ method: 'GET', url: '/api/sessions?meta_q=meta-search-proj' });
     expect(res.statusCode).toBe(200);
-    const ids = JSON.parse(res.payload).sessions.map((s: any) => s.session_id);
+    const ids = JSON.parse(res.payload).sessions.map((s: any) => s.id);
     expect(ids).toContain('11111111-0000-0000-0000-000000000001');
     expect(ids).toContain('33333333-0000-0000-0000-000000000003');
     expect(ids).not.toContain('22222222-0000-0000-0000-000000000002');

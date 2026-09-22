@@ -88,6 +88,14 @@
   gap: var(--space-5);
 }
 
+/* The pill group is also used inside the toolbar's flex row, where it sizes to
+   content. Inside .tabContent (a column flex container, so children stretch by
+   default) it would span the full width with the buttons stranded at the left,
+   so cap it to its content and keep it left-aligned. */
+.assistantSelector {
+  align-self: flex-start;
+}
+
 /* Placeholder for unbuilt tabs */
 .placeholder {
   display: flex;
@@ -926,6 +934,16 @@
   & > svg {
     color: var(--muted);
     flex-shrink: 0;
+  }
+}
+
+/* SIGKILL gives a process no chance to clean up, so it reads as destructive
+   rather than sitting visually level with Copy PID. */
+.contextMenuItemDanger {
+  color: var(--error);
+
+  & > svg {
+    color: var(--error);
   }
 }
 

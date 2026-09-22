@@ -119,6 +119,11 @@ describe('Codex session sync parsing', () => {
         },
       },
       {
+        timestamp: '2026-05-02T01:27:46.500Z',
+        type: 'turn_context',
+        payload: { model: 'gpt-5.3-codex' },
+      },
+      {
         timestamp: '2026-05-02T01:27:47.000Z',
         type: 'event_msg',
         payload: {
@@ -127,6 +132,7 @@ describe('Codex session sync parsing', () => {
             total_token_usage: {
               input_tokens: 1000,
               cached_input_tokens: 400,
+              cache_write_input_tokens: 20,
               output_tokens: 75,
               reasoning_output_tokens: 20,
               total_tokens: 1075,
@@ -134,11 +140,17 @@ describe('Codex session sync parsing', () => {
             last_token_usage: {
               input_tokens: 250,
               cached_input_tokens: 100,
+              cache_write_input_tokens: 5,
               output_tokens: 50,
               reasoning_output_tokens: 10,
               total_tokens: 300,
             },
             model_context_window: 258400,
+          },
+          rate_limits: {
+            primary: { used_percent: 42.5, window_minutes: 10080, resets_at: 1777777777 },
+            secondary: null,
+            plan_type: 'plus',
           },
         },
       },
@@ -160,10 +172,54 @@ describe('Codex session sync parsing', () => {
       '[Tool: context_compaction] Codex stored this compaction summary as encrypted_content; Khef cannot decrypt it.',
       '[Tool: context_compaction] Codex reported that context compaction completed.',
     ]);
-    expect(parsed.usage.totalInputTokens).toBe(1000);
+    expect(parsed.usage.model).toBe('gpt-5.3-codex');
+    expect(parsed.usage.totalInputTokens).toBe(580);
     expect(parsed.usage.totalCacheReadTokens).toBe(400);
+    expect(parsed.usage.totalCacheCreationTokens).toBe(20);
     expect(parsed.usage.totalOutputTokens).toBe(75);
     expect(parsed.usage.contextWindowTokens).toBe(250);
+    expect(parsed.usage.buckets).toEqual([
+      expect.objectContaining({
+        model: 'gpt-5.3-codex',
+        inputTokens: 145,
+        cacheReadTokens: 100,
+        cacheCreationTokens: 5,
+        outputTokens: 50,
+      }),
+    ]);
+    expect(parsed.usage.providerRateLimits).toMatchObject({
+      primary: { used_percent: 42.5, window_minutes: 10080 },
+      plan_type: 'plus',
+    });
+    expect(parsed.usage.providerRateLimitsAt?.toISOString()).toBe('2026-05-02T01:27:47.000Z');
+  });
+
+  it('captures provider rate limits below the tail usage watermark', async () => {
+    const filePath = writeJsonl([
+      { type: 'session_meta', payload: { id: '019de64b-39f2-7e21-a056-33aa5c87c322', timestamp: '2026-05-02T01:26:22.968Z', cwd: '/tmp', model: 'gpt-5.3-codex' } },
+      {
+        type: 'event_msg',
+        timestamp: '2026-05-02T01:27:47.000Z',
+        payload: {
+          type: 'token_count',
+          info: { total_token_usage: { input_tokens: 10, output_tokens: 5 }, last_token_usage: { input_tokens: 10, output_tokens: 5 } },
+          rate_limits: { primary: { used_percent: 42.5, window_minutes: 10080, resets_at: 1777777777 }, plan_type: 'plus' },
+        },
+      },
+    ]);
+
+    // usageFromByte past every record: token totals must not accrue (they are
+    // cumulative and already stored), but rate_limits is a last-value-wins
+    // snapshot and must still be read, or a session synced before the column
+    // existed could never backfill its quota.
+    const size = fs.statSync(filePath).size;
+    const parsed = await parseCodexSession(filePath, { usageFromByte: size });
+
+    expect(parsed.usage.totalInputTokens).toBe(0);
+    expect(parsed.usage.providerRateLimits).toMatchObject({
+      primary: { used_percent: 42.5, window_minutes: 10080 },
+      plan_type: 'plus',
+    });
   });
 
   it('matches Codex sessions to projects using session cwd', () => {

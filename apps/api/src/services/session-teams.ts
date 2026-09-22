@@ -15,7 +15,6 @@ export interface SessionTeam {
 
 export interface SessionTeamMember {
   session_id: string;
-  db_id: string | null;
   nickname: string | null;
   status: string | null;
   summary: string | null;
@@ -42,7 +41,7 @@ export async function listTeams(projectId?: string): Promise<SessionTeam[]> {
     FROM session_teams t
     LEFT JOIN projects p ON t.project_id = p.id
     LEFT JOIN session_team_members m ON m.team_id = t.id
-    LEFT JOIN sessions s ON s.session_id = m.session_id
+    LEFT JOIN sessions s ON s.id = m.session_id
   `;
   const params: any[] = [];
 
@@ -67,7 +66,7 @@ export async function getTeam(teamId: string): Promise<SessionTeam | null> {
     FROM session_teams t
     LEFT JOIN projects p ON t.project_id = p.id
     LEFT JOIN session_team_members m ON m.team_id = t.id
-    LEFT JOIN sessions s ON s.session_id = m.session_id
+    LEFT JOIN sessions s ON s.id = m.session_id
     WHERE t.id = $1
     GROUP BY t.id, p.handle, p.display_name`,
     [teamId]
@@ -78,7 +77,6 @@ export async function getTeamMembers(teamId: string): Promise<SessionTeamMember[
   return query<SessionTeamMember>(
     `SELECT
       m.session_id,
-      s.id as db_id,
       s.nickname,
       s.status,
       s.summary,
@@ -91,9 +89,9 @@ export async function getTeamMembers(teamId: string): Promise<SessionTeamMember[
       s.file_path,
       p.handle as project_handle,
       m.added_at,
-      CASE WHEN s.file_path IS NOT NULL AND s.session_id IS NOT NULL THEN true ELSE false END as resumable
+      CASE WHEN s.file_path IS NOT NULL AND s.id IS NOT NULL THEN true ELSE false END as resumable
     FROM session_team_members m
-    LEFT JOIN sessions s ON s.session_id = m.session_id
+    LEFT JOIN sessions s ON s.id = m.session_id
     LEFT JOIN projects p ON s.project_id = p.id
     WHERE m.team_id = $1
     ORDER BY m.sort_order, m.added_at`,
@@ -191,13 +189,13 @@ export async function broadcastToTeam(
   content: string
 ): Promise<string[]> {
   // Get active member session IDs
-  const members = await query<{ session_id: string }>(
+  const members = await query<{ id: string }>(
     `SELECT m.session_id
      FROM session_team_members m
-     JOIN sessions s ON s.session_id = m.session_id
+     JOIN sessions s ON s.id = m.session_id
      WHERE m.team_id = $1 AND s.status = 'active' AND m.session_id != $2`,
     [teamId, fromSessionId]
   );
 
-  return members.map(m => m.session_id);
+  return members.map(m => m.id);
 }

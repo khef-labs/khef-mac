@@ -77,6 +77,8 @@ export function MemoryPage({ id }: Props) {
   // Edit states
   const [isEditingContent, setIsEditingContent] = useState(false)
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false)
+  const [showCloneConfirm, setShowCloneConfirm] = useState(false)
+  const [cloneProjectId, setCloneProjectId] = useState('')
   const [showDiscardContentConfirm, setShowDiscardContentConfirm] = useState(false)
   const [isSyncingKnowledge, setIsSyncingKnowledge] = useState(false)
   const [showSlideshowConfirm, setShowSlideshowConfirm] = useState(false)
@@ -626,6 +628,11 @@ export function MemoryPage({ id }: Props) {
         snapshotsData={snapshotsData}
         handleCreateSnapshot={handleCreateSnapshot}
         isCreatingSnapshot={isCreatingSnapshot}
+        onCloneMemory={() => {
+          setCloneProjectId(memory.project_id)
+          setShowCloneConfirm(true)
+        }}
+        isCloningMemory={meta.isCloningMemory}
         editor={editor}
         renderer={renderer}
         contentSearch={contentSearch}
@@ -686,6 +693,45 @@ export function MemoryPage({ id }: Props) {
           onConfirm={editor.handleDeleteMemory}
           onCancel={() => setShowDeleteConfirm(false)}
         />
+      )}
+
+      {showCloneConfirm && (
+        <ConfirmModal
+          title="Clone Memory"
+          message={`Create a copy of “${memory.title}”.`}
+          confirmLabel={meta.isCloningMemory ? 'Cloning...' : 'Clone'}
+          confirmDisabled={meta.isCloningMemory || !cloneProjectId}
+          onConfirm={async () => {
+            const cloned = await meta.handleCloneMemory(cloneProjectId)
+            if (cloned) setShowCloneConfirm(false)
+          }}
+          onCancel={() => {
+            if (!meta.isCloningMemory) setShowCloneConfirm(false)
+          }}
+        >
+          <label class={styles.cloneProjectField}>
+            <span>Project</span>
+            <select
+              class={styles.cloneProjectSelect}
+              value={cloneProjectId}
+              onChange={(event) => setCloneProjectId((event.target as HTMLSelectElement).value)}
+              disabled={meta.isCloningMemory}
+              data-testid="clone-memory--project-select"
+            >
+              {[...projects]
+                .sort((a, b) => (a.display_name || a.name || a.handle).localeCompare(
+                  b.display_name || b.name || b.handle,
+                  undefined,
+                  { sensitivity: 'base' }
+                ))
+                .map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.display_name || item.name || item.handle}
+                  </option>
+                ))}
+            </select>
+          </label>
+        </ConfirmModal>
       )}
 
       {showDeleteSnapshotConfirm && viewingSnapshot !== null && (

@@ -64,7 +64,7 @@ describe('POST /api/kdag/job — consolidate with snapshot_ids', () => {
     const fileUuid = crypto.randomUUID();
     sessionUuids.push(fileUuid);
     const res = await client.query<{ id: string }>(
-      `INSERT INTO sessions (session_id, assistant_id, file_path, status)
+      `INSERT INTO sessions (id, assistant_id, file_path, status)
        VALUES ($1, $2, $3, 'active') RETURNING id`,
       [fileUuid, assistantId, `/tmp/test-consolidate-snap-ids-${label}-${fileUuid}.jsonl`]
     );
@@ -143,7 +143,7 @@ describe('POST /api/kdag/job — consolidate with snapshot_ids', () => {
 
   afterAll(async () => {
     if (sessionUuids.length > 0) {
-      await client.query('DELETE FROM sessions WHERE session_id = ANY($1::text[])', [sessionUuids]);
+      await client.query('DELETE FROM sessions WHERE id = ANY($1::text[])', [sessionUuids]);
     }
     if (weCreatedPromptStub) {
       await client.query(`DELETE FROM prompts WHERE handle = 'consolidate-session-summaries'`);
@@ -164,7 +164,7 @@ describe('POST /api/kdag/job — consolidate with snapshot_ids', () => {
            SELECT j.id FROM kdag.jobs j
            JOIN kdag.job_inputs ji ON ji.job_id = j.id
            JOIN sessions s ON s.id = ji.ref_id
-           WHERE s.session_id = ANY($1::text[])
+           WHERE s.id = ANY($1::text[])
          )`,
         [sessionUuids]
       );

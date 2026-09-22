@@ -128,12 +128,9 @@ ActiveSession:
   properties:
     id:
       type: string
-      format: uuid
-      description: Cache row UUID
-    session_id:
-      type: string
-      format: uuid
-      description: Session file UUID (= task directory name)
+      description: |
+        Session id (the JSONL filename). Not always UUID-shaped — subagent
+        transcripts use an `agent-<hex>` form — so do not validate as a uuid.
     assistant:
       type: object
       properties:
@@ -196,7 +193,7 @@ ActiveSession:
       properties:
         synced_session_id:
           type: string
-          format: uuid
+          description: Session id. Not always UUID-shaped; do not validate as a uuid.
         name:
           type: string
           nullable: true
@@ -430,13 +427,19 @@ UpdateProjectInput:
     name:
       type: string
       description: Project name (internal identifier)
+    handle:
+      type: string
+      pattern: '^[a-z0-9]+(?:-[a-z0-9]+)*$'
+      description: >-
+        URL-safe project handle. Must be unique. The reserved "user" project
+        handle cannot be renamed.
     display_name:
       type: string
       description: Display name for UI
     description:
       type: string
       description: Optional project description
-  description: Partial project update. Handle is immutable.
+  description: Partial project update.
 FullProjectInput:
   type: object
   properties:
@@ -909,6 +912,16 @@ PaginationMetadata:
       type: boolean
       description: Whether there are more items beyond the current page
       example: true
+    total_count_is_exact:
+      type: boolean
+      description: >-
+        Present only for fused retrieval (mode=semantic or mode=hybrid). Semantic
+        retrieval cannot cheaply enumerate the corpus, so `total_count` there counts the
+        deduplicated union inside a fixed candidate window. This is true only when every
+        source was exhausted; a filled candidate window means retrieval stopped looking,
+        not that nothing remains. Keyword mode keeps its exact count and omits this field,
+        as does an exact-identifier request, which is served from the keyword path.
+      example: false
   required:
     - total_count
     - limit
@@ -1858,6 +1871,107 @@ MemorySummary:
     updated_at:
       type: string
       format: date-time
+VectorMemorySearchResult:
+  type: object
+  description: >
+    A memory returned by semantic search. Declared standalone rather than
+    extending MemorySummary, because this endpoint returns a different field
+    set: it adds handle, project_handle, project_name, and semantic_score, and
+    does not return created_at or parent_type. `content_excerpt` is present when
+    `compact` is true (the default); `content` replaces it when `compact=false`.
+  properties:
+    id:
+      type: string
+      format: uuid
+    project_id:
+      type: string
+      format: uuid
+    project_handle:
+      type: string
+    project_name:
+      type: string
+    handle:
+      type: string
+    title:
+      type: string
+    type:
+      $ref: '#/MemoryType'
+    status:
+      type: string
+      nullable: true
+    updated_at:
+      type: string
+      format: date-time
+    content_excerpt:
+      type: string
+      description: First 200 characters of the memory, when compact is true
+    content:
+      type: string
+      description: Full memory content, when compact is false
+    semantic_score:
+      type: number
+      format: float
+      description: >
+        Raw cosine similarity of this memory's best-matching chunk, in
+        [-1, 1]. This is NOT the value used for ordering — results are ranked by an
+        authority-weighted score, so a lower semantic_score can appear above a
+        higher one.
+SearchMeta:
+  type: object
+  description: >-
+    How a search was actually executed. Present for `mode=semantic` and `mode=hybrid`
+    requests, including ones served from the keyword path by an exact-identifier short
+    circuit or a degradation. Absent in keyword mode, explicit or default, which has
+    nothing to report. Lets a caller tell a genuinely empty result from an impaired one —
+    a hybrid search that fell back to keyword otherwise looks like a complete answer.
+  properties:
+    requested_mode:
+      type: string
+      enum: [keyword, semantic, hybrid]
+      description: The strategy that was asked for.
+    executed_mode:
+      type: string
+      enum: [keyword, semantic, hybrid]
+      description: >-
+        The strategy that actually ran. Differs from `requested_mode` when the request
+        degraded, or when an exact identifier was served from the keyword path.
+    degraded:
+      type: boolean
+      description: >-
+        True when semantic retrieval was unavailable or timed out and the request fell
+        back to keyword. An exact-identifier short circuit is NOT a degradation: the
+        keyword-only result set is the intended answer there.
+    reason:
+      type: string
+      enum: [semantic_timeout, semantic_unavailable]
+      description: >-
+        Why the request degraded. A bounded enum — infrastructure error text is never
+        exposed. Absent when `degraded` is false.
+    exact_identifier_short_circuit:
+      type: boolean
+      description: >-
+        True when the query resolved to an exact handle or UUID, so the request was served
+        entirely from the keyword path and no semantic retrieval ran.
+  required:
+    - requested_mode
+    - executed_mode
+    - degraded
+SemanticUnavailableError:
+  type: object
+  description: >-
+    Body of the 503 returned when `mode=semantic` cannot run. Carries the same
+    `search_meta` as a successful response, so a caller can distinguish a timeout from an
+    outage without parsing the message.
+  properties:
+    error:
+      type: string
+      description: Human-readable summary.
+      example: Semantic retrieval is unavailable
+    search_meta:
+      $ref: '#/SearchMeta'
+  required:
+    - error
+    - search_meta
 GraphHealth:
   type: object
   properties:
@@ -2660,12 +2774,9 @@ SyncedSession:
   properties:
     id:
       type: string
-      format: uuid
-      description: Database row ID
-    session_id:
-      type: string
-      format: uuid
-      description: Original file-based session UUID
+      description: |
+        Session id (the JSONL filename). Not always UUID-shaped — subagent
+        transcripts use an `agent-<hex>` form — so do not validate as a uuid.
     assistant:
       type: object
       properties:
@@ -2697,6 +2808,42 @@ SyncedSession:
     message_count:
       type: integer
       nullable: true
+    context_window_tokens:
+      type: integer
+      nullable: true
+      description: Last turn's context fill in tokens (input + cache creation + cache read).
+    context_prose_chars:
+      type: integer
+      nullable: true
+      description: >
+        Characters of summarizable content (user/assistant text, thinking, tool-call
+        inputs) since the last compaction boundary. Estimates the part of the context
+        window a session summary can see.
+    context_tool_result_chars:
+      type: integer
+      nullable: true
+      description: >
+        Characters of tool results since the last compaction boundary. Tool results are
+        stripped from session chunks, so this part of the context window never reaches
+        a session summary.
+    context_baseline_tokens:
+      type: integer
+      nullable: true
+      description: >
+        First non-zero assistant usage total after the last compaction boundary: the
+        window before any work in the current cycle (system prompt, instructions, tool
+        schemas, first message). Null when not measured yet.
+    context_baseline_at:
+      type: string
+      format: date-time
+      nullable: true
+      description: Timestamp of the turn that produced context_baseline_tokens.
+    context_baseline_shared_tokens:
+      type: integer
+      nullable: true
+      description: >
+        Cache-read tokens on the baseline turn: the prefix shared with every other
+        session (the provider's own system prompt on Claude Code). Null with the baseline.
     file_size:
       type: integer
       description: JSONL file size in bytes
@@ -2719,6 +2866,22 @@ SyncedSession:
     updated_at:
       type: string
       format: date-time
+    has_summary:
+      type: boolean
+      description: |
+        Whether the session has anything summary-like to read: a short
+        description in `summary`, or a live summary snapshot attached to the
+        session itself or to an identity it belongs to. Present on the sessions
+        list response; drives the list's summary marker.
+    summary_updated_at:
+      type: string
+      format: date-time
+      nullable: true
+      description: |
+        Creation time of the most recent live summary snapshot, or null when
+        none. Snapshot-only: a session flagged by `has_summary` on the strength
+        of its short description alone leaves this null, which is what tells a
+        client whether fetching the full summary is worth a request.
     search_excerpt:
       type: string
       nullable: true
@@ -2736,6 +2899,12 @@ SyncedSessionChunk:
   type: object
   description: A content chunk from a synced session
   properties:
+    id:
+      type: string
+      format: uuid
+    session_id:
+      type: string
+      description: Parent session id (the JSONL filename)
     chunk_index:
       type: integer
     content:
@@ -2752,11 +2921,9 @@ SyncedSessionSearchResult:
   properties:
     id:
       type: string
-      format: uuid
-      description: Session database row ID
-    session_id:
-      type: string
-      format: uuid
+      description: |
+        Session id (the JSONL filename). Not always UUID-shaped — subagent
+        transcripts use an `agent-<hex>` form — so do not validate as a uuid.
     assistant_handle:
       type: string
     project_handle:
@@ -2912,9 +3079,9 @@ SessionIdentity:
       description: Lowercase lookup key
     current_session_id:
       type: string
-      format: uuid
       nullable: true
-      description: Current holder's sessions table row ID
+      description: |
+        Current holder's session id. Not always UUID-shaped; do not validate as a uuid.
     created_at:
       type: string
       format: date-time
@@ -2934,14 +3101,12 @@ SessionIdentityMember:
     identity_id:
       type: string
       format: uuid
-    session_db_id:
-      type: string
-      format: uuid
-      description: sessions table row ID
     session_id:
       type: string
-      format: uuid
-      description: File-based session UUID from the JSONL filename
+      description: >-
+        Session identifier — the file UUID from the JSONL filename, which is also the
+        sessions primary key. Not always UUID-shaped: subagent transcripts use an
+        `agent-<hex>` form.
     nickname:
       type: string
       nullable: true
@@ -2958,7 +3123,6 @@ SessionIdentityMember:
       description: True when this member is the identity's current holder
   required:
     - identity_id
-    - session_db_id
     - session_id
     - file_path
     - joined_at
@@ -3560,6 +3724,180 @@ CreateKdagInputTypeBody:
 
 # ── Kdag Jobs ─────────────────────────────────────────────
 
+ContextBudgetRow:
+  type: object
+  properties:
+    key:
+      type: string
+      enum: [claude_md_chain, rules, knowledge, glossary, skills, mcp_tools, provider_prefix]
+    label:
+      type: string
+    chars:
+      type: integer
+    est_tokens:
+      type: integer
+      description: chars / 4, rounded up.
+    files:
+      type: integer
+      description: Files counted (tools for the manifest row).
+    source:
+      type: string
+      enum: [fs, manifest, measured]
+      description: measured rows (provider_prefix) come from the baseline turn's cache-read tokens, not from chars / 4; their chars is 0.
+    status:
+      type: string
+      enum: [ok, partial, unavailable]
+      description: partial when a cap was hit or some files failed; unavailable when nothing could be sized (e.g. missing manifest).
+    error:
+      type: string
+      description: Why the row is partial or unavailable.
+    top_files:
+      type: array
+      description: Largest contributors, for trimming. Absent on manifest rows.
+      items:
+        type: object
+        properties:
+          path:
+            type: string
+          chars:
+            type: integer
+SessionContextBudget:
+  type: object
+  description: Measured baseline, estimated known inputs, and the residual between them. The residual is the unexplained difference, not system prompt content.
+  properties:
+    baseline:
+      type: object
+      properties:
+        tokens:
+          type: integer
+          nullable: true
+          description: sessions.context_baseline_tokens; null when not measured.
+        measured_at:
+          type: string
+          format: date-time
+          nullable: true
+    estimates:
+      type: array
+      items:
+        $ref: '#/ContextBudgetRow'
+    estimated_tokens:
+      type: integer
+      description: Sum of est_tokens over ok and partial rows.
+    residual_tokens:
+      type: integer
+      nullable: true
+      description: baseline.tokens - estimated_tokens. Null when the baseline is not measured. Negative when the estimates exceed the measurement.
+    unavailable:
+      type: array
+      description: Inputs khef cannot size (provider system prompt, environment and system reminders, first user message, skills listing overhead).
+      items:
+        type: string
+    manifest:
+      type: object
+      nullable: true
+      description: The MCP tools manifest used for the mcp_tools row; null when missing.
+      properties:
+        path:
+          type: string
+        version:
+          type: integer
+        generated_at:
+          type: string
+          format: date-time
+        sha256:
+          type: string
+        tool_count:
+          type: integer
+        total_bytes:
+          type: integer
+    roots:
+      type: object
+      properties:
+        project:
+          type: string
+          nullable: true
+        user:
+          type: string
+          nullable: true
+KdagJobPlan:
+  type: object
+  description: Dry-run report for a kdag job request. Nothing is persisted.
+  properties:
+    job_type:
+      type: string
+    definition_key:
+      type: string
+      nullable: true
+    mode:
+      type: string
+      enum: [full, incremental, consolidate]
+      nullable: true
+    session:
+      type: object
+      nullable: true
+      properties:
+        id:
+          type: string
+        nickname:
+          type: string
+          nullable: true
+    existing_summary:
+      type: boolean
+      description: Whether the session already has a live summary (a `full` run is a regenerate).
+    input_chunks:
+      type: object
+      nullable: true
+      description: session_chunks rows the transcript was built from.
+      properties:
+        offset:
+          type: integer
+          description: Index of the first chunk included (0 for full).
+        count:
+          type: integer
+          description: Number of chunks included.
+        total:
+          type: integer
+          description: Boundary the new snapshot would record (offset + count).
+    consolidate_sources:
+      type: object
+      nullable: true
+      properties:
+        snapshots:
+          type: integer
+        compactions:
+          type: integer
+        explicit:
+          type: boolean
+    inputs:
+      type: array
+      items:
+        type: object
+        properties:
+          type:
+            type: string
+          chars:
+            type: integer
+    transcript_chars:
+      type: integer
+    map_reduce:
+      type: object
+      nullable: true
+      description: How the definition's map_reduce step would split the transcript. Null when the definition has no map_reduce step.
+      properties:
+        step_key:
+          type: string
+        threshold:
+          type: integer
+        chunk_size:
+          type: integer
+        below_threshold:
+          type: boolean
+        batch_count:
+          type: integer
+          description: Number of map steps (1 when below threshold, no fan-out).
+        llm_calls:
+          type: integer
+          description: batch_count plus one synthesis call when fan-out happens.
 CreateKdagJobBody:
   type: object
   description: Create a kdag job for a pipeline definition
@@ -3613,14 +3951,14 @@ CreateKdagJobBody:
       additionalProperties:
         type: string
       description: "Input values keyed by input type (e.g., { prompt: '...', transcript: '...' }). Used with definition_key."
-    notify_live_session_id:
+    notify_session_id:
       type: string
       nullable: true
       description: >
-        Optional file UUID (sessions.session_id — what list_active_sessions returns,
-        NOT the DB UUID) of a session that should receive a live message in its
+        Optional session id (`sessions.id` — what list_active_sessions returns;
+        not always UUID-shaped) of a session that should receive a live message in its
         inbox when this job completes. Stored verbatim into
-        kdag.jobs.notify_live_session_id. Skip the field to leave the job silent.
+        kdag.jobs.notify_session_id. Skip the field to leave the job silent.
         See notifications.kdag.live_message in settings for the global toggle.
 
 RunKdagJobBody:
@@ -3646,12 +3984,12 @@ RunKdagJobBody:
       type: boolean
       description: "If true (default), queue the job when another is running. If false, return 409."
       default: true
-    notify_live_session_id:
+    notify_session_id:
       type: string
       nullable: true
       description: >
         Optional file UUID of a session that should receive a live message in
-        its inbox when this run completes. When set, UPDATEs kdag.jobs.notify_live_session_id
+        its inbox when this run completes. When set, UPDATEs kdag.jobs.notify_session_id
         before queueing/starting the run. Rejected with 409 if the job's latest
         run is already completed (cannot set a notify target on a done job).
 
@@ -4341,3 +4679,131 @@ SlackDocument:
     - document_id
     - status
     - chunk_count
+
+StatsUsageToday:
+  type: object
+  required:
+    - assistant
+    - assistant_label
+    - day
+    - timezone
+    - limit_usd
+    - warn_percent
+    - quota_warn_percent
+    - spend_usd
+    - percent
+    - burn_rate_usd_per_hour
+    - projected_usd
+    - starts_at
+    - resets_at
+    - seconds_until_reset
+    - by_model
+    - by_hour
+    - top_sessions
+    - provider_quota
+    - unpriced_models
+    - estimated_cost_complete
+  properties:
+    assistant:
+      type: string
+      enum: [claude-code, codex-cli]
+    assistant_label:
+      type: string
+    day:
+      type: string
+      format: date
+    timezone:
+      type: string
+      example: America/Chicago
+    limit_usd:
+      type: number
+      format: double
+    warn_percent:
+      type: number
+      format: double
+    quota_warn_percent:
+      type: number
+      format: double
+    spend_usd:
+      type: number
+      format: double
+    percent:
+      type: number
+      format: double
+    burn_rate_usd_per_hour:
+      type: number
+      format: double
+    projected_usd:
+      type: number
+      format: double
+    starts_at:
+      type: string
+      format: date-time
+    resets_at:
+      type: string
+      format: date-time
+    seconds_until_reset:
+      type: integer
+    by_model:
+      type: array
+      items:
+        type: object
+        required: [model, spend_usd, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens]
+        properties:
+          model: { type: string }
+          spend_usd: { type: number, format: double }
+          input_tokens: { type: integer }
+          output_tokens: { type: integer }
+          cache_read_tokens: { type: integer }
+          cache_creation_tokens: { type: integer }
+    by_hour:
+      type: array
+      minItems: 24
+      maxItems: 24
+      items:
+        type: object
+        required: [hour, spend_usd]
+        properties:
+          hour: { type: integer, minimum: 0, maximum: 23 }
+          spend_usd: { type: number, format: double }
+    top_sessions:
+      type: array
+      items:
+        type: object
+        required: [nickname, spend_usd]
+        properties:
+          nickname: { type: string }
+          project: { type: string, nullable: true }
+          spend_usd: { type: number, format: double }
+    provider_quota:
+      type: object
+      nullable: true
+      required: [primary, secondary, plan_type, spend_control_reached, credits, observed_at]
+      properties:
+        primary:
+          type: object
+          required: [used_percent, window_minutes, resets_at]
+          properties:
+            used_percent: { type: number, format: double }
+            window_minutes: { type: integer }
+            resets_at: { type: string, format: date-time }
+        secondary:
+          type: object
+          nullable: true
+        plan_type: { type: string, nullable: true }
+        spend_control_reached: { type: boolean, nullable: true }
+        credits: { type: object, nullable: true }
+        observed_at: { type: string, format: date-time }
+    unpriced_models:
+      type: array
+      items:
+        type: object
+        required: [model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens]
+        properties:
+          model: { type: string }
+          input_tokens: { type: integer }
+          output_tokens: { type: integer }
+          cache_read_tokens: { type: integer }
+          cache_creation_tokens: { type: integer }
+    estimated_cost_complete:
+      type: boolean

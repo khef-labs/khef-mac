@@ -392,6 +392,19 @@ function TriggerDetail(props: {
               : 'Kdag job — creates and runs a job per match'}
           </div>
         </div>
+        {t.condition_type === 'session_context_threshold' && (
+          <div class={styles.field}>
+            <label>Context threshold</label>
+            <div class={styles.val} data-testid="trigger-detail--threshold-tokens">
+              {typeof t.condition_config?.threshold_tokens === 'number'
+                ? `${t.condition_config.threshold_tokens.toLocaleString()} tokens`
+                : '650,000 tokens (default)'}
+            </div>
+            <div class={styles.hint}>
+              Absolute token count. Distinct from the percentage tiers in Settings → Notifications.
+            </div>
+          </div>
+        )}
         <div class={styles.field}>
           <label>Condition config</label>
           <pre class={styles.jsonBlock}>{JSON.stringify(t.condition_config, null, 2)}</pre>
@@ -516,12 +529,47 @@ function TriggerForm(props: {
   const [conditionConfig, setConditionConfig] = useState(
     JSON.stringify(t?.condition_config ?? { scope: 'all-active', threshold_tokens: 100000 }, null, 2)
   )
+  // threshold_tokens is the level gate for session_context_threshold. It used to
+  // be reachable only by hand-editing the JSON blob below, which is how the live
+  // value drifted to 548k with nobody able to find where it was set. Surface it
+  // as a real field, kept in sync with the JSON in both directions.
   const [debounceSeconds, setDebounceSeconds] = useState(String(t?.debounce_seconds ?? 1800))
   const [jobRequest, setJobRequest] = useState(
     JSON.stringify(t?.kdag_job_request ?? { job_type: 'session_summary', mode: 'incremental' }, null, 2)
   )
   const [error, setError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
+
+  // Only this condition type has a token level gate; other conditions keep the
+  // JSON-only form.
+  const hasThresholdField = conditionType === 'session_context_threshold'
+
+  const parsedCfg = (() => {
+    try { return JSON.parse(conditionConfig) as Record<string, unknown> } catch { return null }
+  })()
+  // Blank when the JSON is mid-edit/invalid or the key is absent — the field
+  // must never invent a number the config does not actually contain.
+  const thresholdValue =
+    parsedCfg && typeof parsedCfg.threshold_tokens === 'number'
+      ? String(parsedCfg.threshold_tokens)
+      : ''
+
+  /** Write the field back into the JSON config, preserving every other key.
+   *  Clearing the field removes threshold_tokens so the evaluator default
+   *  applies, rather than pinning it to 0. */
+  const setThreshold = (raw: string) => {
+    if (!parsedCfg) return
+    const next = { ...parsedCfg }
+    const trimmed = raw.trim()
+    if (trimmed === '') {
+      delete next.threshold_tokens
+    } else {
+      const n = Number(trimmed)
+      if (!Number.isFinite(n)) return
+      next.threshold_tokens = n
+    }
+    setConditionConfig(JSON.stringify(next, null, 2))
+  }
 
   const handleSave = async () => {
     setError(null)
@@ -530,6 +578,12 @@ function TriggerForm(props: {
     if (!Number.isInteger(debounce) || debounce <= 0) { setError('Debounce must be a positive number of seconds'); return }
     let cfg: Record<string, unknown>
     try { cfg = JSON.parse(conditionConfig) } catch { setError('Condition config must be valid JSON'); return }
+    if (cfg.threshold_tokens !== undefined) {
+      const th = cfg.threshold_tokens
+      if (typeof th !== 'number' || !Number.isFinite(th) || th <= 0) {
+        setError('Threshold must be a positive number of tokens'); return
+      }
+    }
     let req: Record<string, unknown> | undefined
     if (!isNotification) {
       try { req = JSON.parse(jobRequest) } catch { setError('kdag job request must be valid JSON'); return }
@@ -581,6 +635,24 @@ function TriggerForm(props: {
           </select>
           {selectedDesc && <div class={styles.hint}>{selectedDesc}</div>}
         </div>
+        {hasThresholdField && (
+          <div class={styles.field}>
+            <label>Context threshold (tokens)</label>
+            <input
+              class={clsx(styles.input, styles.mono)}
+              value={thresholdValue}
+              disabled={parsedCfg === null}
+              onInput={(e) => setThreshold((e.target as HTMLInputElement).value)}
+              placeholder="650000"
+              data-testid="trigger-form--threshold-tokens"
+            />
+            <div class={styles.hint}>
+              {parsedCfg === null
+                ? 'Fix the JSON below to edit this field.'
+                : 'Absolute token count at which the advisory arms. Separate from Settings → Notifications, which alerts on percentage tiers of the window. Leave blank for the default (650,000).'}
+            </div>
+          </div>
+        )}
         <div class={styles.field}>
           <label>Condition config (JSON)</label>
           <textarea

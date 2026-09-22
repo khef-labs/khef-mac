@@ -28,6 +28,7 @@ interface TeamBoardPageProps {
 type SegmentRole = 'user' | 'assistant' | 'thinking' | 'tool_use'
 
 interface ParsedSegment {
+  key: string
   role: SegmentRole
   content: string
   toolName?: string
@@ -52,7 +53,7 @@ interface SessionCardProps {
 }
 
 
-function parseChunkContent(content: string): ParsedSegment[] {
+function parseChunkContent(content: string, chunkId: string): ParsedSegment[] {
   const segments: ParsedSegment[] = []
   const lines = content.split('\n')
   let currentRole: SegmentRole | null = null
@@ -61,7 +62,11 @@ function parseChunkContent(content: string): ParsedSegment[] {
 
   const flush = () => {
     if (currentRole && currentContent.length > 0) {
-      const seg: ParsedSegment = { role: currentRole, content: currentContent.join('\n') }
+      const seg: ParsedSegment = {
+        key: `${chunkId}:${segments.length}`,
+        role: currentRole,
+        content: currentContent.join('\n'),
+      }
       if (currentRole === 'tool_use' && currentToolName) seg.toolName = currentToolName
       segments.push(seg)
     }
@@ -350,21 +355,21 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
 
   // Load raw entries when view mode switches to raw — loads newest entries first
   useEffect(() => {
-    if (viewMode !== 'raw' || !focusedSession?.session_id || !rawProjectDir) return
+    if (viewMode !== 'raw' || !focusedSession?.id || !rawProjectDir) return
     let mounted = true
     setRawLoading(true)
     setRawEntries([])
     setRawTotalCount(0)
     const RAW_PAGE_SIZE = 500
 
-    getSessionTranscript('claude-code', rawProjectDir, focusedSession.session_id, { limit: 1, offset: 0 })
+    getSessionTranscript('claude-code', rawProjectDir, focusedSession.id, { limit: 1, offset: 0 })
       .then(meta => {
         if (!mounted) return
         const total = meta.pagination?.total_count ?? 0
         setRawTotalCount(total)
         if (total === 0) return
         const offset = Math.max(0, total - RAW_PAGE_SIZE)
-        return getSessionTranscript('claude-code', rawProjectDir, focusedSession.session_id, { limit: RAW_PAGE_SIZE, offset })
+        return getSessionTranscript('claude-code', rawProjectDir, focusedSession.id, { limit: RAW_PAGE_SIZE, offset })
           .then(data => {
             if (!mounted) return
             setRawEntries(data.session?.entries || [])
@@ -375,19 +380,19 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
       .catch(() => {})
       .finally(() => { if (mounted) setRawLoading(false) })
     return () => { mounted = false }
-  }, [viewMode, focusedSession?.session_id, rawProjectDir])
+  }, [viewMode, focusedSession?.id, rawProjectDir])
 
   // Refresh raw entries tail — append new entries that appeared since last load.
   // Triggered by SSE `session.updated` deltas so the Raw view stays live like Parsed.
   const refreshRawTail = useCallback(async () => {
-    if (viewMode !== 'raw' || !rawProjectDir || !focusedSession?.session_id) return
+    if (viewMode !== 'raw' || !rawProjectDir || !focusedSession?.id) return
     if (rawLoading) return
     try {
-      const meta = await getSessionTranscript('claude-code', rawProjectDir, focusedSession.session_id, { limit: 1, offset: 0 })
+      const meta = await getSessionTranscript('claude-code', rawProjectDir, focusedSession.id, { limit: 1, offset: 0 })
       const newTotal = meta.pagination?.total_count ?? 0
       if (newTotal <= rawTotalCount) return
       const delta = newTotal - rawTotalCount
-      const data = await getSessionTranscript('claude-code', rawProjectDir, focusedSession.session_id, { limit: delta, offset: rawTotalCount })
+      const data = await getSessionTranscript('claude-code', rawProjectDir, focusedSession.id, { limit: delta, offset: rawTotalCount })
       const newer = data.session?.entries || []
       if (newer.length === 0) return
       setRawEntries(prev => [...prev, ...newer])
@@ -395,7 +400,7 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
     } catch {
       // Silent — next delta or manual refresh will retry
     }
-  }, [viewMode, rawProjectDir, focusedSession?.session_id, rawTotalCount, rawLoading])
+  }, [viewMode, rawProjectDir, focusedSession?.id, rawTotalCount, rawLoading])
 
   // Live updates: patch member cards from sessions:active and refetch the
   // focused session when its room fires a delta. Complements the existing
@@ -543,7 +548,7 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
           const q = addSearch.toLowerCase()
           const filtered = (data.sessions || []).filter(s =>
             (s.nickname && s.nickname.toLowerCase().includes(q)) ||
-            s.session_id.toLowerCase().includes(q) ||
+            s.id.toLowerCase().includes(q) ||
             (s.summary && s.summary.toLowerCase().includes(q))
           )
           if (mounted) setAddResults(filtered)
@@ -553,12 +558,11 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
           if (mounted) {
             // Map active sessions to SessionDetail-like shape for display
             const sessions = (data.sessions || []).map((s: any) => ({
-              id: s.transcript?.synced_session_id || s.session_id,
-              session_id: s.session_id,
+              id: s.id,
               nickname: s.nickname,
               summary: s.transcript?.summary || null,
               message_count: s.transcript?.message_count || null,
-            })) as SessionDetail[]
+            })) as unknown as SessionDetail[]
             setAddResults(sessions)
           }
         }
@@ -654,7 +658,7 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
   // Dragging a session should not re-parse the focused transcript on every hover update.
   const segments = useMemo(() => {
     return focusedChunks
-      .flatMap(chunk => parseChunkContent(chunk.content))
+      .flatMap(chunk => parseChunkContent(chunk.content, chunk.id))
       .filter(s => s.content.trim().length > 0)
       .filter(s => {
         if (s.role === 'tool_use') {
@@ -882,7 +886,7 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
                 sortOrder={sortOrder}
                 onSortChange={setSortOrder}
                 onRefresh={handleRefreshFocused}
-                sessionId={focusedSession?.session_id || focusedSessionId || undefined}
+                sessionId={focusedSession?.id || focusedSessionId || undefined}
                 filePath={rawFilePath || focusedSession?.file_path || focusedMember?.file_path || undefined}
                 statsSlot={focusedSession && (
                   <>
@@ -918,7 +922,8 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
                     items={sortedSegments}
                     containerRef={conversationRef}
                     estimateHeight={96}
-                    identity={sortedSegments}
+                    identity={`${focusedSessionId}-parsed`}
+                    getItemKey={(segment) => segment.key}
                     renderItem={(segment) => {
                       if (segment.role === 'tool_use') {
                         const isCommand = segment.toolName === 'Bash'
@@ -958,7 +963,8 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
                     items={filteredRawEntries}
                     containerRef={conversationRef}
                     estimateHeight={140}
-                    identity={`${focusedSessionId}-${viewMode}-${filteredRawEntries.length}-${allExpanded ?? 'mixed'}-${toggledBlocks.size}`}
+                    identity={`${focusedSessionId}-raw`}
+                    getItemKey={getRawEntryKey}
                     renderItem={(entry, i) => {
                       const blocks: SessionContentBlock[] = typeof entry.message?.content === 'string'
                         ? [{ type: 'text', text: entry.message.content }]
@@ -1093,16 +1099,16 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
             />
             <div class={styles.modalResults}>
               {addLoading && addResults.length === 0 && <p class={styles.modalLoading}>Searching...</p>}
-              {addResults.filter(session => !members.some(m => m.session_id === session.session_id)).map(session => {
+              {addResults.filter(session => !members.some(m => m.session_id === session.id)).map(session => {
                 return (
                   <div key={session.id} class={styles.modalResult}>
                     <div class={styles.modalResultInfo}>
-                      <span class={styles.modalResultName}>{session.nickname || session.session_id.slice(0, 8)}</span>
+                      <span class={styles.modalResultName}>{session.nickname || session.id.slice(0, 8)}</span>
                       {session.summary && <span class={styles.modalResultSummary}>{session.summary}</span>}
                     </div>
                     <button
                       class={styles.modalAddBtn}
-                      onClick={() => handleAddSession(session.session_id)}
+                      onClick={() => handleAddSession(session.id)}
                     >
                       Add
                     </button>
@@ -1197,7 +1203,7 @@ function TeamCardContextMenu({ member, position, onClose, onViewSession, onCopyI
       onClick={(e) => e.stopPropagation()}
       onMouseDown={(e) => e.stopPropagation()}
     >
-      <button class={styles.ctxItem} onClick={() => { onViewSession(member.db_id || member.session_id); onClose() }}>
+      <button class={styles.ctxItem} onClick={() => { onViewSession(member.session_id); onClose() }}>
         <ExternalLink size={13} /> View Session
       </button>
       <button class={styles.ctxItem} onClick={() => { onCopyId(member.session_id); onClose() }}>

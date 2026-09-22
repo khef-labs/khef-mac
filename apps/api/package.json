@@ -19,9 +19,14 @@
     "db:backup": "bash db/scripts/backup.sh",
     "db:backup:list": "bash db/scripts/list-backups.sh",
     "db:restore": "bash db/scripts/restore.sh",
+    "build:deps": "npm --prefix ../../packages/kvec run build",
+    "pretest": "npm run build:deps",
     "test": "mkdir -p test-results && vitest; status=$?; node scripts/test-failures.cjs; failures_status=$?; if [ $status -ne 0 ]; then exit $status; fi; exit $failures_status",
+    "pretest:report": "npm run build:deps",
     "test:report": "vitest",
+    "pretest:integration": "npm run build:deps",
     "test:integration": "vitest run tests/integration",
+    "pretest:migrations": "npm run build:deps",
     "test:migrations": "vitest run tests/migrations",
     "docs:preview": "npm run docs:bundle && python3 -m http.server 8080 & sleep 1 && open http://localhost:8080/docs/api/swagger.html",
     "docs:build": "redocly build-docs docs/api/openapi.yaml -o docs/api/index.html",
@@ -41,7 +46,6 @@
     "recovery:apply": "tsx scripts/recovery/step3-apply.ts",
     "discover:configs": "tsx scripts/discover-configs.ts",
     "mcp:build": "npm --prefix mcp-server run build",
-    "mcp:verify": "npm --prefix mcp-server run build && git diff --exit-code -- mcp-server/build",
     "kvec:embed": "tsx scripts/kvec-embed.ts",
     "embed:server": "python3 src/services/vector/embed_server.py",
     "embed:update-model": "python3 scripts/update-embed-model.py",
@@ -79,6 +83,8 @@
     "playwright": "^1.58.0",
     "prom-client": "^15.1.3",
     "sharp": "^0.35.3",
+    "turndown": "^7.2.4",
+    "turndown-plugin-gfm": "^1.0.2",
     "undici": "^7.25.0",
     "unique-names-generator": "^4.7.1",
     "zod": "^3.23.8"
@@ -97,11 +103,12 @@
     "@types/node": "^20.14.9",
     "@types/papaparse": "^5.5.2",
     "@types/pg": "^8.11.6",
-    "@vitest/ui": "^4.1.9",
+    "@types/turndown": "^5.0.6",
+    "@vitest/ui": "^4.1.11",
     "husky": "^9.1.7",
     "swagger-ui-dist": "^5.31.0",
     "tsx": "^4.16.2",
     "typescript": "^5.5.3",
-    "vitest": "^4.1.9"
+    "vitest": "^4.1.11"
   }
 }

@@ -58,6 +58,16 @@ SyncedSessions:
           type: string
           enum:
             - 'true'
+      - name: has_summary
+        in: query
+        description: |
+          When 'true', only sessions with something summary-like: a short
+          description, or a live summary snapshot attached to the session itself
+          or to an identity it belongs to.
+        schema:
+          type: string
+          enum:
+            - 'true'
       - name: no_nickname
         in: query
         description: When 'true', only sessions missing a nickname
@@ -196,16 +206,17 @@ SyncedSessionsById:
       - synced-sessions
     summary: Get a synced session
     description: |
-      Get a single synced session by database row ID or file-based session UUID.
-      Optionally include content chunks.
+      Get a single synced session by its session id. Optionally include content chunks.
     parameters:
       - name: id
         in: path
         required: true
-        description: Database row ID (UUID) or file-based session UUID
+        description: |
+          Session id (the JSONL filename). Not always UUID-shaped — subagent
+          transcripts use an `agent-<hex>` form — so it is not validated as a
+          uuid.
         schema:
           type: string
-          format: uuid
       - name: include_chunks
         in: query
         description: Include session content chunks in response
@@ -229,43 +240,39 @@ SyncedSessionsById:
                   description: Only present when include_chunks=true
       '404':
         $ref: ../components/responses.yaml#/NotFound
-SyncedSessionsBySessionId:
+SyncedSessionChunkById:
   get:
-    operationId: getSyncedSessionBySessionId
+    operationId: getSessionChunkById
     tags:
       - synced-sessions
-    summary: Lookup synced session by original file UUID
+    summary: Get a parsed session chunk
     description: |
-      Find a synced session by its original JSONL file UUID (session_id).
-      Optionally include content chunks.
+      Resolve a session chunk UUID copied from the Khef session UI. Returns the
+      full indexed chunk together with its parent session, project, and assistant
+      metadata. Chunks may contain multiple transcript messages.
     parameters:
-      - name: sessionId
+      - name: chunkId
         in: path
         required: true
-        description: Original session file UUID
+        description: Session chunk UUID
         schema:
           type: string
           format: uuid
-      - name: include_chunks
-        in: query
-        description: Include session content chunks in response
-        schema:
-          type: boolean
-          default: false
     responses:
       '200':
-        description: Session detail with optional chunks
+        description: Session chunk and parent session metadata
         content:
           application/json:
             schema:
               type: object
+              required: [chunk, session]
               properties:
+                chunk:
+                  $ref: ../components/schemas.yaml#/SyncedSessionChunk
                 session:
                   $ref: ../components/schemas.yaml#/SyncedSession
-                chunks:
-                  type: array
-                  items:
-                    $ref: ../components/schemas.yaml#/SyncedSessionChunk
+      '400':
+        $ref: ../components/responses.yaml#/BadRequest
       '404':
         $ref: ../components/responses.yaml#/NotFound
 SyncedSessionsByIdSummary:
@@ -276,16 +283,19 @@ SyncedSessionsByIdSummary:
     summary: Get session summary
     description: |
       Get the AI-generated summary for a synced session.
-      Accepts database row ID, file-based session UUID, or snapshot UUID.
+      Accepts a session id or a snapshot UUID.
       Returns summary content with assistant attribution, all snapshot metadata, and latest job run status.
     parameters:
       - name: id
         in: path
         required: true
-        description: Session database row ID, file-based session UUID, or snapshot UUID
+        description: |
+          Session id (the JSONL filename). Not always UUID-shaped — subagent
+          transcripts use an `agent-<hex>` form — so it is not validated as a
+          uuid.
+          A snapshot UUID is also accepted here.
         schema:
           type: string
-          format: uuid
     responses:
       '200':
         description: Session summary with snapshots and job status
@@ -307,10 +317,12 @@ SyncedSessionsByIdSummary:
       - name: id
         in: path
         required: true
-        description: Session database row ID or file-based session UUID
+        description: |
+          Session id (the JSONL filename). Not always UUID-shaped — subagent
+          transcripts use an `agent-<hex>` form — so it is not validated as a
+          uuid.
         schema:
           type: string
-          format: uuid
     requestBody:
       required: true
       content:
@@ -357,10 +369,12 @@ SyncedSessionsByIdSummaryExport:
       - name: id
         in: path
         required: true
-        description: Session database row ID or file-based session UUID
+        description: |
+          Session id (the JSONL filename). Not always UUID-shaped — subagent
+          transcripts use an `agent-<hex>` form — so it is not validated as a
+          uuid.
         schema:
           type: string
-          format: uuid
       - name: format
         in: query
         description: Export format
@@ -398,10 +412,12 @@ SyncedSessionsByIdSummarySnapshotsById:
       - name: id
         in: path
         required: true
-        description: Session database row ID or file-based session UUID
+        description: |
+          Session id (the JSONL filename). Not always UUID-shaped — subagent
+          transcripts use an `agent-<hex>` form — so it is not validated as a
+          uuid.
         schema:
           type: string
-          format: uuid
       - name: snapshotId
         in: path
         required: true
@@ -430,6 +446,7 @@ SyncedSessionsSync:
     description: |
       Trigger a manual sync of session transcripts from disk to PostgreSQL.
       The sync worker normally runs automatically every 60 seconds.
+      `modified_since` filters by transcript file modification time, not session start time.
     parameters:
       - name: force
         in: query
@@ -437,6 +454,17 @@ SyncedSessionsSync:
         schema:
           type: boolean
           default: false
+      - name: assistant
+        in: query
+        description: Limit the sync to one assistant handle, such as claude-code or codex-cli
+        schema:
+          type: string
+      - name: modified_since
+        in: query
+        description: Include only transcript files modified at or after this RFC 3339 instant
+        schema:
+          type: string
+          format: date-time
     responses:
       '200':
         description: Sync result
@@ -479,3 +507,41 @@ SyncedSessionsSyncStatus:
 
       '400':
         $ref: ../components/responses.yaml#/BadRequest
+
+SyncedSessionContextBudget:
+  get:
+    operationId: getSessionContextBudget
+    tags:
+      - synced-sessions
+    summary: Explain a session's baseline context
+    description: |
+      What fills the part of the session's context window that is there before any
+      work happens. Returns the measured baseline (`sessions.context_baseline_tokens`,
+      the first non-zero usage total after the last compaction), per-input estimates
+      sized from files under the session's project path and the user config root
+      (CLAUDE.md chain, rules, knowledge, glossary, skill descriptions) plus the MCP
+      tool schemas from the manifest `mcp:build` writes, and the residual between
+      the two. Measured, estimated, and residual numbers are kept apart; the residual
+      is the unexplained difference, not system prompt content, and `unavailable`
+      names the inputs khef cannot size.
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Session id (the JSONL filename; not always UUID-shaped).
+        schema:
+          type: string
+    responses:
+      '200':
+        description: Context budget
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                session_id:
+                  type: string
+                budget:
+                  $ref: ../components/schemas.yaml#/SessionContextBudget
+      '404':
+        $ref: ../components/responses.yaml#/NotFound

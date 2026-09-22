@@ -101,7 +101,7 @@ interface JobRow {
   definition_key: string | null;
   launched_by_kind: 'manual' | 'trigger' | 'schedule' | 'mcp';
   launched_by_id: string | null;
-  notify_live_session_id: string | null;
+  notify_session_id: string | null;
   notify_os_banner: boolean;
   created_at: string;
 }
@@ -685,7 +685,7 @@ function runCode(args: {
  * Split content into batches of roughly BATCH_CHAR_LIMIT chars.
  * Splits on double-newline boundaries to avoid breaking mid-message.
  */
-function splitIntoBatches(content: string, chunkSize?: number): string[] {
+export function splitIntoBatches(content: string, chunkSize?: number): string[] {
   const limit = chunkSize || BATCH_CHAR_LIMIT;
   const batches: string[] = [];
   const segments = content.split('\n\n');
@@ -767,7 +767,7 @@ function splitByLine(content: string, batchSize?: number): string[] {
 export async function executeJob(jobId: string, opts?: { model?: string; cliFlags?: Record<string, unknown>; stepTimeoutMs?: number; batchDelayMs?: number; existingRunId?: string }): Promise<string> {
   // Load job with type key and assistant handle
   const job = await querySingle<JobRow>(
-    `SELECT j.id, jt.key as job_type_key, j.assistant_id, a.handle as assistant_handle, j.project_id, j.definition_id, jd.key as definition_key, j.launched_by_kind, j.launched_by_id, j.notify_live_session_id, j.notify_os_banner, j.created_at
+    `SELECT j.id, jt.key as job_type_key, j.assistant_id, a.handle as assistant_handle, j.project_id, j.definition_id, jd.key as definition_key, j.launched_by_kind, j.launched_by_id, j.notify_session_id, j.notify_os_banner, j.created_at
      FROM kdag.jobs j
      JOIN kdag.job_types jt ON jt.id = j.job_type_id
      JOIN assistants a ON a.id = j.assistant_id
@@ -1896,7 +1896,7 @@ export async function retryJobRun(jobId: string, runId: string, opts?: { model?:
 
   // Load job
   const job = await querySingle<JobRow>(
-    `SELECT j.id, jt.key as job_type_key, j.assistant_id, a.handle as assistant_handle, j.project_id, j.definition_id, jd.key as definition_key, j.launched_by_kind, j.launched_by_id, j.notify_live_session_id, j.notify_os_banner, j.created_at
+    `SELECT j.id, jt.key as job_type_key, j.assistant_id, a.handle as assistant_handle, j.project_id, j.definition_id, jd.key as definition_key, j.launched_by_kind, j.launched_by_id, j.notify_session_id, j.notify_os_banner, j.created_at
      FROM kdag.jobs j
      JOIN kdag.job_types jt ON jt.id = j.job_type_id
      JOIN assistants a ON a.id = j.assistant_id
@@ -2057,7 +2057,7 @@ export async function rerunJobFromStep(
 ): Promise<string> {
   // Load job
   const job = await querySingle<JobRow>(
-    `SELECT j.id, jt.key as job_type_key, j.assistant_id, a.handle as assistant_handle, j.project_id, j.definition_id, jd.key as definition_key, j.launched_by_kind, j.launched_by_id, j.notify_live_session_id, j.notify_os_banner, j.created_at
+    `SELECT j.id, jt.key as job_type_key, j.assistant_id, a.handle as assistant_handle, j.project_id, j.definition_id, jd.key as definition_key, j.launched_by_kind, j.launched_by_id, j.notify_session_id, j.notify_os_banner, j.created_at
      FROM kdag.jobs j
      JOIN kdag.job_types jt ON jt.id = j.job_type_id
      JOIN assistants a ON a.id = j.assistant_id
@@ -2464,7 +2464,7 @@ export async function trashOldSessionSnapshots(
   const useExplicit = Array.isArray(onlyIds) && onlyIds.length > 0;
   const identityScope = await getSessionIdentityScopeForSession(sessionId);
   const identityId = identityScope?.identity.id ?? null;
-  const identityMemberIds = identityScope?.members.map((member) => member.session_db_id) ?? [sessionId];
+  const identityMemberIds = identityScope?.members.map((member) => member.session_id) ?? [sessionId];
 
   let result: Array<{ id: string; affected_session_id: string }>;
   if (identityId) {
@@ -2474,7 +2474,7 @@ export async function trashOldSessionSnapshots(
               SET trashed_at = NOW(),
                   trashed_reason = 'consolidated',
                   consolidated_into_snapshot_id = $2
-            WHERE (identity_id = $1 OR (identity_id IS NULL AND session_id = ANY($4::uuid[])))
+            WHERE (identity_id = $1 OR (identity_id IS NULL AND session_id = ANY($4::text[])))
               AND id != $2
               AND id = ANY($3::uuid[])
               AND trashed_at IS NULL
@@ -2486,7 +2486,7 @@ export async function trashOldSessionSnapshots(
               SET trashed_at = NOW(),
                   trashed_reason = 'consolidated',
                   consolidated_into_snapshot_id = $2
-            WHERE (identity_id = $1 OR (identity_id IS NULL AND session_id = ANY($3::uuid[])))
+            WHERE (identity_id = $1 OR (identity_id IS NULL AND session_id = ANY($3::text[])))
               AND id != $2
               AND trashed_at IS NULL
             RETURNING id, session_id::text AS affected_session_id`,

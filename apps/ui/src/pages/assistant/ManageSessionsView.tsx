@@ -108,7 +108,7 @@ export function ManageSessionsView({ handle }: Props) {
   // alone would only reorder the current 100 rows)
   const [sort, setSort] = useState<{ field: SortField; dir: SortDir }>({ field: 'started_at', dir: 'desc' })
 
-  // Selection (keyed by DB row id)
+  // Selection (keyed by session id)
   const [selected, setSelected] = useState<Set<string>>(new Set())
 
   // Bulk delete
@@ -215,7 +215,7 @@ export function ManageSessionsView({ handle }: Props) {
     setDeleting(true)
     try {
       const result = await bulkDeleteSessions(handle, {
-        sessionIds: targets.map(s => s.session_id),
+        sessionIds: targets.map(s => s.id),
       })
       setConfirmDelete(false)
       // Old sessions may have no JSONL file left on disk, so the DB row
@@ -238,7 +238,7 @@ export function ManageSessionsView({ handle }: Props) {
       const data = await getSyncedSessions({ assistant: handle, session_id: fileUuid, limit: 1 })
       const fresh = data.sessions?.[0]
       if (fresh?.summary) {
-        setSessions(prev => prev.map(s => s.session_id === fileUuid ? { ...s, summary: fresh.summary } : s))
+        setSessions(prev => prev.map(s => s.id === fileUuid ? { ...s, summary: fresh.summary } : s))
       }
     } catch {
       // Row keeps its "done" state; the next reload will pick up the label
@@ -282,12 +282,12 @@ export function ManageSessionsView({ handle }: Props) {
         try {
           const { job } = await createKdagJob({
             definition_key: 'describe-session',
-            inputs: { session_id: session.session_id },
+            inputs: { session_id: session.id },
           })
           await runKdagJob(job.id)
           const outcome = await waitForJob(job.id)
           setSummarizeStates(prev => ({ ...prev, [session.id]: outcome === 'completed' ? 'done' : 'failed' }))
-          if (outcome === 'completed') await refreshRowSummary(session.session_id)
+          if (outcome === 'completed') await refreshRowSummary(session.id)
         } catch {
           setSummarizeStates(prev => ({ ...prev, [session.id]: 'failed' }))
         }
@@ -463,7 +463,7 @@ export function ManageSessionsView({ handle }: Props) {
                   href={`/sessions/${session.id}`}
                   onClick={(e) => { e.preventDefault(); setLocation(`/sessions/${session.id}`) }}
                 >
-                  {session.nickname || session.session_id.slice(0, 8)}
+                  {session.nickname || session.id.slice(0, 8)}
                 </a>
                 <span class={styles.colProject}>
                   {session.project?.display_name || session.project?.name || session.project?.handle || '—'}

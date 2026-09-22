@@ -36,7 +36,7 @@ const log = logger.child({ component: 'kdag-completion-notify' });
 
 // Independent channels with different scope:
 //   bell  = trigger-scoped (only triggered jobs ever bell)
-//   live_message = channel-scoped (any job with notify_live_session_id set,
+//   live_message = channel-scoped (any job with notify_session_id set,
 //                  regardless of how it was launched)
 const BELL_TOGGLE_KEY = 'notifications.triggered.bell';
 const LIVE_MESSAGE_TOGGLE_KEY = 'notifications.kdag.live_message';
@@ -69,9 +69,9 @@ export interface NotifyInput {
     definition_key: string | null;
     launched_by_kind: 'manual' | 'trigger' | 'schedule' | 'mcp';
     launched_by_id: string | null;
-    /** File UUID (sessions.session_id) of the session that should receive a
+    /** File UUID (sessions.id) of the session that should receive a
      *  live message on completion. NULL means no live message is sent. */
-    notify_live_session_id: string | null;
+    notify_session_id: string | null;
     /** Per-job opt-in for a native macOS banner on completion/failure. */
     notify_os_banner: boolean;
   };
@@ -92,7 +92,7 @@ interface TriggerRow {
 
 interface SessionRow {
   nickname: string | null;
-  session_id: string | null;
+  id: string | null;
 }
 
 /**
@@ -117,14 +117,14 @@ async function notifyInner(input: NotifyInput): Promise<void> {
   // Session enrichment is needed by multiple channels for session-bound jobs.
   // Look it up once from the transcript ref_id passed by the executor.
   let sessionNickname: string | null = null;
-  let sessionFileUuid: string | null = null;
+  let resolvedSessionId: string | null = null;
   if (sessionId) {
     const row = await querySingle<SessionRow>(
-      'SELECT nickname, session_id FROM sessions WHERE id = $1',
+      'SELECT nickname, id FROM sessions WHERE id = $1',
       [sessionId],
     );
     sessionNickname = row?.nickname ?? null;
-    sessionFileUuid = row?.session_id ?? null;
+    resolvedSessionId = row?.id ?? null;
   }
 
   // Trigger row may be gone (user deleted between launch and completion);
@@ -160,7 +160,7 @@ async function notifyInner(input: NotifyInput): Promise<void> {
     );
   });
 
-  // Channel 2: live-message to notify_live_session_id. Channel-scoped: any
+  // Channel 2: live-message to notify_session_id. Channel-scoped: any
   // job with the target set, regardless of launched_by_kind.
   await emitLiveMessage(input, { sessionNickname, triggerRow, triggerName }).catch((err) => {
     log.warn(
@@ -171,7 +171,7 @@ async function notifyInner(input: NotifyInput): Promise<void> {
 
   // Channel 4: server-side native OS banner. Channel-scoped: any job with
   // notify_os_banner set, regardless of launched_by_kind.
-  await emitOsBanner(input, { sessionNickname, sessionFileUuid, triggerRow }).catch((err) => {
+  await emitOsBanner(input, { sessionNickname, sessionId: resolvedSessionId, triggerRow }).catch((err) => {
     log.warn(
       { err: err?.message ?? String(err), jobId: input.job.id, status: input.status, channel: 'os_banner' },
       'OS banner channel failed',
@@ -304,7 +304,7 @@ async function emitSummaryReadyBell(
 }
 
 /**
- * Live-message channel. Channel-scoped: any job whose notify_live_session_id
+ * Live-message channel. Channel-scoped: any job whose notify_session_id
  * is set gets a live message on completion, regardless of how it was
  * launched. Trigger-launched jobs still honor the per-trigger
  * notify_on_completion flag so the user has a single toggle that silences
@@ -333,7 +333,7 @@ async function emitLiveMessage(input: NotifyInput, ctx: ChannelContext): Promise
   const { job, runId, status, durationMs, errorMessage } = input;
   const { sessionNickname, triggerRow } = ctx;
 
-  if (!job.notify_live_session_id) return;
+  if (!job.notify_session_id) return;
 
   const globallyEnabled = await getBooleanSetting(LIVE_MESSAGE_TOGGLE_KEY, true);
   if (!globallyEnabled) return;
@@ -352,7 +352,7 @@ async function emitLiveMessage(input: NotifyInput, ctx: ChannelContext): Promise
     errorMessage,
   });
 
-  await deliverLiveMessage(LIVE_MESSAGE_SENDER, job.notify_live_session_id, body, {
+  await deliverLiveMessage(LIVE_MESSAGE_SENDER, job.notify_session_id, body, {
     senderLabel: LIVE_MESSAGE_SENDER,
   });
 }
@@ -365,7 +365,7 @@ async function emitLiveMessage(input: NotifyInput, ctx: ChannelContext): Promise
  */
 async function emitOsBanner(
   input: NotifyInput,
-  ctx: { sessionNickname: string | null; sessionFileUuid: string | null; triggerRow: TriggerRow | null },
+  ctx: { sessionNickname: string | null; sessionId: string | null; triggerRow: TriggerRow | null },
 ): Promise<void> {
   const { job, status, durationMs, errorMessage } = input;
 
@@ -392,7 +392,7 @@ async function emitOsBanner(
   }
 
   await postOsBanner({
-    sessionFileUuid: job.notify_live_session_id ?? ctx.sessionFileUuid ?? undefined,
+    sessionId: job.notify_session_id ?? ctx.sessionId ?? undefined,
     group: `khef.kdag-job.${job.id}`,
     title: 'khef',
     subtitle,

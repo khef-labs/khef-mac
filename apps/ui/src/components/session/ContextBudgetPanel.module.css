@@ -1,0 +1,199 @@
+.panel {
+  margin: 0.5rem 0 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  font-size: var(--text-xs);
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  width: 100%;
+  padding: 0.5rem 0.75rem;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  border-radius: var(--radius-md);
+}
+
+.header:hover {
+  background: color-mix(in srgb, var(--muted) 8%, transparent);
+}
+
+.title {
+  font-weight: 600;
+}
+
+.headline {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.body {
+  padding: 0 0.75rem 0.75rem;
+}
+
+.lede {
+  margin: 0 0 0.5rem;
+  color: var(--muted);
+}
+
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+.table th,
+.table td {
+  padding: 0.3rem 0.5rem;
+  border-bottom: 1px solid var(--border-subtle);
+  vertical-align: middle;
+}
+
+.table th {
+  color: var(--muted);
+  font-weight: 500;
+  text-align: left;
+}
+
+.table tfoot td {
+  border-bottom: 0;
+  color: var(--muted);
+}
+
+/* The last body row gives up its bottom border so the footer's top border
+   wins the collapse for every cell, including the empty ones. */
+.table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.table tfoot tr:first-child td {
+  border-top: 1px solid var(--border);
+}
+
+.num {
+  text-align: right;
+  white-space: nowrap;
+}
+
+/* Stays a real table cell (no flex) so its borders take part in the
+   collapse like every other cell; the chevron aligns inline instead. */
+.label {
+  white-space: nowrap;
+}
+
+/* The global reset makes svg display:block, which would put the chevron on
+   its own line above the label text. */
+.label svg {
+  display: inline-block;
+  vertical-align: -2px;
+  margin-right: 0.35rem;
+}
+
+.rowExpandable {
+  cursor: pointer;
+}
+
+.rowExpandable:hover td {
+  background: color-mix(in srgb, var(--muted) 8%, transparent);
+}
+
+.rowUnavailable td {
+  color: var(--muted);
+}
+
+.status {
+  width: 1%;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.05rem 0.4rem;
+  border-radius: var(--radius-full);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.02em;
+}
+
+.badgePartial {
+  color: var(--warning, #d97706);
+  background: color-mix(in srgb, var(--warning, #d97706) 12%, transparent);
+}
+
+.badgeUnavailable {
+  color: var(--muted);
+  background: color-mix(in srgb, var(--muted) 15%, transparent);
+}
+
+.filesRow td {
+  padding: 0 0.5rem 0.5rem 1.75rem;
+  background: color-mix(in srgb, var(--muted) 5%, transparent);
+}
+
+.files {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.file {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.15rem 0;
+}
+
+.filePath {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+}
+
+/*
+ * A knowledge or rules file that resolved to a khef memory. Shows the memory
+ * title rather than the path, so the row reads as content instead of a
+ * filesystem detail. The path stays in the title attribute.
+ */
+.fileLink {
+  composes: filePath;
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.fileLink:hover {
+  text-decoration: underline;
+}
+
+.fileChars {
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.footer {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  margin-top: 0.5rem;
+  padding-top: 0.5rem;
+  border-top: 1px solid var(--border-subtle);
+  color: var(--text, inherit);
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.errorText {
+  color: var(--danger, #dc2626);
+}

@@ -55,6 +55,15 @@ export function SessionsPage() {
     return () => { mounted = false }
   }, [])
 
+  const subline = useMemo(() => {
+    const parts = counts
+      .filter(c => c.total > 0)
+      .map(c => `${c.total.toLocaleString()} ${c.assistant_name}`)
+    const running = counts.reduce((sum, c) => sum + (c.active || 0), 0)
+    if (running > 0) parts.push(`${running} running now`)
+    return parts.join(' \u00b7 ')
+  }, [counts])
+
   const handleTabClick = (handle: string) => {
     setActiveHandle(handle)
     setMountedTabs(prev => prev.has(handle) ? prev : new Set([...prev, handle]))
@@ -68,16 +77,38 @@ export function SessionsPage() {
       <div class={styles.header}>
         <div>
           <PageHeader title="Sessions" />
-          <p class={styles.subtitle}>Browse synced sessions across your coding assistants</p>
+          {/* Live counts replace the static subtitle and carry what the tab
+              badges used to say. */}
+          <p class={styles.subtitle} data-testid="sessions-page--subline">
+            {countsLoading ? 'Loading sessions...' : subline}
+          </p>
         </div>
-        <a
-          class={styles.liveMessagesLink}
-          href="/sessions/live-messages"
-          onClick={(e) => { e.preventDefault(); setLocation('/sessions/live-messages') }}
-          data-testid="sessions-page--live-messages-link"
-        >
-          <Inbox size={14} /> Live Messages
-        </a>
+        <div class={styles.headerActions}>
+          <a
+            class={styles.liveMessagesLink}
+            href="/sessions/live-messages"
+            onClick={(e) => { e.preventDefault(); setLocation('/sessions/live-messages') }}
+            data-testid="sessions-page--live-messages-link"
+          >
+            <Inbox size={13} /> Live Messages
+          </a>
+          <div class={styles.viewToggle}>
+            <button
+              class={clsx(styles.viewBtn, view === 'browse' && styles.viewBtnActive)}
+              onClick={() => handleViewChange('browse')}
+              data-testid="sessions-page--view-browse"
+            >
+              Browse
+            </button>
+            <button
+              class={clsx(styles.viewBtn, view === 'manage' && styles.viewBtnActive)}
+              onClick={() => handleViewChange('manage')}
+              data-testid="sessions-page--view-manage"
+            >
+              Manage
+            </button>
+          </div>
+        </div>
       </div>
 
       {countsLoading ? (
@@ -86,42 +117,24 @@ export function SessionsPage() {
         <div class={styles.empty}>No sessions synced yet.</div>
       ) : (
         <>
-          <div class={styles.tabsRow}>
-            <div class={styles.assistantTabs} role="tablist">
-              {counts.map(c => (
-                <button
-                  key={c.assistant_handle}
-                  role="tab"
-                  aria-selected={activeHandle === c.assistant_handle}
-                  class={clsx(styles.tab, activeHandle === c.assistant_handle && styles.tabActive)}
-                  onClick={() => handleTabClick(c.assistant_handle)}
-                  data-testid={`sessions-page--tab-${c.assistant_handle}`}
-                >
-                  <span>{c.assistant_name}</span>
-                  {c.active > 0 && (
-                    <span class={styles.tabBadge}>{c.active} active</span>
-                  )}
-                  <span class={styles.tabCount}>{c.total}</span>
-                </button>
-              ))}
+          {counts.length > 1 && (
+            <div class={styles.tabsRow}>
+              <div class={styles.assistantTabs} role="tablist">
+                {counts.map(c => (
+                  <button
+                    key={c.assistant_handle}
+                    role="tab"
+                    aria-selected={activeHandle === c.assistant_handle}
+                    class={clsx(styles.tab, activeHandle === c.assistant_handle && styles.tabActive)}
+                    onClick={() => handleTabClick(c.assistant_handle)}
+                    data-testid={`sessions-page--tab-${c.assistant_handle}`}
+                  >
+                    {c.assistant_name}
+                  </button>
+                ))}
+              </div>
             </div>
-            <div class={styles.viewToggle}>
-              <button
-                class={clsx(styles.viewBtn, view === 'browse' && styles.viewBtnActive)}
-                onClick={() => handleViewChange('browse')}
-                data-testid="sessions-page--view-browse"
-              >
-                Browse
-              </button>
-              <button
-                class={clsx(styles.viewBtn, view === 'manage' && styles.viewBtnActive)}
-                onClick={() => handleViewChange('manage')}
-                data-testid="sessions-page--view-manage"
-              >
-                Manage
-              </button>
-            </div>
-          </div>
+          )}
 
           {view === 'manage' && activeHandle ? (
             <ManageSessionsView handle={activeHandle} />

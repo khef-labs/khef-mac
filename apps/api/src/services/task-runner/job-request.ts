@@ -19,7 +19,7 @@
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { query, querySingle } from '../../db/client';
-import { executeJob, hasPoolCapacity } from '../kdag-executor';
+import { executeJob, hasPoolCapacity, splitIntoBatches } from '../kdag-executor';
 import { getStringSetting } from '../settings';
 import { logger } from '../../lib/logger';
 import { getSessionIdentityScopeForSession } from '../session-identities';
@@ -77,14 +77,14 @@ export interface LaunchContext {
 
 /**
  * Delivery targets requested when the job completes. The notifier shim
- * (kdag-completion-notify.ts) reads kdag.jobs.notify_live_session_id and
+ * (kdag-completion-notify.ts) reads kdag.jobs.notify_session_id and
  * kdag.jobs.notify_os_banner to decide which opt-in channels to fire.
  *
- * `liveSessionId` is the FILE UUID (sessions.session_id, varchar) — NOT the
- * DB UUID (sessions.id) — because that is the value sendLiveMessage /
- * check_live_messages address by. Callers must resolve their DB UUIDs to
- * file UUIDs before passing this in. `null` (or omitting the param entirely)
- * leaves notify_live_session_id NULL → no live message sent. osBanner defaults
+ * `liveSessionId` is the session id (`sessions.id`, varchar) — the value
+ * sendLiveMessage / check_live_messages address by. There is one session
+ * identifier now, so nothing needs resolving before it is passed in; note it
+ * is not always uuid-shaped. `null` (or omitting the param entirely) leaves
+ * notify_session_id NULL → no live message sent. osBanner defaults
  * false unless the request body explicitly carries notify_os_banner: true.
  */
 export interface NotifyTarget {
@@ -161,6 +161,24 @@ interface PreparedInput {
   refId: string | null;
 }
 
+/**
+ * What a session_summary gather actually pulled in. Captured at prepare time so
+ * the dry-run plan can report it without re-running the queries.
+ */
+interface SummaryGatherMeta {
+  sessionId: string;
+  nickname: string | null;
+  mode: 'full' | 'incremental' | 'consolidate';
+  /** Index of the first session_chunks row included (0 for full). */
+  chunkOffset: number;
+  /** Number of session_chunks rows included in the transcript. */
+  chunkCount: number;
+  /** Whether the session already has a live summary snapshot. */
+  existingSummary: boolean;
+  /** Consolidate only: how many sources were gathered. */
+  consolidate?: { snapshots: number; compactions: number; explicit: boolean };
+}
+
 interface PreparedJob {
   definitionId: string | null;
   defKey: string | null;
@@ -169,6 +187,7 @@ interface PreparedJob {
   assistantId: string;
   projectId: string | null;
   inputs: PreparedInput[];
+  summaryMeta?: SummaryGatherMeta;
 }
 
 /**
@@ -218,28 +237,23 @@ async function prepareJob(body: KdagJobRequestBody): Promise<PreparedJob> {
   }
 
   const inputs: PreparedInput[] = [];
+  let summaryMeta: SummaryGatherMeta | undefined;
 
   if (body.job_type === 'session_summary') {
     if (!body.session_id) {
       throw new KdagJobRequestError(400, 'session_id is required for session_summary jobs');
     }
 
-    let session = await querySingle<{ id: string; project_id: string | null; nickname: string | null; name: string | null; session_id: string }>(
-      'SELECT id, project_id, nickname, name, session_id FROM sessions WHERE id = $1',
+    const session = await querySingle<{ project_id: string | null; nickname: string | null; name: string | null; session_id: string }>(
+      'SELECT project_id, nickname, name, id AS session_id FROM sessions WHERE id = $1',
       [body.session_id]
     );
-    if (!session) {
-      session = await querySingle<{ id: string; project_id: string | null; nickname: string | null; name: string | null; session_id: string }>(
-        'SELECT id, project_id, nickname, name, session_id FROM sessions WHERE session_id = $1',
-        [body.session_id]
-      );
-    }
     if (!session) {
       throw new KdagJobRequestError(404, 'Session not found');
     }
 
-    const identityScope = await getSessionIdentityScopeForSession(session.id);
-    const identityMemberIds = identityScope?.members.map((member) => member.session_db_id) ?? [session.id];
+    const identityScope = await getSessionIdentityScopeForSession(session.session_id);
+    const identityMemberIds = identityScope?.members.map((member) => member.session_id) ?? [session.session_id];
 
     const existingRun = await querySingle<{ id: string; status: string }>(
       `SELECT jr.id, jr.status FROM kdag.job_runs jr
@@ -250,7 +264,7 @@ async function prepareJob(body: KdagJobRequestBody): Promise<PreparedJob> {
        WHERE jt.key = 'session_summary'
          AND it.key = 'transcript'
          AND ji.ref_type = 'session'
-         AND ji.ref_id = ANY($1::uuid[])
+         AND ji.ref_id = ANY($1::text[])
          AND jr.status IN ('pending', 'running')
        LIMIT 1`,
       [identityMemberIds]
@@ -286,7 +300,6 @@ async function prepareJob(body: KdagJobRequestBody): Promise<PreparedJob> {
         created_at: string;
         chunk_count: number | null;
         source_session_id: string;
-        source_session_file_uuid: string;
       }>;
 
       if (useExplicit) {
@@ -297,15 +310,14 @@ async function prepareJob(body: KdagJobRequestBody): Promise<PreparedJob> {
                       a.handle as assistant_handle,
                       sss.created_at,
                       sss.chunk_count,
-                      COALESCE(sss.source_session_id, sss.session_id)::text AS source_session_id,
-                      src.session_id AS source_session_file_uuid
+                      COALESCE(sss.source_session_id, sss.session_id)::text AS source_session_id
                  FROM session_summary_snapshots sss
                  JOIN sessions src ON src.id = COALESCE(sss.source_session_id, sss.session_id)
                  LEFT JOIN kdag.job_runs jr ON jr.id = sss.job_run_id
                  LEFT JOIN kdag.jobs j ON j.id = jr.job_id
                  LEFT JOIN assistants a ON a.id = j.assistant_id
                 WHERE sss.id = ANY($1::uuid[])
-                  AND (sss.identity_id = $2 OR (sss.identity_id IS NULL AND sss.session_id = ANY($3::uuid[])))
+                  AND (sss.identity_id = $2 OR (sss.identity_id IS NULL AND sss.session_id = ANY($3::text[])))
                   AND sss.trashed_at IS NULL
                 ORDER BY sss.created_at ASC`,
               [explicitIds, identityScope.identity.id, identityMemberIds]
@@ -316,8 +328,7 @@ async function prepareJob(body: KdagJobRequestBody): Promise<PreparedJob> {
                       a.handle as assistant_handle,
                       sss.created_at,
                       sss.chunk_count,
-                      COALESCE(sss.source_session_id, sss.session_id)::text AS source_session_id,
-                      src.session_id AS source_session_file_uuid
+                      COALESCE(sss.source_session_id, sss.session_id)::text AS source_session_id
                  FROM session_summary_snapshots sss
                  JOIN sessions src ON src.id = COALESCE(sss.source_session_id, sss.session_id)
                  LEFT JOIN kdag.job_runs jr ON jr.id = sss.job_run_id
@@ -327,7 +338,7 @@ async function prepareJob(body: KdagJobRequestBody): Promise<PreparedJob> {
                   AND sss.session_id = $2
                   AND sss.trashed_at IS NULL
                 ORDER BY sss.created_at ASC`,
-              [explicitIds, session.id]
+              [explicitIds, session.session_id]
             );
 
         if (snapshots.length !== explicitIds!.length) {
@@ -348,14 +359,13 @@ async function prepareJob(body: KdagJobRequestBody): Promise<PreparedJob> {
                       a.handle as assistant_handle,
                       sss.created_at,
                       sss.chunk_count,
-                      COALESCE(sss.source_session_id, sss.session_id)::text AS source_session_id,
-                      src.session_id AS source_session_file_uuid
+                      COALESCE(sss.source_session_id, sss.session_id)::text AS source_session_id
                  FROM session_summary_snapshots sss
                  JOIN sessions src ON src.id = COALESCE(sss.source_session_id, sss.session_id)
                  LEFT JOIN kdag.job_runs jr ON jr.id = sss.job_run_id
                  LEFT JOIN kdag.jobs j ON j.id = jr.job_id
                  LEFT JOIN assistants a ON a.id = j.assistant_id
-                WHERE (sss.identity_id = $1 OR (sss.identity_id IS NULL AND sss.session_id = ANY($2::uuid[])))
+                WHERE (sss.identity_id = $1 OR (sss.identity_id IS NULL AND sss.session_id = ANY($2::text[])))
                   AND sss.trashed_at IS NULL
                 ORDER BY sss.created_at ASC`,
               [identityScope.identity.id, identityMemberIds]
@@ -366,8 +376,7 @@ async function prepareJob(body: KdagJobRequestBody): Promise<PreparedJob> {
                       a.handle as assistant_handle,
                       sss.created_at,
                       sss.chunk_count,
-                      COALESCE(sss.source_session_id, sss.session_id)::text AS source_session_id,
-                      src.session_id AS source_session_file_uuid
+                      COALESCE(sss.source_session_id, sss.session_id)::text AS source_session_id
                  FROM session_summary_snapshots sss
                  JOIN sessions src ON src.id = COALESCE(sss.source_session_id, sss.session_id)
                  LEFT JOIN kdag.job_runs jr ON jr.id = sss.job_run_id
@@ -376,26 +385,25 @@ async function prepareJob(body: KdagJobRequestBody): Promise<PreparedJob> {
                 WHERE sss.session_id = $1
                   AND sss.trashed_at IS NULL
                 ORDER BY sss.created_at ASC`,
-              [session.id]
+              [session.session_id]
             );
       }
 
       const compactions = useExplicit
         ? []
-        : await query<{ chunk_index: number; content: string; source_session_id: string; source_session_file_uuid: string }>(
+        : await query<{ chunk_index: number; content: string; source_session_id: string }>(
             `SELECT sc.chunk_index,
                     sc.content,
-                    sc.session_id::text AS source_session_id,
-                    s.session_id AS source_session_file_uuid
+                    sc.session_id::text AS source_session_id
                FROM session_chunks sc
                JOIN sessions s ON s.id = sc.session_id
-               WHERE sc.session_id = ANY($1::uuid[])
+               WHERE sc.session_id = ANY($1::text[])
                  AND (
                    sc.content LIKE 'User: This session is being continued%'
                    OR sc.content LIKE '%[Tool: context_compaction]%'
                  )
                ORDER BY s.created_at ASC, sc.chunk_index ASC`,
-            [identityScope ? identityMemberIds : [session.id]]
+            [identityScope ? identityMemberIds : [session.session_id]]
           );
 
       if (snapshots.length + compactions.length < 2) {
@@ -405,11 +413,11 @@ async function prepareJob(body: KdagJobRequestBody): Promise<PreparedJob> {
       const snapshotParts = snapshots.map((snap, i) => {
         const date = new Date(snap.created_at).toISOString();
         const who = snap.assistant_handle || 'unknown';
-        return `## Summary Snapshot ${i + 1} (${who}, ${date}, source ${snap.source_session_file_uuid})\n\n${snap.content}`;
+        return `## Summary Snapshot ${i + 1} (${who}, ${date}, source ${snap.source_session_id})\n\n${snap.content}`;
       });
 
       const compactionParts = compactions.map((comp, i) => {
-        return `## Compaction ${i + 1} (source ${comp.source_session_file_uuid}, chunk ${comp.chunk_index})\n\n${comp.content}`;
+        return `## Compaction ${i + 1} (source ${comp.source_session_id}, chunk ${comp.chunk_index})\n\n${comp.content}`;
       });
 
       const joined = [...compactionParts, ...snapshotParts].join('\n\n---\n\n');
@@ -434,7 +442,16 @@ async function prepareJob(body: KdagJobRequestBody): Promise<PreparedJob> {
       }
 
       inputs.push({ typeKey: 'prompt', content: promptRow.content, refType: null, refId: null });
-      inputs.push({ typeKey: 'transcript', content: consolidatedInput, refType: 'session', refId: session.id });
+      inputs.push({ typeKey: 'transcript', content: consolidatedInput, refType: 'session', refId: session.session_id });
+      summaryMeta = {
+        sessionId: session.session_id,
+        nickname: session.nickname,
+        mode: 'consolidate',
+        chunkOffset: 0,
+        chunkCount: 0,
+        existingSummary: snapshots.length > 0,
+        consolidate: { snapshots: snapshots.length, compactions: compactions.length, explicit: useExplicit },
+      };
 
       // When the user picked a specific set, persist it so the post-step
       // soft-delete can scope to only those snapshots instead of trashing
@@ -466,7 +483,7 @@ async function prepareJob(body: KdagJobRequestBody): Promise<PreparedJob> {
       );
       const maxCurrentHolderSnapshotBoundary = snapshots.reduce(
         (acc, s) => (
-          s.source_session_id === session.id &&
+          s.source_session_id === session.session_id &&
           s.chunk_count !== null &&
           s.chunk_count > acc
             ? s.chunk_count
@@ -480,7 +497,7 @@ async function prepareJob(body: KdagJobRequestBody): Promise<PreparedJob> {
       );
       const maxCurrentHolderCompactionBoundary = compactions.reduce(
         (acc, c) => (
-          c.source_session_id === session.id && c.chunk_index + 1 > acc
+          c.source_session_id === session.session_id && c.chunk_index + 1 > acc
             ? c.chunk_index + 1
             : acc
         ),
@@ -519,7 +536,7 @@ async function prepareJob(body: KdagJobRequestBody): Promise<PreparedJob> {
                       COALESCE(sss.source_session_id, sss.session_id) AS source_session_id
                  FROM session_summaries ss
                  JOIN session_summary_snapshots sss ON sss.id = ss.current_snapshot_id
-                WHERE ss.session_id = ANY($1::uuid[])
+                WHERE ss.session_id = ANY($1::text[])
                   AND sss.trashed_at IS NULL
                 ORDER BY ss.updated_at DESC
                 LIMIT 1`,
@@ -534,21 +551,21 @@ async function prepareJob(body: KdagJobRequestBody): Promise<PreparedJob> {
              FROM session_summaries ss
              JOIN session_summary_snapshots sss ON sss.id = ss.current_snapshot_id
              WHERE ss.session_id = $1`,
-            [session.id]
+            [session.session_id]
           );
         }
         if (!summaryRow) {
           throw new KdagJobRequestError(400, 'No existing summary to update. Use full mode.');
         }
         existingSummary = summaryRow.content;
-        if (summaryRow.chunk_count !== null && summaryRow.source_session_id === session.id) {
+        if (summaryRow.chunk_count !== null && summaryRow.source_session_id === session.session_id) {
           chunkOffset = summaryRow.chunk_count;
         }
       }
 
       const chunks = await query<{ content: string }>(
         'SELECT content FROM session_chunks WHERE session_id = $1 AND chunk_index >= $2 ORDER BY chunk_index',
-        [session.id, chunkOffset]
+        [session.session_id, chunkOffset]
       );
 
       // Incremental summaries are now manual/UI/MCP only (the auto-summarize
@@ -583,7 +600,15 @@ async function prepareJob(body: KdagJobRequestBody): Promise<PreparedJob> {
       }
 
       inputs.push({ typeKey: 'prompt', content: promptText, refType: null, refId: null });
-      inputs.push({ typeKey: 'transcript', content: transcript, refType: 'session', refId: session.id });
+      inputs.push({ typeKey: 'transcript', content: transcript, refType: 'session', refId: session.session_id });
+      summaryMeta = {
+        sessionId: session.session_id,
+        nickname: session.nickname,
+        mode: isIncremental ? 'incremental' : 'full',
+        chunkOffset,
+        chunkCount: chunks.length,
+        existingSummary: isIncremental ? true : await sessionHasLiveSummary(session.session_id),
+      };
 
       // Phase 0 — persist the chunk boundary this summary covers, computed here
       // at gather time. `chunkOffset` is where this run started (0 for full, the
@@ -730,6 +755,109 @@ async function prepareJob(body: KdagJobRequestBody): Promise<PreparedJob> {
     assistantId: assistant.id,
     projectId,
     inputs,
+    summaryMeta,
+  };
+}
+
+/** True when the session (or its identity scope) currently has a live summary snapshot. */
+async function sessionHasLiveSummary(sessionId: string): Promise<boolean> {
+  const row = await querySingle<{ ok: boolean }>(
+    `SELECT TRUE AS ok
+       FROM session_summaries ss
+       JOIN session_summary_snapshots sss ON sss.id = ss.current_snapshot_id
+      WHERE ss.session_id = $1 AND sss.trashed_at IS NULL
+      LIMIT 1`,
+    [sessionId]
+  );
+  return !!row;
+}
+
+export interface KdagJobPlan {
+  job_type: string;
+  definition_key: string | null;
+  mode: 'full' | 'incremental' | 'consolidate' | null;
+  session: { id: string; nickname: string | null } | null;
+  /** Whether the session already has a live summary (a `full` run here is a regenerate). */
+  existing_summary: boolean;
+  /** session_chunks rows the transcript was built from. `total` is the boundary the new snapshot would record. */
+  input_chunks: { offset: number; count: number; total: number } | null;
+  consolidate_sources: { snapshots: number; compactions: number; explicit: boolean } | null;
+  /** Every input the job would persist, with its size. */
+  inputs: Array<{ type: string; chars: number }>;
+  transcript_chars: number;
+  /**
+   * How the definition's map_reduce step would split the transcript. `batch_count`
+   * is the number of map steps (1 when below threshold, no fan-out); `llm_calls`
+   * adds the synthesis call when fan-out happens. Null when the definition has
+   * no map_reduce step.
+   */
+  map_reduce: {
+    step_key: string;
+    threshold: number;
+    chunk_size: number;
+    below_threshold: boolean;
+    batch_count: number;
+    llm_calls: number;
+  } | null;
+}
+
+const PLAN_BATCH_CHAR_LIMIT = 50_000;
+const PLAN_MAP_REDUCE_THRESHOLD = 100_000;
+
+/**
+ * Dry run: validate the request and gather inputs exactly as createKdagJobFromRequest
+ * would, then report what the job would process — without inserting anything.
+ * Same KdagJobRequestError surface as the real create (400 for "nothing new",
+ * "no existing summary", bad consolidate sources, and so on).
+ */
+export async function planKdagJobFromRequest(body: KdagJobRequestBody): Promise<KdagJobPlan> {
+  const prepared = await prepareJob(body);
+  const inputs = prepared.inputs.map(i => ({ type: i.typeKey, chars: i.content?.length ?? 0 }));
+  const transcriptInput = prepared.inputs.find(i => i.typeKey === 'transcript');
+  const transcriptChars = transcriptInput?.content?.length ?? 0;
+
+  let mapReduce: KdagJobPlan['map_reduce'] = null;
+  if (prepared.definitionId) {
+    const step = await querySingle<{ key: string; input_config: Record<string, unknown>; config: Record<string, unknown> }>(
+      `SELECT key, input_config, config
+         FROM kdag.job_definition_steps
+        WHERE definition_id = $1 AND step_type = 'map_reduce'
+        ORDER BY step_index
+        LIMIT 1`,
+      [prepared.definitionId]
+    );
+    if (step) {
+      const inputType = (step.input_config?.input_type as string | undefined) || 'transcript';
+      const content = prepared.inputs.find(i => i.typeKey === inputType)?.content ?? '';
+      const chunkSize = (step.config?.chunk_size as number) || PLAN_BATCH_CHAR_LIMIT;
+      const threshold = (step.config?.threshold as number) ?? PLAN_MAP_REDUCE_THRESHOLD;
+      const belowThreshold = content.length <= threshold;
+      const batchCount = belowThreshold ? 1 : splitIntoBatches(content, chunkSize).length;
+      mapReduce = {
+        step_key: step.key,
+        threshold,
+        chunk_size: chunkSize,
+        below_threshold: belowThreshold,
+        batch_count: batchCount,
+        llm_calls: belowThreshold ? 1 : batchCount + 1,
+      };
+    }
+  }
+
+  const meta = prepared.summaryMeta;
+  return {
+    job_type: prepared.jobTypeKey,
+    definition_key: prepared.defKey,
+    mode: meta?.mode ?? null,
+    session: meta ? { id: meta.sessionId, nickname: meta.nickname } : null,
+    existing_summary: meta?.existingSummary ?? false,
+    input_chunks: meta && meta.mode !== 'consolidate'
+      ? { offset: meta.chunkOffset, count: meta.chunkCount, total: meta.chunkOffset + meta.chunkCount }
+      : null,
+    consolidate_sources: meta?.consolidate ?? null,
+    inputs,
+    transcript_chars: transcriptChars,
+    map_reduce: mapReduce,
   };
 }
 
@@ -752,7 +880,7 @@ export async function createKdagJobFromRequest(
   const prepared = await prepareJob(body);
 
   const job = await querySingle<{ id: string; created_at: string }>(
-    `INSERT INTO kdag.jobs (job_type_id, assistant_id, project_id, definition_id, launched_by_kind, launched_by_id, notify_live_session_id, notify_os_banner)
+    `INSERT INTO kdag.jobs (job_type_id, assistant_id, project_id, definition_id, launched_by_kind, launched_by_id, notify_session_id, notify_os_banner)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
      RETURNING id, created_at`,
     [

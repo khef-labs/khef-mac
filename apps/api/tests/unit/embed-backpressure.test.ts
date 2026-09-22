@@ -27,6 +27,62 @@ describe('PythonSidecarProvider backpressure (DBG-002 Phase 3)', () => {
   });
   afterEach(() => {
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('uses a recent successful embed instead of a stale /health probe queued behind work', async () => {
+    let now = 1_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    let healthCalls = 0;
+    let embedCalls = 0;
+    const fetchMock = vi.fn(async (url: any) => {
+      if (String(url).endsWith('/health')) {
+        healthCalls++;
+        if (healthCalls > 1) throw new Error('health probe timed out behind /embed');
+        return healthOk();
+      }
+      embedCalls++;
+      return embedOk();
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const provider = new PythonSidecarProvider({
+      provider: 'python-sidecar', serverUrl: 'http://127.0.0.1:9100',
+      // No spawn fallback: a false-absent verdict must be visible as a failure.
+    });
+
+    await expect(provider.embed(['first'])).resolves.toEqual(OK_EMBEDDING);
+    now += 55_000; // still inside the cached successful health-check interval
+    await expect(provider.embed(['second'])).resolves.toEqual(OK_EMBEDDING);
+    now += 6_000; // health cache expired, but /embed succeeded only six seconds ago
+    await expect(provider.embed(['third'])).resolves.toEqual(OK_EMBEDDING);
+    expect(healthCalls).toBe(1);
+    expect(embedCalls).toBe(3);
+    expect(spawnSpy).not.toHaveBeenCalled();
+  });
+
+  it('probes again after the recent-success window expires, so a dead server is not immortal', async () => {
+    let now = 1_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    let healthCalls = 0;
+    let embedCalls = 0;
+    vi.stubGlobal('fetch', vi.fn(async (url: any) => {
+      if (String(url).endsWith('/health')) {
+        healthCalls++;
+        if (healthCalls > 1) throw new Error('ECONNREFUSED');
+        return healthOk();
+      }
+      embedCalls++;
+      return embedOk();
+    }));
+    const provider = new PythonSidecarProvider({
+      provider: 'python-sidecar', serverUrl: 'http://127.0.0.1:9100',
+    });
+
+    await expect(provider.embed(['first'])).resolves.toEqual(OK_EMBEDDING);
+    now += 61_000;
+    await expect(provider.embed(['after expiry'])).rejects.toBeInstanceOf(TransientEmbedError);
+    expect(healthCalls).toBe(2);
+    expect(embedCalls).toBe(1);
   });
 
   it('retries the server (not spawn) when a healthy server fails a request transiently', async () => {

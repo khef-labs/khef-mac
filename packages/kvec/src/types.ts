@@ -158,6 +158,16 @@ export interface IngestContentOptions {
   language?: string;
   /** Additional metadata stored on tracked_file and propagated to chunks */
   metadata?: Record<string, unknown>;
+  /**
+   * Target chunk size in tokens, forwarded to the chunker. Omit to use the
+   * chunker's own default (460 for TokenAwareChunker, 430 for MarkdownChunker).
+   *
+   * The chunker converts this to characters with an assumed chars-per-token
+   * ratio, so it is a request, not a guarantee: the resulting chunks can still
+   * exceed the model's real token limit when the text tokenizes more densely
+   * than the assumed ratio.
+   */
+  chunkSizeTokens?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -292,9 +302,17 @@ export function isEmbeddableChunk(chunk: ChunkResult): boolean {
 }
 
 export interface ChunkerOptions {
-  /** Target chunk size in tokens */
+  /**
+   * Target chunk size in tokens. Must be a positive integer, and must exceed
+   * `overlapTokens` after conversion to characters — otherwise the chunking
+   * window cannot advance. Implementations throw RangeError rather than
+   * looping or returning malformed chunks.
+   */
   chunkSizeTokens?: number;
-  /** Overlap between chunks in tokens */
+  /**
+   * Overlap between chunks in tokens. Must be a non-negative integer; zero
+   * requests adjacent, non-overlapping chunks.
+   */
   overlapTokens?: number;
   /** Model name for token estimation */
   modelName?: string;

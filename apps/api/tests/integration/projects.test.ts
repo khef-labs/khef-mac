@@ -27,6 +27,40 @@ describe('Project Integration Tests', () => {
 
   beforeEach(async () => {
     await client.query('TRUNCATE projects CASCADE');
+    await client.query('DELETE FROM vector_delete_queue');
+  });
+
+  describe('Delete Project', () => {
+    it('queues every deleted memory for vector cleanup before cascading', async () => {
+      const projectRes = await app.inject({
+        method: 'POST', url: '/api/projects', payload: { name: 'Delete With Memories' }
+      });
+      const projectId = JSON.parse(projectRes.payload).project.id as string;
+      const typeRes = await client.query('SELECT id FROM memory_types WHERE name = $1', ['decision']);
+      const statusRes = await client.query(
+        'SELECT id FROM memory_type_statuses WHERE memory_type_id = $1 AND status_value = $2',
+        [typeRes.rows[0].id, 'proposed']
+      );
+      const memories = await client.query(
+        `INSERT INTO memories (project_id, content, memory_type_id, status_id, status_updated_at, handle, title)
+         VALUES ($1, 'First', $2, $3, NOW(), 'delete-first', 'First'),
+                ($1, 'Second', $2, $3, NOW(), 'delete-second', 'Second')
+         RETURNING id`,
+        [projectId, typeRes.rows[0].id, statusRes.rows[0].id]
+      );
+
+      const response = await app.inject({ method: 'DELETE', url: `/api/projects/${projectId}` });
+      expect(response.statusCode).toBe(204);
+      const remaining = await client.query('SELECT id FROM memories WHERE project_id = $1', [projectId]);
+      expect(remaining.rows).toHaveLength(0);
+      const queued = await client.query(
+        'SELECT memory_id FROM vector_delete_queue WHERE memory_id = ANY($1::uuid[]) ORDER BY memory_id',
+        [memories.rows.map((row) => row.id)]
+      );
+      expect(queued.rows.map((row) => row.memory_id)).toEqual(
+        memories.rows.map((row) => row.id).sort()
+      );
+    });
   });
 
   describe('List Projects', () => {
@@ -190,6 +224,113 @@ describe('Project Integration Tests', () => {
       const body = JSON.parse(res.payload);
       expect(body.projects.length).toBe(1);
       expect(body.projects[0].handle).toBe('khef-core');
+    });
+  });
+
+  describe('Update Project Handle', () => {
+    async function createProject(name: string, handle: string) {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/projects',
+        payload: { name, handle }
+      });
+      return JSON.parse(res.payload).project;
+    }
+
+    it('should update a project handle', async () => {
+      const project = await createProject('Rename Me', 'rename-me');
+
+      const response = await app.inject({
+        method: 'PATCH',
+        url: `/api/projects/${project.id}`,
+        payload: { handle: 'renamed' }
+      });
+
+      expect(response.statusCode).toBe(200);
+      const body = JSON.parse(response.payload);
+      expect(body.project.handle).toBe('renamed');
+
+      const rows = await client.query('SELECT handle FROM projects WHERE id = $1', [project.id]);
+      expect(rows.rows[0].handle).toBe('renamed');
+    });
+
+    it('should update handle alongside other fields', async () => {
+      const project = await createProject('Combo', 'combo');
+
+      const response = await app.inject({
+        method: 'PATCH',
+        url: `/api/projects/${project.id}`,
+        payload: { handle: 'combo-two', display_name: 'Combo Two' }
+      });
+
+      expect(response.statusCode).toBe(200);
+      const body = JSON.parse(response.payload);
+      expect(body.project.handle).toBe('combo-two');
+      expect(body.project.display_name).toBe('Combo Two');
+    });
+
+    it('should reject an invalid handle format', async () => {
+      const project = await createProject('Bad Handle', 'bad-handle');
+
+      const response = await app.inject({
+        method: 'PATCH',
+        url: `/api/projects/${project.id}`,
+        payload: { handle: 'Not A Handle' }
+      });
+
+      expect(response.statusCode).toBe(400);
+      expect(JSON.parse(response.payload).error).toContain('Invalid handle format');
+    });
+
+    it('should reject a handle already taken by another project', async () => {
+      await createProject('First', 'first-project');
+      const second = await createProject('Second', 'second-project');
+
+      const response = await app.inject({
+        method: 'PATCH',
+        url: `/api/projects/${second.id}`,
+        payload: { handle: 'first-project' }
+      });
+
+      expect(response.statusCode).toBe(409);
+    });
+
+    it('should allow patching a project with its own unchanged handle', async () => {
+      const project = await createProject('Same', 'same-handle');
+
+      const response = await app.inject({
+        method: 'PATCH',
+        url: `/api/projects/${project.id}`,
+        payload: { handle: 'same-handle', description: 'updated' }
+      });
+
+      expect(response.statusCode).toBe(200);
+      const body = JSON.parse(response.payload);
+      expect(body.project.handle).toBe('same-handle');
+      expect(body.project.description).toBe('updated');
+    });
+
+    it('should refuse to rename the reserved user project', async () => {
+      const project = await createProject('User', 'user');
+
+      const response = await app.inject({
+        method: 'PATCH',
+        url: `/api/projects/${project.id}`,
+        payload: { handle: 'not-user' }
+      });
+
+      expect(response.statusCode).toBe(400);
+      expect(JSON.parse(response.payload).error).toContain('reserved');
+    });
+
+    it('should return 404 when renaming a nonexistent project', async () => {
+      const response = await app.inject({
+        method: 'PATCH',
+        url: '/api/projects/00000000-0000-0000-0000-000000000000',
+        payload: { handle: 'ghost' }
+      });
+
+      expect(response.statusCode).toBe(404);
     });
   });
 

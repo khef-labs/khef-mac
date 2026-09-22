@@ -62,21 +62,18 @@ export function SessionResultsList({ results, isLoading, hasQuery }: SessionResu
   const handleResultClick = async (result: SessionSearchResult) => {
     const from = encodeURIComponent(searchString ? `/search?${searchString}` : '/search')
 
-    // Use db_id directly if available from enrichment
-    if (result.db_id) {
-      setLocation(`/sessions/${result.db_id}?from=${from}`)
-      return
-    }
-
-    // Fall back to lookup
+    // There is one session identifier now, but a search hit still may not have a synced
+    // session row behind it: kvec can hold docs for transcripts that were never synced, or
+    // whose session was deleted. Navigating straight to /sessions/<id> would 404 for those,
+    // so the existence check stays and the raw-file view remains the fallback.
     try {
       const data = await getSyncedSession(result.session_id, false)
       if (data.session) {
-        setLocation(`/sessions/${data.session.id}?from=${from}`)
+        setLocation(`/sessions/${result.session_id}?from=${from}`)
         return
       }
     } catch {
-      // Session not synced yet — fall back to raw file view
+      // Not synced — fall through to the raw file view below.
     }
 
     const handle = result.assistant_handle || 'claude-code'

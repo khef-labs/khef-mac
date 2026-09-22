@@ -142,7 +142,7 @@ export async function handleTool(
       const current = args.from_session_id ? null : (await resolveCurrentSession(client)).session;
       const result = await client.sendLiveMessage(
         args.to_session_id as string,
-        (args.from_session_id as string | undefined) || current?.session_id,
+        (args.from_session_id as string | undefined) || current?.id,
         args.content as string,
         (args.from_nickname as string | undefined) || current?.nickname
       );
@@ -156,7 +156,7 @@ export async function handleTool(
       const peek = (args.peek as boolean) || false;
       const sessionId = args.session_id
         ? args.session_id as string
-        : (await resolveCurrentSession(client)).session?.session_id;
+        : (await resolveCurrentSession(client)).session?.id;
       const result = await client.checkLiveMessages(
         sessionId,
         { limit, peek }
@@ -169,7 +169,7 @@ export async function handleTool(
     case "delete_live_message": {
       const fromSessionId = args.from_session_id
         ? args.from_session_id as string
-        : (await resolveCurrentSession(client)).session?.session_id;
+        : (await resolveCurrentSession(client)).session?.id;
       const result = await client.deleteLiveMessage(
         args.to_session_id as string,
         args.message_id as string,
@@ -200,7 +200,7 @@ export async function handleTool(
     case "count_live_messages": {
       const sessionId = args.session_id
         ? args.session_id as string
-        : (await resolveCurrentSession(client)).session?.session_id;
+        : (await resolveCurrentSession(client)).session?.id;
       const result = await client.countLiveMessages(sessionId);
       return {
         content: [{ type: "text", text: formatLiveCount(result) }],

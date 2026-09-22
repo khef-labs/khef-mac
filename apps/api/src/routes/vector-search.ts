@@ -8,8 +8,10 @@ import { spawn } from 'child_process';
 import { promises as fsp } from 'fs';
 import os from 'os';
 import path from 'path';
-import pool, { querySingle } from '../db/client';
+import pool, { query, querySingle } from '../db/client';
 import { getMemoriesCollection, getSourceCollection, getCommitsCollection, getOrCreateDocsCollection } from '../services/kvec-service';
+import { getSemanticCandidates } from '../services/memory-semantic-candidates';
+import { isUuid } from '../utils/uuid';
 import { sanitizeRef } from '../services/git';
 
 // ---------------------------------------------------------------------------
@@ -164,44 +166,96 @@ const vectorSearch: FastifyPluginAsync = async (fastify) => {
       return reply.status(400).send({ error: 'q (query) is required' });
     }
 
-    // Build metadata filter
-    const filter: Record<string, unknown> = {};
-    if (project_id) filter.project_id = project_id;
-    if (type) filter.type = type;
-
-    // Query kvec — handles embedding generation internally
-    const collection = await getMemoriesCollection();
-    const vectorResults = await collection.query(q, {
-      limit,
-      filter: Object.keys(filter).length > 0 ? filter : undefined,
-    });
-
-    if (vectorResults.length === 0) {
-      return {
-        memories: [],
-        pagination: { total_count: 0, limit, offset: 0, has_more: false },
-      };
+    // Validate before any semantic work. project_id lands in `m.project_id = $n`,
+    // which Postgres infers as uuid — a malformed value raises 22P02 and would
+    // surface as a 500 whenever candidates exist, or pass silently as a 200 when
+    // they do not, because the eligibility query never runs. Matches the keyword
+    // route's contract.
+    if (project_id && !isUuid(project_id)) {
+      return reply.status(400).send({ error: 'project_id must be a UUID' });
     }
 
-    // Deduplicate by memory_id (take highest score per memory)
-    const memoryScores = new Map<string, number>();
-    for (const result of vectorResults) {
-      const memoryId = (result.metadata as Record<string, unknown>)?.memory_id as string;
-      if (!memoryId) continue;
-      const existing = memoryScores.get(memoryId);
-      if (!existing || result.score > existing) {
-        memoryScores.set(memoryId, result.score);
+    // Metadata pushdown for kvec. This is an optimization, never the
+    // enforcement mechanism — the authoritative predicate is built below.
+    const filter: Record<string, unknown> = {};
+    if (project_id) filter.project_id = project_id;
+
+    // Build the authoritative eligibility predicate in PostgreSQL. The kvec
+    // pushdown above is an optimization only — chunk metadata is a denormalized
+    // copy written at embed time, so a stale or wrong value there could admit an
+    // off-project or off-type memory. PG decides eligibility; pushdown just
+    // narrows what PG has to consider.
+    const filterConditions: string[] = [];
+    const filterParams: any[] = [];
+
+    if (project_id) {
+      filterConditions.push(`m.project_id = $${filterParams.length + 1}`);
+      filterParams.push(project_id);
+    }
+
+    if (type) {
+      const typeResult = await query<{ id: string; is_parent_type: boolean }>(
+        'SELECT id, is_parent_type FROM memory_types WHERE name = $1',
+        [type],
+      );
+      if (typeResult.length === 0) {
+        return reply.status(400).send({ error: `Invalid memory type: ${type}` });
+      }
+      if (typeResult[0].is_parent_type) {
+        // Knowledge-family expansion, matching the keyword routes: filtering by
+        // a parent type includes its children.
+        const family = await query<{ id: string }>(
+          'SELECT id FROM memory_types WHERE id = $1 OR parent_id = $1',
+          [typeResult[0].id],
+        );
+        filterConditions.push(`m.memory_type_id = ANY($${filterParams.length + 1})`);
+        filterParams.push(family.map((r) => r.id));
+
+        // Deliberately NO type pushdown for a parent type. kvec chunk metadata
+        // stores the CONCRETE type, and its filter is JSONB containment (`@>`),
+        // which is equality with no OR/IN form. Pushing {type:'knowledge'} would
+        // be applied before PG ever sees the rows, hiding every child chunk —
+        // measured on the live index as 6 reachable vs 511 hidden (context 413,
+        // pattern 81, commands 17). Scanning wider and letting PG narrow is the
+        // only correct option until kvec can express a set.
+      } else {
+        filterConditions.push(`m.memory_type_id = $${filterParams.length + 1}`);
+        filterParams.push(typeResult[0].id);
+        // A concrete type matches chunk metadata exactly, so pushdown is safe.
+        filter.type = type;
       }
     }
 
-    const memoryIds = [...memoryScores.keys()];
+    const filterClause = filterConditions.length > 0
+      ? filterConditions.join(' AND ') + ' AND '
+      : '';
 
-    if (memoryIds.length === 0) {
+    // Candidate retrieval goes through the shared adapter so this route, hybrid
+    // retrieval, and unified_search cannot drift on dedup, over-fetch,
+    // eligibility, or authority.
+    const collection = await getMemoriesCollection();
+    const semantic = await getSemanticCandidates({
+      q,
+      limit,
+      source: collection,
+      filterClause,
+      filterParams,
+      pushdownFilter: Object.keys(filter).length > 0 ? filter : undefined,
+    });
+
+    if (semantic.candidates.length === 0) {
       return {
         memories: [],
         pagination: { total_count: 0, limit, offset: 0, has_more: false },
       };
     }
+
+    // Adjusted score is the ranking value; raw similarity is what the response
+    // has always called semantic_score, and that meaning is preserved.
+    const memoryScores = new Map(
+      semantic.candidates.map((c) => [c.memoryId, c.rawSimilarity]),
+    );
+    const memoryIds = semantic.candidates.slice(0, limit).map((c) => c.memoryId);
 
     // Fetch memories from PostgreSQL
     const memoriesResult = await pool.query<MemoryRow>(`

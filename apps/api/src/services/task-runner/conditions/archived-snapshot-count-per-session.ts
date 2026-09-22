@@ -28,7 +28,7 @@ interface ArchivedSnapshotCountConfig {
 }
 
 interface CandidateRow {
-  id: string;
+  session_id: string;
   identity_id: string | null;
   live_snapshot_count: string;
   pending_runs: string;
@@ -73,9 +73,9 @@ export const archivedSnapshotCountPerSessionEvaluator: ConditionEvaluator = {
         return [];
       }
       params.push(config.session_id);
-      // Accept either the DB row id (uuid) or the original file UUID (varchar).
-      // Cast s.id to text so pg type inference handles the OR cleanly.
-      sessionFilter = '(s.id::text = $1 OR s.session_id = $1)';
+      // One session identifier now: sessions.id. Not all are UUID-shaped -- subagent
+      // transcripts use an agent-<hex> form -- so the column stays varchar.
+      sessionFilter = 's.id = $1';
     }
     params.push(threshold);
     const thresholdParamIdx = params.length;
@@ -88,13 +88,13 @@ export const archivedSnapshotCountPerSessionEvaluator: ConditionEvaluator = {
     // Pending/running/queued summary jobs are checked over the same scope.
     const rows = await query<CandidateRow>(
       `WITH scoped_sessions AS (
-         SELECT s.id, s.session_id
+         SELECT s.id
            FROM sessions s
           WHERE ${sessionFilter}
        ),
        identity_candidates AS (
          SELECT
-           si.current_session_id AS id,
+           si.current_session_id AS session_id,
            si.id AS identity_id,
            COUNT(DISTINCT sss.id)::text AS live_snapshot_count,
            COALESCE(pending.cnt, 0)::text AS pending_runs
@@ -126,7 +126,7 @@ export const archivedSnapshotCountPerSessionEvaluator: ConditionEvaluator = {
        ),
        legacy_candidates AS (
          SELECT
-           s.id,
+           s.id AS session_id,
            NULL::uuid AS identity_id,
            COUNT(sss.id)::text AS live_snapshot_count,
            COALESCE(pending.cnt, 0)::text AS pending_runs
@@ -152,11 +152,11 @@ export const archivedSnapshotCountPerSessionEvaluator: ConditionEvaluator = {
         WHERE sim.session_id IS NULL
         GROUP BY s.id, pending.cnt
        )
-       SELECT id::text, identity_id::text, live_snapshot_count, pending_runs
+       SELECT session_id::text, identity_id::text, live_snapshot_count, pending_runs
          FROM identity_candidates
         WHERE live_snapshot_count::int > $${thresholdParamIdx}
        UNION ALL
-       SELECT id::text, identity_id::text, live_snapshot_count, pending_runs
+       SELECT session_id::text, identity_id::text, live_snapshot_count, pending_runs
          FROM legacy_candidates
         WHERE live_snapshot_count::int > $${thresholdParamIdx}`,
       params
@@ -169,11 +169,11 @@ export const archivedSnapshotCountPerSessionEvaluator: ConditionEvaluator = {
       if (liveCount <= threshold) continue;
 
       matches.push({
-        dedupeKey: row.identity_id ? `identity:${row.identity_id}` : `session:${row.id}`,
+        dedupeKey: row.identity_id ? `identity:${row.identity_id}` : `session:${row.session_id}`,
         override: {
           job_type: 'session_summary',
           mode: 'consolidate',
-          session_id: row.id,
+          session_id: row.session_id,
         },
       });
     }

@@ -89,7 +89,7 @@ export function KeywordSessionResultsList({ results, isLoading, hasQuery }: Keyw
       <div class={styles.list}>
         {results.map((result, i) => (
           <div
-            key={`${result.session_id}-${result.chunk_index}-${i}`}
+            key={`${result.id}-${result.chunk_index}-${i}`}
             class={styles.card}
             onClick={() => handleResultClick(result)}
           >
@@ -99,9 +99,9 @@ export function KeywordSessionResultsList({ results, isLoading, hasQuery }: Keyw
                   {result.project_handle}
                 </span>
               )}
-              {(result.nickname || result.session_id) && (
+              {(result.nickname || result.id) && (
                 <span class={styles.sessionLabel}>
-                  {result.nickname || result.session_id.slice(0, 8)}
+                  {result.nickname || result.id.slice(0, 8)}
                 </span>
               )}
               <span class={styles.score}>

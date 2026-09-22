@@ -50,7 +50,18 @@ export function formatSearchResults(data: any, query?: string): string {
 
   // Header
   const queryPart = query ? `: "${query}"` : '';
-  lines.push(`# Search${queryPart} (${memories.length} results, ${total} total)`);
+  const approx = pagination?.total_count_is_exact === false ? '+' : '';
+  lines.push(`# Search${queryPart} (${memories.length} results, ${total}${approx} total)`);
+
+  // Degradation must be visible. A hybrid search that silently fell back to
+  // keyword looks like a complete result set, so an agent would conclude the
+  // corpus has nothing rather than that retrieval was impaired.
+  const meta = data.search_meta;
+  if (meta?.degraded) {
+    lines.push(`> Semantic retrieval unavailable (${meta.reason}) — keyword results only.`);
+  } else if (meta?.exact_identifier_short_circuit) {
+    lines.push('> Exact identifier match — keyword results only.');
+  }
   lines.push('');
 
   if (memories.length === 0) {
@@ -69,9 +80,17 @@ export function formatSearchResults(data: any, query?: string): string {
   if (pagination && pagination.has_more) {
     const limit = pagination.limit || 20;
     const page = Math.floor(offset / limit) + 1;
-    const totalPages = Math.ceil(total / limit);
     lines.push('');
-    lines.push(`Page ${page} of ${totalPages} (${limit} per page)`);
+    if (pagination.total_count_is_exact === false) {
+      // A page TOTAL is unknowable here. Fused retrieval counts the union
+      // inside a bounded candidate window, so `total` is a lower bound —
+      // dividing it by the page size would present a floor as a ceiling, which
+      // is a worse lie than the raw number because it looks authoritative.
+      lines.push(`Page ${page} (${limit} per page, more results available — next offset ${offset + limit})`);
+    } else {
+      const totalPages = Math.ceil(total / limit);
+      lines.push(`Page ${page} of ${totalPages} (${limit} per page)`);
+    }
   }
 
   return lines.join('\n').trimEnd();

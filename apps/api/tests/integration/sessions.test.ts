@@ -494,9 +494,9 @@ describe('Session File Management Integration Tests', () => {
     it('should report db_deleted for synced rows whose files are already gone', async () => {
       const orphanUuid = 'f2bb2222-0000-0000-0000-000000000099';
       const a = await client.query("SELECT id FROM assistants WHERE handle = 'claude-code'");
-      await client.query('DELETE FROM sessions WHERE session_id = $1', [orphanUuid]);
+      await client.query('DELETE FROM sessions WHERE id = $1', [orphanUuid]);
       await client.query(
-        `INSERT INTO sessions (session_id, assistant_id, file_path) VALUES ($1, $2, $3)`,
+        `INSERT INTO sessions (id, assistant_id, file_path) VALUES ($1, $2, $3)`,
         [orphanUuid, a.rows[0].id, '/tmp/long-gone.jsonl']
       );
 
@@ -512,7 +512,7 @@ describe('Session File Management Integration Tests', () => {
       expect(body.deleted).toBe(0); // no JSONL file on disk
       expect(body.db_deleted).toBe(1); // synced DB row removed
 
-      const remaining = await client.query('SELECT 1 FROM sessions WHERE session_id = $1', [orphanUuid]);
+      const remaining = await client.query('SELECT 1 FROM sessions WHERE id = $1', [orphanUuid]);
       expect(remaining.rows).toHaveLength(0);
     });
 

@@ -4,6 +4,9 @@ import styles from './MemoryContextMenu.module.css'
 
 interface SessionContextMenuProps {
   sessionId: string
+  copyValue?: string
+  copyLabel?: string
+  copyText?: string
   nickname?: string
   position: { x: number; y: number }
   onClose: () => void
@@ -16,6 +19,9 @@ interface SessionContextMenuProps {
 
 export function SessionContextMenu({
   sessionId,
+  copyValue,
+  copyLabel = 'Copy UUID',
+  copyText,
   position,
   onClose,
   onShowToast,
@@ -28,8 +34,19 @@ export function SessionContextMenu({
 
   const copyId = async () => {
     try {
-      await navigator.clipboard.writeText(sessionId)
-      onShowToast?.('UUID copied')
+      await navigator.clipboard.writeText(copyValue ?? sessionId)
+      onShowToast?.(copyValue ? 'Reference copied' : 'UUID copied')
+      onClose()
+    } catch (err) {
+      console.error('Failed to copy:', err)
+    }
+  }
+
+  const copySegmentText = async () => {
+    if (copyText === undefined) return
+    try {
+      await navigator.clipboard.writeText(copyText)
+      onShowToast?.('Text copied')
       onClose()
     } catch (err) {
       console.error('Failed to copy:', err)
@@ -80,6 +97,7 @@ export function SessionContextMenu({
   const getClampedPosition = () => {
     const menuWidth = 220
     const itemCount = 1 +
+      (copyText !== undefined ? 1 : 0) +
       (onDescribe ? 1 : 0) +
       (onOpen ? 1 : 0) +
       (onCopyResume ? 1 : 0) +
@@ -139,12 +157,22 @@ export function SessionContextMenu({
           <Sparkles size={14} class={styles.copyIcon} />
         </button>
       )}
+      {copyText !== undefined && (
+        <button
+          type="button"
+          class={styles.menuItem}
+          onClick={copySegmentText}
+        >
+          <span>Copy text</span>
+          <Copy size={14} class={styles.copyIcon} />
+        </button>
+      )}
       <button
         type="button"
         class={styles.menuItem}
         onClick={copyId}
       >
-        <span>Copy UUID</span>
+        <span>{copyLabel}</span>
         <Copy size={14} class={styles.copyIcon} />
       </button>
       {onCopyResume && (

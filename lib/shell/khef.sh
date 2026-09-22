@@ -74,6 +74,7 @@ clearname() {
 # Usage:
 #   kcr                  # open code-review for repo at $PWD
 #   kcr --print          # print the URL instead of opening it
+#   kfcr                 # same thing, kf-prefixed alias
 kcr() {
     local print_only=0
     if [ "${1:-}" = "--print" ] || [ "${1:-}" = "-p" ]; then
@@ -145,6 +146,9 @@ kcr() {
         printf '%s\n' "$url"
     fi
 }
+
+# kf-prefixed alias so the helper sits alongside kf / kv / kfr.
+alias kfcr="kcr"
 
 # Source assistant-specific helpers when present. Each file is self-contained
 # and uses `KHEF_DIR`/`KHEF_API` set above.

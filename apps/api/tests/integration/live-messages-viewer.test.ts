@@ -38,9 +38,9 @@ async function registerSession(
   );
   if (a.rowCount === 0) throw new Error('claude-code assistant missing');
   await client.query(
-    `INSERT INTO sessions (session_id, assistant_id, file_path, status, nickname, last_seen_at, ended_at)
+    `INSERT INTO sessions (id, assistant_id, file_path, status, nickname, last_seen_at, ended_at)
      VALUES ($1, $2, $3, $4, $5, NOW(), $6)
-     ON CONFLICT (assistant_id, session_id) DO UPDATE
+     ON CONFLICT (id) DO UPDATE
        SET status = EXCLUDED.status,
            nickname = EXCLUDED.nickname,
            last_seen_at = NOW(),
@@ -51,7 +51,7 @@ async function registerSession(
 
 async function createIdentity(client: Client, name: string, currentSessionUuid: string, memberSessionUuids: string[]) {
   const current = await client.query<{ id: string }>(
-    `SELECT id FROM sessions WHERE session_id = $1`,
+    `SELECT id FROM sessions WHERE id = $1`,
     [currentSessionUuid],
   );
   const identity = await client.query<{ id: string }>(
@@ -63,7 +63,7 @@ async function createIdentity(client: Client, name: string, currentSessionUuid: 
   for (const sessionUuid of memberSessionUuids) {
     await client.query(
       `INSERT INTO session_identity_members (identity_id, session_id)
-       SELECT $1, id FROM sessions WHERE session_id = $2`,
+       SELECT $1, id FROM sessions WHERE id = $2`,
       [identity.rows[0].id, sessionUuid],
     );
   }
@@ -96,7 +96,7 @@ describe('Live message viewer endpoints', () => {
   afterAll(async () => {
     await clearRedis();
     await client.query(`DELETE FROM session_identities WHERE normalized_name IN ('hana')`);
-    await client.query(`DELETE FROM sessions WHERE session_id = ANY($1::text[])`, [[SESS_A, SESS_B, SESS_C]]);
+    await client.query(`DELETE FROM sessions WHERE id = ANY($1::text[])`, [[SESS_A, SESS_B, SESS_C]]);
     if (ORIGINAL_PREFIX === undefined) {
       delete process.env.LIVE_MESSAGES_KEY_PREFIX;
     } else {
@@ -109,7 +109,7 @@ describe('Live message viewer endpoints', () => {
   beforeEach(async () => {
     await clearRedis();
     await client.query(`DELETE FROM session_identities WHERE normalized_name IN ('hana')`);
-    await client.query(`DELETE FROM sessions WHERE session_id = ANY($1::text[])`, [[SESS_A, SESS_B, SESS_C]]);
+    await client.query(`DELETE FROM sessions WHERE id = ANY($1::text[])`, [[SESS_A, SESS_B, SESS_C]]);
   });
 
   it('GET /api/live-messages returns an empty overview when nothing is queued', async () => {

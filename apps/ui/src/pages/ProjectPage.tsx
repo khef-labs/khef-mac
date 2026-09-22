@@ -23,7 +23,9 @@ import {
   importGoogleDoc,
   setMemoryMetadataField,
   deleteMemoryMetadataField,
+  getProjectContextBudget,
 } from '../lib/api'
+import { ContextBudgetPanel } from '../components/session'
 import { whatIsIt, type EntityHit } from '../lib/whatIsIt'
 import { MEMORY_TYPES, getTypeLabel, buildTypeHierarchy, uniqueTypeList } from '../lib/memoryTypes'
 import { setNavContext } from '../lib/navContext'
@@ -34,7 +36,7 @@ import {
   getNextProjectId,
   getProjectPositionInfo,
 } from '../lib/projectNavContext'
-import { loadSession, saveSession } from '../lib/store'
+import { clearProjectReturn, loadSession, saveSession } from '../lib/store'
 import type { Memory, Pagination, SessionContext, MemoryType } from '../types'
 import { ProjectContentStyleCard } from './memory-page/ProjectContentStyleCard'
 import styles from './ProjectPage.module.css'
@@ -44,6 +46,25 @@ interface Props {
 }
 
 const PAGE_SIZE_OPTIONS = [20, 50, 100]
+
+const DEFAULT_PROJECT_FILTERS: ProjectFilterValues = {
+  type: '',
+  subtype: '',
+  tag: '',
+  handle: '',
+  status: '',
+  sort_field: 'created_at',
+  sort_dir: 'desc',
+  date: '',
+  date_from: '',
+  date_to: '',
+  date_range_mode: false,
+  pinned: '',
+  syncedClaude: '',
+  syncedCodex: '',
+  minLength: '',
+  search_mode: '',
+}
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
@@ -57,6 +78,20 @@ const STATUS_FALLBACK: Record<string, string[]> = {
   knowledge: ['current', 'deprecated'],
 }
 
+// Subagent session transcripts are named `agent-<hex>`, not a UUID. Accepting that
+// shape here is what lets one be pasted into the id box at all — the id lookup is
+// gated on this parser, so a session id it rejects never reaches whatIsIt().
+// Deliberately narrow: a bare hex word would collide with ordinary search terms.
+//
+// This parser also accepts a comma-separated list, but the multi-id path is
+// memory-only by design (no cross-entity fallback), so `agent-a,agent-b` resolves
+// nothing. Single paste is the supported way to reach a session.
+const AGENT_ID_PATTERN = /^agent-[0-9a-f]+$/i
+
+function isPasteableId(token: string): boolean {
+  return UUID_PATTERN.test(token) || AGENT_ID_PATTERN.test(token)
+}
+
 function parseMemoryIdQuery(value: string): string[] | null {
   if (!value) return null
   const tokens = value
@@ -66,7 +101,7 @@ function parseMemoryIdQuery(value: string): string[] | null {
     .filter(Boolean)
 
   if (tokens.length === 0) return null
-  if (!tokens.every((token) => UUID_PATTERN.test(token))) return null
+  if (!tokens.every(isPasteableId)) return null
 
   return tokens
 }
@@ -89,23 +124,8 @@ export function ProjectPage({ projectId }: Props) {
 
   // Search and filter state
   const [query, setQuery] = useState('')
-  const [filters, setFilters] = useState<ProjectFilterValues>({
-    type: '',
-    subtype: '',
-    tag: '',
-    handle: '',
-    status: '',
-    sort_field: 'created_at',
-    sort_dir: 'desc',
-    date: '',
-    date_from: '',
-    date_to: '',
-    date_range_mode: false,
-    pinned: '',
-    syncedClaude: '',
-    syncedCodex: '',
-    search_mode: '',
-  })
+  const [filters, setFilters] = useState<ProjectFilterValues>(DEFAULT_PROJECT_FILTERS)
+  const [hydratedFilterProjectId, setHydratedFilterProjectId] = useState<string | null>(null)
   const [typeOptions, setTypeOptions] = useState<string[] | null>(null)
   const [allTypeOptions, setAllTypeOptions] = useState<string[] | null>(null)
   const [topLevelTypeOptions, setTopLevelTypeOptions] = useState<string[] | null>(null)
@@ -338,43 +358,34 @@ export function ProjectPage({ projectId }: Props) {
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [navigatePrev, navigateNext])
 
-  // Restore filters only when returning from a memory detail page
+  // Restore the last project search. Filters are per-tab and remain until the
+  // user changes or clears them, including across page refreshes.
   useEffect(() => {
     if (typeof window === 'undefined') return
     const session = loadSession()
-    const returning = session.projectReturn[projectId]
+    const stored = session.projectFilters[projectId] as
+      | { query?: string; filters?: ProjectFilterValues }
+      | undefined
 
-    // Clear the return flag whether or not we restore — single-use signal.
-    if (returning) {
-      const { [projectId]: _consumed, ...remaining } = session.projectReturn
-      saveSession({ projectReturn: remaining as Record<string, true> })
-    }
-
-    if (!returning) {
-      // Fresh visit — drop any stale stored filters for this project.
-      if (session.projectFilters[projectId]) {
-        const { [projectId]: _dropped, ...remaining } = session.projectFilters
-        saveSession({ projectFilters: remaining })
-      }
-      return
-    }
+    if (session.projectReturn[projectId]) clearProjectReturn(projectId)
 
     try {
-      const stored = session.projectFilters[projectId] as
-        | { query?: string; filters?: ProjectFilterValues }
-        | undefined
-      if (!stored) return
-      const parsed = stored
-      if (parsed?.filters) {
-        setFilters((prev) => ({ ...prev, ...parsed.filters }))
-      }
-      if (typeof parsed?.query === 'string') {
-        setQuery(parsed.query)
-      }
+      const restoredQuery = typeof stored?.query === 'string' ? stored.query : ''
+      setFilters({ ...DEFAULT_PROJECT_FILTERS, ...(stored?.filters ?? {}) })
+      setQuery(restoredQuery)
+      setMemoryIdFilter(parseMemoryIdQuery(restoredQuery) ?? [])
     } catch {
-      // Ignore malformed storage
+      setFilters(DEFAULT_PROJECT_FILTERS)
+      setQuery('')
+      setMemoryIdFilter([])
     }
+    setHydratedFilterProjectId(projectId)
   }, [projectId])
+
+  useEffect(() => {
+    if (hydratedFilterProjectId !== projectId) return
+    saveSession({ projectFilters: { [projectId]: { query, filters } } })
+  }, [filters, hydratedFilterProjectId, projectId, query])
 
 
   // Fetch memories when filters, query, page, or page size change
@@ -496,6 +507,7 @@ export function ProjectPage({ projectId }: Props) {
               pinned: filters.pinned === 'true' ? true : undefined,
               syncedClaude: filters.syncedClaude === 'true' ? true : undefined,
               syncedCodex: filters.syncedCodex === 'true' ? true : undefined,
+              minLength: filters.minLength ? Number(filters.minLength) : undefined,
             })
 
         if (cancelled) return
@@ -552,12 +564,23 @@ export function ProjectPage({ projectId }: Props) {
 
   // Reset to page 1 when filters or query change
   const handleQueryChange = useCallback((newQuery: string) => {
+    const wasSearching = query.trim().length > 0
+    const willSearch = newQuery.trim().length > 0
+    setFilters((prev) => {
+      if (!wasSearching && willSearch && prev.sort_field === 'created_at') {
+        return { ...prev, sort_field: 'relevance', sort_dir: 'desc' }
+      }
+      if (wasSearching && !willSearch && prev.sort_field === 'relevance') {
+        return { ...prev, sort_field: 'created_at', sort_dir: 'desc' }
+      }
+      return prev
+    })
     setQuery(newQuery)
     setCurrentPage(1)
     setMissingMemoryCount(0)
     const ids = parseMemoryIdQuery(newQuery)
     setMemoryIdFilter(ids ?? [])
-  }, [])
+  }, [query])
 
   const handleFiltersChange = useCallback((newFilters: ProjectFilterValues) => {
     setFilters(newFilters)
@@ -760,6 +783,7 @@ export function ProjectPage({ projectId }: Props) {
           pinned: '',
           syncedClaude: '',
           syncedCodex: '',
+      minLength: '',
           search_mode: '',
         })
         setCurrentPage(1)
@@ -828,6 +852,7 @@ export function ProjectPage({ projectId }: Props) {
         pinned: '',
         syncedClaude: '',
         syncedCodex: '',
+      minLength: '',
         search_mode: '',
       })
       setCurrentPage(1)
@@ -1414,6 +1439,24 @@ export function ProjectPage({ projectId }: Props) {
             </div>
           )}
 
+          {/* Context budget: what every session of this project pays before its
+              first prompt (instruction set + tool schemas), from the project path. */}
+          {sessionContext?.project && (
+            <ContextBudgetPanel
+              reloadKey={sessionContext.project.id}
+              title="Context budget"
+              lede="What every session of this project starts with before its first prompt: the instruction set sized from the project path and the user config root, plus the MCP tool schemas. The baseline and the measured prefix come from the most recently measured session."
+              testIdPrefix="project-page--context-budget"
+              load={() => getProjectContextBudget(sessionContext.project.id).then((r) => {
+                const st = r.baseline_stats
+                const note = st.sessions_measured === 0
+                  ? 'No session of this project has a measured baseline yet; run a sync.'
+                  : `${st.sessions_measured} session${st.sessions_measured === 1 ? '' : 's'} measured · baseline min ${Math.round((st.min ?? 0) / 1000)}k · median ${Math.round((st.median ?? 0) / 1000)}k · max ${Math.round((st.max ?? 0) / 1000)}k`
+                return { budget: r.budget, note }
+              })}
+            />
+          )}
+
           {/* Row 3: Quick filter chips */}
           <div class={styles.filterRow}>
             <span class={styles.filterLabel}>Quick filters</span>
@@ -1486,6 +1529,7 @@ export function ProjectPage({ projectId }: Props) {
       </div>
       <ProjectFiltersPanel
         projectId={projectId}
+        isSearching={query.trim().length > 0}
         filters={filters}
         onChange={handleFiltersChange}
         typeOptions={topLevelTypeOptions || allTypeOptions || []}

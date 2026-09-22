@@ -680,16 +680,16 @@ export function JobPage({ id }: Props) {
                   )}
                 </span>
               )}
-              {(job.session_nickname || job.session_db_id) && (
+              {(job.session_nickname || job.session_id) && (
                 <span class={styles.runMetaItem}>
                   <span class={styles.metaLabel}>Session:</span>
-                  {job.session_db_id ? (
+                  {job.session_id ? (
                     <a
-                      href={`/sessions/${job.session_db_id}`}
+                      href={`/sessions/${job.session_id}`}
                       class={styles.projectLink}
-                      onClick={(e) => { e.preventDefault(); setLocation(`/sessions/${job.session_db_id}`) }}
+                      onClick={(e) => { e.preventDefault(); setLocation(`/sessions/${job.session_id}`) }}
                     >
-                      {job.session_nickname || job.session_file_uuid?.slice(0, 8) || 'session'}
+                      {job.session_nickname || job.session_id?.slice(0, 8) || 'session'}
                     </a>
                   ) : (
                     <span class={styles.metaValue}>{job.session_nickname}</span>

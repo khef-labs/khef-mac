@@ -73,6 +73,58 @@ describe('Memory Integration Tests', () => {
       expect(body.memory.status).toBe('proposed'); // Default status for decision type
     });
 
+    it('prefers a standalone type when a child has the same name', async () => {
+      const response = await app.inject({
+        method: 'POST',
+        url: `/api/projects/${projectId}/memories?compact=false`,
+        payload: {
+          handle: 'standalone-reference',
+          title: 'Standalone reference',
+          content: 'Inline reference material',
+          type: 'reference'
+        }
+      });
+
+      expect(response.statusCode).toBe(201);
+      const memoryId = JSON.parse(response.payload).memory.id;
+      const result = await client.query(
+        `SELECT mt.name, mt.parent_id
+         FROM memories m
+         INNER JOIN memory_types mt ON mt.id = m.memory_type_id
+         WHERE m.id = $1`,
+        [memoryId]
+      );
+
+      expect(result.rows[0]).toMatchObject({ name: 'reference', parent_id: null });
+    });
+
+    it('creates a child type only when parent_type is explicit', async () => {
+      const response = await app.inject({
+        method: 'POST',
+        url: `/api/projects/${projectId}/memories?compact=false`,
+        payload: {
+          handle: 'google-doc-reference',
+          title: 'Google Doc reference',
+          content: 'Imported reference material',
+          type: 'reference',
+          parent_type: 'google-doc'
+        }
+      });
+
+      expect(response.statusCode).toBe(201);
+      const memoryId = JSON.parse(response.payload).memory.id;
+      const result = await client.query(
+        `SELECT mt.name, mt_parent.name AS parent_type
+         FROM memories m
+         INNER JOIN memory_types mt ON mt.id = m.memory_type_id
+         LEFT JOIN memory_types mt_parent ON mt_parent.id = mt.parent_id
+         WHERE m.id = $1`,
+        [memoryId]
+      );
+
+      expect(result.rows[0]).toMatchObject({ name: 'reference', parent_type: 'google-doc' });
+    });
+
     it('should handle duplicate tags gracefully', async () => {
       const createRes = await app.inject({
         method: 'POST',

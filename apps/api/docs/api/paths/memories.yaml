@@ -24,13 +24,19 @@ ProjectsByIdMemories:
           type: string
       - name: q
         in: query
-        description: Full-text search query. Searches in memory content and chunks using PostgreSQL tsvector.
+        description: >-
+          Search query. Matches the memory handle, title, content, chunks, and tags. An exact handle or UUID is a deterministic lookup and is returned first, ahead of text relevance; partial handle overlap at token boundaries (3+ chars) adds a bounded bonus instead. Results are then weighted by authority: memories marked search_priority=canonical rank higher, search_priority=bookkeeping and closed statuses rank lower, and evergreen types (context, pattern, commands, assistant-rule) are promoted. If nothing matches, a fallback retries with per-token prefix matching, honoring the same filters.
         schema:
           type: string
         example: redis caching
       - name: search_mode
         in: query
-        description: Search mode. 'all' searches content and tags; 'content' searches only content; 'tags' searches only tags
+        description: >-
+          Which FIELDS the lexical strategy searches. Orthogonal to `mode`, which selects
+          the retrieval strategy. 'all' searches text, identifiers, and tags; 'content'
+          searches text and identifiers only; 'tags' searches tag names only — identifier
+          matching and the zero-result fallback are both disabled in that mode, and it
+          cannot be combined with a semantic `mode`.
         schema:
           type: string
           enum:
@@ -38,6 +44,35 @@ ProjectsByIdMemories:
             - content
             - tags
           default: all
+      - name: mode
+        in: query
+        description: >-
+          Retrieval strategy. 'keyword' (the default) is PostgreSQL full-text.
+          'semantic' ranks by vector similarity. 'hybrid' runs both and fuses them by
+          reciprocal rank, recovering memories whose wording differs from the query while
+          keeping keyword precision.
+
+
+          'semantic' and 'hybrid' require `q`, reject `search_mode=tags`, and reject any
+          sort other than relevance — each would otherwise return something different from
+          what was requested. All three honor every filter identically.
+
+
+          When the query is an exact handle or UUID resolving to an eligible memory, the
+          request is served from the keyword path on every page, preserving the keyword
+          count and pagination contract; the response reports this in `search_meta`.
+
+
+          If semantic retrieval is unavailable or exceeds its deadline, 'hybrid' degrades
+          to keyword and says so in `search_meta`; 'semantic' returns 503, having no
+          keyword leg to fall back to.
+        schema:
+          type: string
+          enum:
+            - keyword
+            - semantic
+            - hybrid
+          default: keyword
       - name: sort
         in: query
         description: Sort field (when q is present, defaults to relevance)
@@ -116,6 +151,8 @@ ProjectsByIdMemories:
                   type: array
                   items:
                     $ref: ../components/schemas.yaml#/Memory
+                search_meta:
+                  $ref: ../components/schemas.yaml#/SearchMeta
                 pagination:
                   $ref: ../components/schemas.yaml#/PaginationMetadata
       '404':
@@ -124,6 +161,16 @@ ProjectsByIdMemories:
           application/json:
             schema:
               $ref: ../components/schemas.yaml#/Error
+      '503':
+        description: >-
+          Semantic retrieval is unavailable or timed out, and `mode=semantic` was
+          requested. That mode has no keyword leg to fall back to, so a failure is
+          reported rather than returned as an empty result. `mode=hybrid` degrades to
+          keyword with a 200 instead. The body carries `search_meta` with the reason.
+        content:
+          application/json:
+            schema:
+              $ref: ../components/schemas.yaml#/SemanticUnavailableError
   post:
     operationId: createProjectMemory
     tags:
@@ -596,12 +643,18 @@ Memories:
           type: string
       - name: q
         in: query
-        description: Full-text search query. Searches in memory content/chunks and/or tags depending on search_mode.
+        description: >-
+          Search query. Matches the memory handle, title, content, chunks, and tags. An exact handle or UUID is a deterministic lookup and is returned first, ahead of text relevance; partial handle overlap at token boundaries (3+ chars) adds a bounded bonus instead. Results are then weighted by authority: memories marked search_priority=canonical rank higher, search_priority=bookkeeping and closed statuses rank lower, and evergreen types (context, pattern, commands, assistant-rule) are promoted. If nothing matches, a fallback retries with per-token prefix matching, honoring the same filters.
         schema:
           type: string
       - name: search_mode
         in: query
-        description: Search mode. 'all' searches content and tags; 'content' searches only content; 'tags' searches only tags
+        description: >-
+          Which FIELDS the lexical strategy searches. Orthogonal to `mode`, which selects
+          the retrieval strategy. 'all' searches text, identifiers, and tags; 'content'
+          searches text and identifiers only; 'tags' searches tag names only — identifier
+          matching and the zero-result fallback are both disabled in that mode, and it
+          cannot be combined with a semantic `mode`.
         schema:
           type: string
           enum:
@@ -609,6 +662,35 @@ Memories:
             - content
             - tags
           default: all
+      - name: mode
+        in: query
+        description: >-
+          Retrieval strategy. 'keyword' (the default) is PostgreSQL full-text.
+          'semantic' ranks by vector similarity. 'hybrid' runs both and fuses them by
+          reciprocal rank, recovering memories whose wording differs from the query while
+          keeping keyword precision.
+
+
+          'semantic' and 'hybrid' require `q`, reject `search_mode=tags`, and reject any
+          sort other than relevance — each would otherwise return something different from
+          what was requested. All three honor every filter identically.
+
+
+          When the query is an exact handle or UUID resolving to an eligible memory, the
+          request is served from the keyword path on every page, preserving the keyword
+          count and pagination contract; the response reports this in `search_meta`.
+
+
+          If semantic retrieval is unavailable or exceeds its deadline, 'hybrid' degrades
+          to keyword and says so in `search_meta`; 'semantic' returns 503, having no
+          keyword leg to fall back to.
+        schema:
+          type: string
+          enum:
+            - keyword
+            - semantic
+            - hybrid
+          default: keyword
       - name: limit
         in: query
         description: Number of items per page
@@ -646,10 +728,22 @@ Memories:
                   type: array
                   items:
                     $ref: ../components/schemas.yaml#/MemoryWithProject
+                search_meta:
+                  $ref: ../components/schemas.yaml#/SearchMeta
                 pagination:
                   $ref: ../components/schemas.yaml#/PaginationMetadata
       '400':
         $ref: ../components/responses.yaml#/BadRequest
+      '503':
+        description: >-
+          Semantic retrieval is unavailable or timed out, and `mode=semantic` was
+          requested. That mode has no keyword leg to fall back to, so a failure is
+          reported rather than returned as an empty result. `mode=hybrid` degrades to
+          keyword with a 200 instead. The body carries `search_meta` with the reason.
+        content:
+          application/json:
+            schema:
+              $ref: ../components/schemas.yaml#/SemanticUnavailableError
 MemoriesById:
   get:
     operationId: getMemory

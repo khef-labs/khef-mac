@@ -69,7 +69,7 @@ const METHODS: KapiHttpMethod[] = [
 ]
 
 type Tab = 'headers' | 'params' | 'body' | 'scripts' | 'env'
-type ResponseTab = 'body' | 'tests'
+type ResponseTab = 'body' | 'tests' | 'headers'
 
 interface Props {
   /** Optional collection handle from /kapi/:handle. Selects + persists on load. */
@@ -955,6 +955,10 @@ export function KapiPage({ initialCollectionHandle }: Props) {
 
   const testPass = run?.test_results?.filter((t) => t.pass).length ?? 0
   const testTotal = run?.test_results?.length ?? 0
+  const responseHeaders = run?.response_headers ?? []
+  // The request's own test script, shown in the Tests tab before a run so the
+  // assertions are visible without executing anything.
+  const testScript = activeRequest?.test_script_content?.trim() ?? ''
   const testFail = testTotal - testPass
   const [responseTab, setResponseTab] = useState<ResponseTab>('body')
   // Reset response tab to Body whenever a new run lands. If that run has
@@ -1757,7 +1761,6 @@ export function KapiPage({ initialCollectionHandle }: Props) {
                         type="button"
                         class={`${styles.responseTab} ${responseTab === 'tests' ? styles.active : ''}`}
                         onClick={() => setResponseTab('tests')}
-                        disabled={testTotal === 0}
                         data-testid="kapi--response-tab-tests"
                       >
                         Tests
@@ -1768,6 +1771,19 @@ export function KapiPage({ initialCollectionHandle }: Props) {
                             }`}
                           >
                             {testPass}/{testTotal}
+                          </span>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        class={`${styles.responseTab} ${responseTab === 'headers' ? styles.active : ''}`}
+                        onClick={() => setResponseTab('headers')}
+                        data-testid="kapi--response-tab-headers"
+                      >
+                        Headers
+                        {responseHeaders.length > 0 && (
+                          <span class={styles.responseTabBadge}>
+                            {responseHeaders.length}
                           </span>
                         )}
                       </button>
@@ -1786,10 +1802,17 @@ export function KapiPage({ initialCollectionHandle }: Props) {
                     {responseTab === 'tests' && (
                       <div class={styles.respTests}>
                         {testTotal === 0 ? (
-                          <div class={styles.respTestsEmpty}>
-                            No tests recorded. Write assertions in the request's
-                            Test script using <code>khef.expect(cond, name)</code>.
-                          </div>
+                          testScript ? (
+                            <div class={styles.respTestsEmpty}>
+                              <div>Not run yet — this request's test script:</div>
+                              <pre class={styles.testScriptPreview}>{testScript}</pre>
+                            </div>
+                          ) : (
+                            <div class={styles.respTestsEmpty}>
+                              No tests recorded. Write assertions in the request's
+                              Test script using <code>khef.expect(cond, name)</code>.
+                            </div>
+                          )
                         ) : (
                           <>
                             <div class={styles.respTestsSummary}>
@@ -1818,6 +1841,26 @@ export function KapiPage({ initialCollectionHandle }: Props) {
                               ))}
                             </ul>
                           </>
+                        )}
+                      </div>
+                    )}
+                    {responseTab === 'headers' && (
+                      <div class={styles.respHeaders}>
+                        {responseHeaders.length === 0 ? (
+                          <div class={styles.respTestsEmpty}>
+                            No response headers recorded.
+                          </div>
+                        ) : (
+                          <table class={styles.respHeadersTable}>
+                            <tbody>
+                              {responseHeaders.map(([k, v], i) => (
+                                <tr key={`${k}-${i}`}>
+                                  <td class={styles.respHeaderKey}>{k}</td>
+                                  <td class={styles.respHeaderValue}>{v}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
                         )}
                       </div>
                     )}

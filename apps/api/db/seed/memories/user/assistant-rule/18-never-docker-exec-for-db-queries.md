@@ -9,7 +9,7 @@ visibility: public
 ---
 **IMPORTANT:** Never use `docker exec`, `psql`, or any shell-based database access to query the khef database (dev OR test). Always use the dedicated MCP query tools instead.
 
-## Dev DB (port 5432)
+## Dev DB (port 5533)
 
 | Tool | Schema | Use For |
 |------|--------|---------|
@@ -19,7 +19,7 @@ visibility: public
 | `list_tables` | all | Discover tables/views with row counts |
 | `describe_table` | all | Get columns, types, constraints, indexes |
 
-## Test DB (port 5433, ephemeral tmpfs — `khef_test`)
+## Test DB (port 5435, ephemeral tmpfs — `khef_test`)
 
 | Tool | Schema | Use For |
 |------|--------|---------|
@@ -27,7 +27,9 @@ visibility: public
 | `list_test_tables` | all | Discover test-DB tables/views |
 | `describe_test_table` | all | Inspect test-DB columns / constraints / indexes |
 
-Defaults to `postgresql://postgres@localhost:5433/khef_test`; override with `KHEF_TEST_DATABASE_URL` in `~/.claude.json` → `mcpServers.khef.env` if your test DB is bound elsewhere.
+Defaults to `postgresql://postgres@localhost:5435/khef_test`; override with `KHEF_TEST_DATABASE_URL` in `~/.claude.json` → `mcpServers.khef.env` if your test DB is bound elsewhere.
+
+Ports come from `apps/api/.env` (`POSTGRES_PORT`, `TEST_POSTGRES_PORT`) — check there rather than trusting the numbers here if a connection is refused.
 
 Use the test-DB tools whenever you need to inspect post-migration state, verify test fixtures, or confirm that something a test wrote actually landed. `docker exec khef-test psql ...` is never the right answer.
 

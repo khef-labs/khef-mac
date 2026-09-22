@@ -70,6 +70,43 @@ function FileHeader({ file, isCollapsed, onToggle, isUntrackedView, onOpenInEdit
   // For untracked view, always show as "added" (green +)
   const displayStatus = isUntrackedView ? 'added' : file.status
 
+  const tooltipRef = useRef<HTMLSpanElement>(null)
+
+  // The tooltip is position: fixed to escape the overflow: hidden on .file, so
+  // its coordinates have to be set from the anchor's viewport rect on hover.
+  const positionTooltip = useCallback((e: Event) => {
+    const tip = tooltipRef.current
+    if (!tip) return
+    const anchor = (e.currentTarget as HTMLElement).getBoundingClientRect()
+
+    // Measure while shown but off-screen, so max-width/wrapping are applied
+    tip.style.visibility = 'hidden'
+    tip.style.display = 'block'
+    tip.style.top = '0px'
+    tip.style.left = '0px'
+    const rect = tip.getBoundingClientRect()
+
+    const gap = 8
+    let left = anchor.left
+    let top = anchor.bottom + gap
+    // Flip above / clamp horizontally when it would leave the viewport
+    if (top + rect.height > window.innerHeight - gap) {
+      top = Math.max(gap, anchor.top - rect.height - gap)
+    }
+    if (left + rect.width > window.innerWidth - gap) {
+      left = Math.max(gap, window.innerWidth - rect.width - gap)
+    }
+
+    tip.style.top = `${top}px`
+    tip.style.left = `${left}px`
+    tip.style.visibility = ''
+  }, [])
+
+  const hideTooltip = useCallback(() => {
+    const tip = tooltipRef.current
+    if (tip) tip.style.display = ''
+  }, [])
+
   return (
     <div role="button" tabIndex={0} class={styles.fileHeader} onClick={onToggle} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onToggle() } }}>
       <span class={`${styles.collapseIcon} ${isCollapsed ? styles.collapsed : ''}`}>
@@ -80,14 +117,26 @@ function FileHeader({ file, isCollapsed, onToggle, isUntrackedView, onOpenInEdit
       <span class={`${styles.statusIcon} ${getStatusClass(displayStatus)}`}>
         {getStatusIcon(displayStatus)}
       </span>
-      <span class={styles.filePath}>
-        {file.oldPath && file.oldPath !== file.path ? (
-          <>
-            <span class={styles.oldPath}>{file.oldPath}</span>
-            <span class={styles.arrow}>→</span>
-          </>
-        ) : null}
-        {file.path}
+      <span
+        class={styles.filePathWrap}
+        tabIndex={0}
+        onMouseEnter={positionTooltip}
+        onMouseLeave={hideTooltip}
+        onFocus={positionTooltip}
+        onBlur={hideTooltip}
+      >
+        <span class={styles.filePath}>
+          {file.oldPath && file.oldPath !== file.path ? (
+            <>
+              <span class={styles.oldPath}>{file.oldPath}</span>
+              <span class={styles.arrow}>→</span>
+            </>
+          ) : null}
+          {file.path}
+        </span>
+        <span class={styles.pathTooltip} role="tooltip" ref={tooltipRef}>
+          {file.oldPath && file.oldPath !== file.path ? `${file.oldPath} → ${file.path}` : file.path}
+        </span>
       </span>
       <CopyButton
         text={file.path}
@@ -416,7 +465,7 @@ export function DiffViewer({
                       <span class={`${styles.fileListStatus} ${getStatusClass(displayStatus)}`}>
                         {getStatusIcon(displayStatus)}
                       </span>
-                      <span class={styles.fileListPath}>{file.path}</span>
+                      <span class={styles.fileListPath} title={file.path}>{file.path}</span>
                       <span class={styles.fileListStats}>
                         {file.additions > 0 && <span class={styles.additions}>+{file.additions}</span>}
                         {file.deletions > 0 && <span class={styles.deletions}>-{file.deletions}</span>}

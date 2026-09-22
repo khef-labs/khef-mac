@@ -97,8 +97,9 @@ ActiveSessionsHeartbeat:
             properties:
               session_id:
                 type: string
-                format: uuid
-                description: Session file UUID
+                description: |
+                  Session id (the JSONL filename). Not always UUID-shaped;
+                  do not validate as a uuid.
               file_path:
                 type: string
                 description: Absolute path to the session JSONL file
@@ -130,8 +131,9 @@ ActiveSessionsBySessionIdById:
         required: true
         schema:
           type: string
-          format: uuid
-        description: Session file UUID (matches task directory name)
+        description: |
+          Session id (matches the task directory name). Not always UUID-shaped;
+          it is not validated as a uuid.
     responses:
       '200':
         description: Active session found

@@ -198,10 +198,19 @@ export class PythonSidecarProvider implements EmbeddingProvider {
 
   /** True if the server passed a health check / served a request recently. */
   private serverRecentlyHealthy(): boolean {
-    return Date.now() - this.serverLastHealthyAt < SERVER_RECENTLY_HEALTHY_MS;
+    return this.serverLastHealthyAt > 0 &&
+      Date.now() - this.serverLastHealthyAt < SERVER_RECENTLY_HEALTHY_MS;
   }
 
   private async isServerRunning(): Promise<boolean> {
+    // A successful /embed is stronger evidence than a /health probe. The
+    // sidecar serves requests serially, so a fresh probe can sit behind an
+    // in-flight embed and exceed its 500ms deadline even while the server is
+    // working. Try /embed directly during the bounded recent-health window;
+    // failed requests still take the existing retry/transient path, and once
+    // the window expires a genuinely dead server is probed again.
+    if (this.serverRecentlyHealthy()) return true;
+
     const now = Date.now();
     const interval = this.serverAvailable
       ? SERVER_CHECK_INTERVAL_SUCCESS

@@ -145,7 +145,7 @@ async function terminalNotifierPath(): Promise<string | null> {
 }
 
 async function postTerminalNotifierBanner(opts: {
-  sessionFileUuid?: string;
+  sessionId?: string;
   group?: string;
   title: string;
   body?: string;
@@ -158,8 +158,8 @@ async function postTerminalNotifierBanner(opts: {
     '-title', opts.title,
     '-message', opts.body ?? '',
     '-group', opts.group ?? (
-      opts.sessionFileUuid
-        ? `khef.session-context-advisory.${opts.sessionFileUuid}`
+      opts.sessionId
+        ? `khef.session-context-advisory.${opts.sessionId}`
         : 'khef.os-banner'
     ),
   ];
@@ -167,7 +167,7 @@ async function postTerminalNotifierBanner(opts: {
 
   try {
     await execFileAsync(binary, args, { timeout: 5000 });
-    log.info({ sessionFileUuid: opts.sessionFileUuid, binary }, 'terminal-notifier OS banner posted');
+    log.info({ sessionId: opts.sessionId, binary }, 'terminal-notifier OS banner posted');
     return true;
   } catch (err: any) {
     if (err?.code === 'ENOENT') {
@@ -180,7 +180,7 @@ async function postTerminalNotifierBanner(opts: {
       }
     } else {
       log.warn(
-        { sessionFileUuid: opts.sessionFileUuid, err: err?.message ?? String(err) },
+        { sessionId: opts.sessionId, err: err?.message ?? String(err) },
           'terminal-notifier OS banner failed; falling back to iTerm OSC notification',
       );
     }
@@ -189,18 +189,18 @@ async function postTerminalNotifierBanner(opts: {
 }
 
 async function postItermOscBanner(opts: {
-  sessionFileUuid?: string;
+  sessionId?: string;
   title: string;
   body?: string;
   subtitle?: string;
 }): Promise<boolean> {
-  if (!opts.sessionFileUuid) {
+  if (!opts.sessionId) {
     log.debug('no session target available for iTerm OSC notification fallback');
     return false;
   }
-  const activeSession = await getActiveSessionBySessionId(opts.sessionFileUuid);
+  const activeSession = await getActiveSessionBySessionId(opts.sessionId);
   if (!activeSession) {
-    log.debug({ sessionFileUuid: opts.sessionFileUuid }, 'no active session found for OS notification');
+    log.debug({ sessionId: opts.sessionId }, 'no active session found for OS notification');
     return false;
   }
 
@@ -209,7 +209,7 @@ async function postItermOscBanner(opts: {
     ?? (terminalSessionId ? await ttyForItermSession(terminalSessionId) : null);
   if (!ttyPath) {
     log.debug(
-      { sessionFileUuid: opts.sessionFileUuid, pid: activeSession.pid, terminalSessionId },
+      { sessionId: opts.sessionId, pid: activeSession.pid, terminalSessionId },
       'session tty not found for OS notification',
     );
     return false;
@@ -221,7 +221,7 @@ async function postItermOscBanner(opts: {
   if (!message) return false;
 
   await writeItermNotificationToTty(ttyPath, message);
-  log.info({ sessionFileUuid: opts.sessionFileUuid, ttyPath }, 'iTerm OSC notification posted');
+  log.info({ sessionId: opts.sessionId, ttyPath }, 'iTerm OSC notification posted');
   return true;
 }
 
@@ -230,7 +230,7 @@ async function postItermOscBanner(opts: {
  * terminal-notifier or the iTerm OSC fallback reported delivery. Never throws.
  */
 export async function postOsBanner(opts: {
-  sessionFileUuid?: string;
+  sessionId?: string;
   group?: string;
   title: string;
   body?: string;
@@ -243,7 +243,7 @@ export async function postOsBanner(opts: {
     return await postItermOscBanner(opts);
   } catch (err: any) {
     log.warn(
-      { sessionFileUuid: opts.sessionFileUuid, err: err?.message ?? String(err) },
+      { sessionId: opts.sessionId, err: err?.message ?? String(err) },
       'OS notification failed - swallowing',
     );
     return false;

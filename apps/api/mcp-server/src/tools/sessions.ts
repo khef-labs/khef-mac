@@ -4,7 +4,7 @@ import { Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { KhefClient } from "../clients/khef-client.js";
 import type { DbClient } from "../clients/db-client.js";
 import type { ToolResult } from "../types.js";
-import { formatSessionSearchResults, formatSessionProjects, formatSessionList, formatSyncedSessionList, formatSyncedSession, formatReadSession } from "../formatters/sessions.js";
+import { formatSessionSearchResults, formatSessionProjects, formatSessionList, formatSyncedSessionList, formatSyncedSession, formatSessionChunk, formatReadSession } from "../formatters/sessions.js";
 import { resolveCurrentSession } from "../lib/current-session.js";
 
 export const tools: Tool[] = [
@@ -64,7 +64,7 @@ export const tools: Tool[] = [
   {
   name: "read_session",
   description:
-    "Read the raw JSONL transcript from disk with paginated entries. Returns parsed entries (summary, user, assistant, file-history-snapshot types). Only session_id is required — assistant_handle and project_dir are auto-resolved from the sessions database when omitted. Prefer get_session_by_id for metadata/summary; use this only when you need the full raw transcript.",
+    "Read the raw JSONL transcript from disk with paginated entries. Returns parsed entries (summary, user, assistant, file-history-snapshot types). Only session_id is required — assistant_handle and project_dir are auto-resolved from the sessions database when omitted. Prefer get_session_by_id for metadata/summary; use this only when you need the full raw transcript. To read just the most recent entries, pass `tail` instead of limit/offset — it returns the last N entries in one call, no need to first fetch the total count.",
   inputSchema: {
     type: "object",
     properties: {
@@ -83,11 +83,16 @@ export const tools: Tool[] = [
       },
       limit: {
         type: "number",
-        description: "Number of entries per page (default: 100)",
+        description: "Number of entries per page (default: 100). Ignored when `tail` is set.",
       },
       offset: {
         type: "number",
-        description: "Number of entries to skip (default: 0)",
+        description: "Number of entries to skip (default: 0). Ignored when `tail` is set.",
+      },
+      tail: {
+        type: "number",
+        description:
+          "Return only the most recent N raw entries (e.g., the last few turns), in a single call — no separate count-then-offset round trip needed. Takes precedence over limit/offset when set.",
       },
       include_thinking: {
         type: "boolean",
@@ -354,17 +359,14 @@ export const tools: Tool[] = [
   {
   name: "get_synced_session",
   description:
-    "Get a session by its database ID or original session file UUID. Provide either `id` (DB row ID) or `session_uuid` (the original file UUID from the JSONL filename). Returns full session metadata and optionally the parsed content chunks.",
+    "Get a synced session by its session ID. Returns full session metadata and optionally the parsed content chunks.",
   inputSchema: {
     type: "object",
     properties: {
-      id: {
+      session_id: {
         type: "string",
-        description: "Session database row ID (UUID)",
-      },
-      session_uuid: {
-        type: "string",
-        description: "Original session file UUID (from the JSONL filename, stored as session_id in the DB)",
+        description:
+          "Session ID — the value from the JSONL filename. Not always UUID-shaped: subagent transcripts use an agent-<hex> form.",
       },
       include_chunks: {
         type: "boolean",
@@ -398,7 +400,8 @@ export const tools: Tool[] = [
     properties: {
       session_id: {
         type: "string",
-        description: "Session UUID — either the database row ID or the original file UUID (both work)",
+        description:
+          "Session ID (not always UUID-shaped — subagent transcripts use an agent-<hex> form)",
       },
       summary: {
         type: "string",
@@ -416,13 +419,14 @@ export const tools: Tool[] = [
   {
   name: "get_session_by_id",
   description:
-    "Lookup a session by any UUID — accepts either the database row ID or the original file UUID. Returns full session metadata (project, assistant, message count, timestamps, summary). Use this after search_sessions to get details about a specific session.",
+    "Lookup a session by its session ID. Returns full session metadata (project, assistant, message count, timestamps, summary). Use this after search_sessions to get details about a specific session.",
   inputSchema: {
     type: "object",
     properties: {
       session_id: {
         type: "string",
-        description: "Session UUID — either the database row ID or the original file UUID (both work)",
+        description:
+          "Session ID (not always UUID-shaped — subagent transcripts use an agent-<hex> form)",
       },
       include_chunks: {
         type: "boolean",
@@ -430,6 +434,22 @@ export const tools: Tool[] = [
       },
     },
     required: ["session_id"],
+  },
+},
+
+  {
+  name: "get_session_chunk_by_id",
+  description:
+    "Lookup a parsed session chunk by the chunk UUID copied from a turn in the Khef session UI. Returns the chunk's full content plus its parent session, project, assistant, nickname, and chunk index. A chunk can contain more than one transcript message, so this is a chunk lookup rather than a guaranteed one-message turn lookup.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      chunk_id: {
+        type: "string",
+        description: "Session chunk UUID (for example, the value in a 'chunk <uuid>' reference)",
+      },
+    },
+    required: ["chunk_id"],
   },
 },
 
@@ -470,7 +490,7 @@ export const tools: Tool[] = [
     properties: {
       session_id: {
         type: "string",
-        description: "Session UUID (file UUID, not the DB row ID).",
+        description: "Session ID.",
       },
       assistant_handle: {
         type: "string",
@@ -526,7 +546,7 @@ export async function handleTool(
       // Auto-resolve assistant_handle and project_dir from sessions DB
       if (!assistantHandle || !projectDir) {
         try {
-          const synced = await client.getSyncedSessionByUuid(sessionId);
+          const synced = await client.getSyncedSession(sessionId);
           const session = (synced as any).session;
           if (session) {
             if (!assistantHandle && session.assistant?.handle) {
@@ -556,13 +576,15 @@ export async function handleTool(
       }
 
       const exportPath = args.export_path as string | undefined;
+      const tail = args.tail as number | undefined;
       const result = await client.readSession(
         assistantHandle,
         projectDir,
         sessionId,
         {
-          limit: exportPath ? 10000 : (args.limit as number | undefined),
-          offset: args.offset as number | undefined,
+          limit: tail ? undefined : (exportPath ? 10000 : (args.limit as number | undefined)),
+          offset: tail ? undefined : (args.offset as number | undefined),
+          tail,
         }
       );
       const formatted = formatReadSession(result, {
@@ -690,18 +712,15 @@ export async function handleTool(
 
     case "get_synced_session": {
       const fmt = (args.format as string) || "text";
-      const sessionUuid = args.session_uuid as string | undefined;
-      const sessionId = args.id as string | undefined;
-      if (!sessionUuid && !sessionId) {
+      const sessionId = args.session_id as string | undefined;
+      if (!sessionId) {
         return {
-          content: [{ type: "text", text: JSON.stringify({ error: "Either 'id' or 'session_uuid' must be provided" }) }],
+          content: [{ type: "text", text: JSON.stringify({ error: "'session_id' must be provided" }) }],
           isError: true,
         };
       }
       const includeChunks = args.include_chunks as boolean | undefined;
-      const result = sessionUuid
-        ? await client.getSyncedSessionByUuid(sessionUuid, includeChunks)
-        : await client.getSyncedSession(sessionId!, includeChunks);
+      const result = await client.getSyncedSession(sessionId, includeChunks);
       return {
         content: [{ type: "text", text: fmt === "text" ? formatSyncedSession(result) : JSON.stringify(result, null, 2) }],
       };
@@ -735,6 +754,13 @@ export async function handleTool(
       const result = await client.getSyncedSession(args.session_id as string, includeChunks);
       return {
         content: [{ type: "text", text: fmt === "text" ? formatSyncedSession(result) : JSON.stringify(result, null, 2) }],
+      };
+    }
+
+    case "get_session_chunk_by_id": {
+      const result = await client.getSessionChunkById(args.chunk_id as string);
+      return {
+        content: [{ type: "text", text: formatSessionChunk(result) }],
       };
     }
 
@@ -829,7 +855,7 @@ export async function handleTool(
       const activeSessions = (activeRes as any)?.sessions ?? [];
       const activeMap = new Map<string, any>();
       for (const s of activeSessions) {
-        if (s.session_id) activeMap.set(s.session_id, s);
+        if (s.id) activeMap.set(s.id, s);
       }
       for (const cand of byId.values()) {
         const a = activeMap.get(cand.session_id);
@@ -878,7 +904,7 @@ export async function handleTool(
 
       if (!assistantHandle || !projectDir) {
         try {
-          const synced = await client.getSyncedSessionByUuid(sessionId);
+          const synced = await client.getSyncedSession(sessionId);
           const session = (synced as any).session;
           if (session) {
             if (!assistantHandle && session.assistant?.handle) {

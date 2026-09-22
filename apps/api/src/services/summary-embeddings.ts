@@ -5,7 +5,7 @@
  * by semantic search (search_sessions target=summaries/compactions).
  *
  * Doc IDs: `summary:<snapshot_id>` and `compaction:<compaction_id>`.
- * Metadata: { type, session_id (file UUID), session_db_id, project_dir, assistant_handle,
+ * Metadata: { type, session_id, project_dir, assistant_handle,
  * identity_id, identity_name }.
  *
  * The single entry point is reconcileSessionDocs — a Postgres-vs-kvec diff that
@@ -24,8 +24,7 @@ export interface DesiredDoc {
   doc_id: string;
   content: string;
   doc_type: 'summary' | 'compaction';
-  session_file_uuid: string;
-  session_db_id: string;
+  session_id: string;
   project_dir: string | null;
   assistant_handle: string | null;
   identity_id: string | null;
@@ -42,8 +41,7 @@ export interface ReconcileResult {
 function docMetadata(doc: DesiredDoc): Record<string, string> {
   return {
     type: doc.doc_type,
-    session_id: doc.session_file_uuid,
-    session_db_id: doc.session_db_id,
+    session_id: doc.session_id,
     project_dir: doc.project_dir || '',
     assistant_handle: doc.assistant_handle || '',
     identity_id: doc.identity_id || '',
@@ -77,8 +75,7 @@ async function loadDesiredDocs(scope: string | 'all'): Promise<DesiredDoc[]> {
     `SELECT 'summary:' || sss.id AS doc_id,
             sss.content,
             'summary' AS doc_type,
-            s.session_id AS session_file_uuid,
-            s.id::text AS session_db_id,
+            s.id::text AS session_id,
             s.project_dir,
             a.handle AS assistant_handle,
             COALESCE(explicit_identity.id, inferred_identity.id)::text AS identity_id,
@@ -100,8 +97,7 @@ async function loadDesiredDocs(scope: string | 'all'): Promise<DesiredDoc[]> {
      SELECT 'compaction:' || sc.id AS doc_id,
             sc.content,
             'compaction' AS doc_type,
-            s.session_id AS session_file_uuid,
-            s.id::text AS session_db_id,
+            s.id::text AS session_id,
             s.project_dir,
             a.handle AS assistant_handle,
             COALESCE(explicit_identity.id, inferred_identity.id)::text AS identity_id,
@@ -133,7 +129,7 @@ async function loadExistingDocIds(
   collection: Collection,
   scope: string | 'all'
 ): Promise<string[]> {
-  const sessionFilter = scope === 'all' ? '' : `AND metadata->>'session_db_id' = $2`;
+  const sessionFilter = scope === 'all' ? '' : `AND metadata->>'session_id' = $2`;
   const params: unknown[] = [collection.id];
   if (scope !== 'all') params.push(scope);
 
@@ -148,6 +144,16 @@ async function loadExistingDocIds(
   return rows.rows.map(r => r.file_path);
 }
 
+/**
+ * Metadata keys this writer no longer emits, which must be actively removed from stored docs.
+ *
+ * jsonb `old || new` MERGES -- it can add and overwrite but never deletes. Combined with the
+ * content-hash dedup that marks unchanged docs as `unchanged`, a retired key would otherwise
+ * survive in kvec forever: the doc is never re-ingested, and the merge never drops it. The
+ * `- text[]` subtraction below is what actually retires them.
+ */
+const RETIRED_METADATA_KEYS = ['session_db_id', 'session_file_uuid', 'db_id'];
+
 async function refreshExistingDocMetadata(
   collectionId: string,
   docId: string,
@@ -156,16 +162,16 @@ async function refreshExistingDocMetadata(
   await pool.query(
      `WITH target_file AS (
        UPDATE kvec.tracked_files
-          SET metadata = COALESCE(metadata, '{}'::jsonb) || $3::jsonb,
+          SET metadata = (COALESCE(metadata, '{}'::jsonb) - $4::text[]) || $3::jsonb,
               updated_at = NOW()
         WHERE collection_id = $1
           AND file_path = $2
         RETURNING id
      )
      UPDATE kvec.chunks
-        SET metadata = COALESCE(metadata, '{}'::jsonb) || $3::jsonb
+        SET metadata = (COALESCE(metadata, '{}'::jsonb) - $4::text[]) || $3::jsonb
       WHERE file_id IN (SELECT id FROM target_file)`,
-    [collectionId, docId, JSON.stringify(metadata)]
+    [collectionId, docId, JSON.stringify(metadata), RETIRED_METADATA_KEYS]
   );
 }
 
@@ -244,10 +250,10 @@ export function reconcileSessionDocsInBackground(scope: string | 'all'): void {
  * Used by the session delete endpoints (single and bulk).
  */
 export async function deleteSessionKvecDocs(
-  sessionFileUuids: string[],
+  sessionIds: string[],
   collectionOverride?: Collection
 ): Promise<number> {
-  if (sessionFileUuids.length === 0) return 0;
+  if (sessionIds.length === 0) return 0;
 
   const collection = collectionOverride ?? await getSessionsCollection();
 
@@ -255,7 +261,7 @@ export async function deleteSessionKvecDocs(
     `SELECT file_path FROM kvec.tracked_files
       WHERE collection_id = $1
         AND metadata->>'session_id' = ANY($2::text[])`,
-    [collection.id, sessionFileUuids]
+    [collection.id, sessionIds]
   );
 
   let deleted = 0;
@@ -269,7 +275,7 @@ export async function deleteSessionKvecDocs(
   }
 
   if (deleted > 0) {
-    log.info({ sessions: sessionFileUuids.length, deleted }, 'Deleted session kvec docs');
+    log.info({ sessions: sessionIds.length, deleted }, 'Deleted session kvec docs');
   }
 
   return deleted;
@@ -278,8 +284,8 @@ export async function deleteSessionKvecDocs(
 /**
  * Fire-and-forget wrapper for session delete paths.
  */
-export function deleteSessionKvecDocsInBackground(sessionFileUuids: string[]): void {
-  deleteSessionKvecDocs(sessionFileUuids).catch(err => {
-    log.warn({ err, sessions: sessionFileUuids.length }, 'Background session kvec doc cleanup failed');
+export function deleteSessionKvecDocsInBackground(sessionIds: string[]): void {
+  deleteSessionKvecDocs(sessionIds).catch(err => {
+    log.warn({ err, sessions: sessionIds.length }, 'Background session kvec doc cleanup failed');
   });
 }

@@ -1,7 +1,14 @@
 import { FastifyPluginAsync } from 'fastify';
+import { getContextWindowSize } from '../services/session-context-watcher';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { query, querySingle } from '../db/client';
+import {
+  estimateCostWithStatus,
+  getTodayUsage,
+  type UnpricedUsageModel,
+  type UsageAssistant,
+} from '../services/usage';
 
 const execFileAsync = promisify(execFile);
 
@@ -25,19 +32,19 @@ interface ProcessInstance {
 
 interface SessionPidInfo {
   nickname: string;
-  session_id: string;
+  id: string;
 }
 
 // Map active-session PIDs → nickname/session_id so drill-down rows can show
 // which running Claude Code session a process belongs to.
 async function getActiveSessionPidMap(): Promise<Map<number, SessionPidInfo>> {
   try {
-    const rows = await query<{ pid: number; nickname: string | null; session_id: string }>(
-      "SELECT pid, nickname, session_id FROM sessions WHERE pid IS NOT NULL AND status = 'active'"
+    const rows = await query<{ pid: number; nickname: string | null; id: string }>(
+      "SELECT pid, nickname, id FROM sessions WHERE pid IS NOT NULL AND status = 'active'"
     );
     const map = new Map<number, SessionPidInfo>();
     for (const r of rows) {
-      if (r.nickname) map.set(r.pid, { nickname: r.nickname, session_id: r.session_id });
+      if (r.nickname) map.set(r.pid, { nickname: r.nickname, id: r.id });
     }
     return map;
   } catch {
@@ -99,13 +106,20 @@ export async function gatherProcessRows(): Promise<ProcessRow[]> {
     const pid = parseInt(parts[0], 10);
     if (isNaN(pid)) continue;
     const info = psInfo.get(pid);
+    // `top -l 1` and `ps` run concurrently and `top` takes a second or two to
+    // sample, so a short-lived process can appear in top's output yet be gone
+    // by the time ps runs. Those rows used to be kept with ppid 0 and an empty
+    // command line, which surfaced dead PIDs (and unnamed rows) on the Stats
+    // page — and made the kill action refuse with "already exited". No ps
+    // entry means the process was not there when we looked; drop it.
+    if (!info) continue;
     rows.push({
       pid,
-      ppid: info?.ppid ?? 0,
+      ppid: info.ppid,
       mem: parseTopMem(parts[1]),
       cmprs: parseTopMem(parts[2]),
       cpu: parseFloat(parts[3]),
-      args: info?.args ?? '',
+      args: info.args,
     });
   }
   return rows;
@@ -177,7 +191,7 @@ async function getKhefProcesses(
         const inst: ProcessInstance = {
           pid: row.pid, rss, rss_human: formatBytes(rss), cpu: row.cpu,
           ...(procName && procName !== pattern.name ? { name: procName } : {}),
-          ...(sess ? { session_nickname: sess.nickname, session_id: sess.session_id } : {}),
+          ...(sess ? { session_nickname: sess.nickname, session_id: sess.id } : {}),
         };
         const existing = groups.get(pattern.name);
         if (existing) {
@@ -205,7 +219,7 @@ async function getKhefProcesses(
   return { processes, total_rss, total_rss_human: formatBytes(total_rss) };
 }
 
-function extractAppName(comm: string): string {
+export function extractAppName(comm: string): string {
   // macOS .app bundle: /Applications/Google Chrome.app/... → "Google Chrome"
   const appMatch = comm.match(/\/([^/]+)\.app\//);
   if (appMatch) return appMatch[1];
@@ -365,7 +379,7 @@ async function getSystemProcesses(
     const inst: ProcessInstance = {
       pid: row.pid, rss, rss_human: formatBytes(rss), cpu: row.cpu,
       ...(procName && procName !== name ? { name: procName } : {}),
-      ...(sess ? { session_nickname: sess.nickname, session_id: sess.session_id } : {}),
+      ...(sess ? { session_nickname: sess.nickname, session_id: sess.id } : {}),
     };
 
     const existing = groups.get(name);
@@ -401,6 +415,12 @@ interface StatsQuery {
   project?: string;
   since?: string;
   until?: string;
+  assistant?: string;
+}
+
+function parseUsageAssistant(value?: string): UsageAssistant | null {
+  if (value === undefined || value === '') return 'claude-code';
+  return value === 'claude-code' || value === 'codex-cli' ? value : null;
 }
 
 async function resolveProjectId(identifier: string): Promise<string | null> {
@@ -724,58 +744,63 @@ const statsRoutes: FastifyPluginAsync = async (fastify) => {
     return gatherMemoryAnalysis(filters);
   });
 
-  fastify.get<{ Querystring: StatsQuery }>('/usage', async (request) => {
+  fastify.get<{ Querystring: StatsQuery }>('/usage', async (request, reply) => {
+    const assistant = parseUsageAssistant(request.query.assistant);
+    if (!assistant) {
+      return reply.status(400).send({ error: 'assistant must be claude-code or codex-cli' });
+    }
     const filters = await buildFilters(request.query);
-    return gatherUsage(filters);
+    return gatherUsage(filters, assistant);
+  });
+
+  fastify.get<{ Querystring: { assistant?: string } }>('/usage/today', async (request, reply) => {
+    const assistant = parseUsageAssistant(request.query.assistant);
+    if (!assistant) {
+      return reply.status(400).send({ error: 'assistant must be claude-code or codex-cli' });
+    }
+    return getTodayUsage(new Date(), assistant);
   });
 
   fastify.get('/system', async () => {
     return gatherSystem();
   });
+
+  // Signal an arbitrary system process shown on the Stats page. The PID comes
+  // from the client, so killProcess re-verifies it server-side — see the guard
+  // notes in services/process-kill.ts.
+  fastify.post<{
+    Params: { pid: string };
+    Body: { signal?: string; name?: string };
+  }>('/processes/:pid/kill', async (request, reply) => {
+    const pid = Number.parseInt(request.params.pid, 10);
+    if (!Number.isInteger(pid) || pid <= 0) {
+      return reply.status(400).send({ error: 'Invalid pid' });
+    }
+
+    const signal = request.body?.signal ?? 'SIGTERM';
+    if (signal !== 'SIGTERM' && signal !== 'SIGKILL') {
+      return reply.status(400).send({ error: "signal must be 'SIGTERM' or 'SIGKILL'" });
+    }
+
+    const { killProcess } = await import('../services/process-kill');
+    const result = await killProcess(pid, signal, request.body?.name);
+    if (result.killed) return result;
+
+    // 404 for a process that is simply gone; 409 for a refusal the caller
+    // could act on (protected pid, recycled pid); 500 for a failed signal.
+    const status =
+      result.reason === 'not-alive' ? 404 : result.reason === 'signal-failed' ? 500 : 409;
+    return reply.status(status).send({ error: result.message ?? 'Kill failed', ...result });
+  });
 };
 
 // ── Claude Usage ─────────────────────────────────────────────────────
 
-// Model pricing per million tokens
-const MODEL_PRICING: Record<string, { input: number; output: number; cacheRead: number; cacheCreate: number }> = {
-  'claude-opus-4-7': { input: 15, output: 75, cacheRead: 1.5, cacheCreate: 18.75 },
-  'claude-opus-4-6': { input: 15, output: 75, cacheRead: 1.5, cacheCreate: 18.75 },
-  'claude-opus-4-0-20250514': { input: 15, output: 75, cacheRead: 1.5, cacheCreate: 18.75 },
-  'claude-sonnet-4-6': { input: 3, output: 15, cacheRead: 0.3, cacheCreate: 3.75 },
-  'claude-sonnet-4-5-20250929': { input: 3, output: 15, cacheRead: 0.3, cacheCreate: 3.75 },
-  'claude-sonnet-4-5-20250514': { input: 3, output: 15, cacheRead: 0.3, cacheCreate: 3.75 },
-  'claude-sonnet-4-0-20250514': { input: 3, output: 15, cacheRead: 0.3, cacheCreate: 3.75 },
-  'claude-haiku-4-5-20251001': { input: 0.80, output: 4, cacheRead: 0.08, cacheCreate: 1 },
-};
-
-function estimateCost(model: string | null, input: number, output: number, cacheRead: number, cacheCreate: number): number {
-  // Find matching pricing (prefix match for model variants)
-  let pricing = model ? MODEL_PRICING[model] : null;
-  if (!pricing && model) {
-    // Try prefix match: claude-opus-4 → first opus entry
-    for (const [key, val] of Object.entries(MODEL_PRICING)) {
-      if (model.startsWith(key.split('-').slice(0, 3).join('-'))) {
-        pricing = val;
-        break;
-      }
-    }
-  }
-  if (!pricing) {
-    // Default to Sonnet pricing as a reasonable middle ground
-    pricing = { input: 3, output: 15, cacheRead: 0.3, cacheCreate: 3.75 };
-  }
-  const perM = 1_000_000;
-  return (input / perM) * pricing.input
-    + (output / perM) * pricing.output
-    + (cacheRead / perM) * pricing.cacheRead
-    + (cacheCreate / perM) * pricing.cacheCreate;
-}
-
-async function gatherUsage(f: ResolvedFilters) {
+async function gatherUsage(f: ResolvedFilters, assistant: UsageAssistant = 'claude-code') {
   const { projectId, since, until } = f;
   const filters: string[] = [];
-  const params: (string | Date)[] = [];
-  let idx = 1;
+  const params: (string | Date)[] = [assistant];
+  let idx = 2;
 
   if (projectId) {
     filters.push(`s.project_id = $${idx}`);
@@ -793,10 +818,11 @@ async function gatherUsage(f: ResolvedFilters) {
     idx++;
   }
 
-  // Only count sessions that have usage data
+  const assistantOnly = `s.assistant_id = (SELECT id FROM assistants WHERE handle = $1)`;
+  // Only count selected-assistant sessions that have usage data.
   const usageFilter = filters.length > 0
-    ? `WHERE (s.total_input_tokens > 0 OR s.total_output_tokens > 0) AND ${filters.join(' AND ')}`
-    : 'WHERE (s.total_input_tokens > 0 OR s.total_output_tokens > 0)';
+    ? `WHERE ${assistantOnly} AND (s.total_input_tokens > 0 OR s.total_output_tokens > 0) AND ${filters.join(' AND ')}`
+    : `WHERE ${assistantOnly} AND (s.total_input_tokens > 0 OR s.total_output_tokens > 0)`;
 
   const [totals, byModel, byProject, weeklyUsage, recentSessions] = await Promise.all([
     // Totals
@@ -832,12 +858,13 @@ async function gatherUsage(f: ResolvedFilters) {
       ORDER BY SUM(s.total_input_tokens) + SUM(s.total_output_tokens) DESC`, params),
 
     // By project
-    query<{ project_id: string | null; project_handle: string; project_name: string; session_count: string; total_tokens: string;
+    query<{ project_id: string | null; project_handle: string; project_name: string; model: string; session_count: string; total_tokens: string;
       total_input: string; total_output: string; total_cache_read: string; total_cache_creation: string }>(`
       SELECT
         p.id::text AS project_id,
         COALESCE(p.handle, 'unlinked') AS project_handle,
         COALESCE(p.display_name, p.name, 'Unlinked') AS project_name,
+        COALESCE(s.model, 'unknown') AS model,
         COUNT(*)::text AS session_count,
         (COALESCE(SUM(s.total_input_tokens), 0) + COALESCE(SUM(s.total_output_tokens), 0))::text AS total_tokens,
         COALESCE(SUM(s.total_input_tokens), 0)::text AS total_input,
@@ -847,9 +874,8 @@ async function gatherUsage(f: ResolvedFilters) {
       FROM sessions s
       LEFT JOIN projects p ON s.project_id = p.id
       ${usageFilter}
-      GROUP BY p.id, p.handle, p.display_name, p.name
-      ORDER BY SUM(s.total_input_tokens) + SUM(s.total_output_tokens) DESC
-      LIMIT 10`, params),
+      GROUP BY p.id, p.handle, p.display_name, p.name, s.model
+      ORDER BY SUM(s.total_input_tokens) + SUM(s.total_output_tokens) DESC`, params),
 
     // Weekly usage (last 12 weeks)
     query<{ week: string; input_tokens: string; output_tokens: string; cache_read_tokens: string }>(`
@@ -898,36 +924,82 @@ async function gatherUsage(f: ResolvedFilters) {
     ? totalCacheRead / (totalCacheRead + totalCacheCreation)
     : 0;
 
+  const unpriced = new Map<string, UnpricedUsageModel>();
+  let estimatedCost = 0;
+  const modelRows = byModel.map((r) => {
+    const input = parseInt(r.total_input, 10);
+    const output = parseInt(r.total_output, 10);
+    const cacheRead = parseInt(r.total_cache_read, 10);
+    const cacheCreate = parseInt(r.total_cache_creation, 10);
+    const estimate = estimateCostWithStatus(r.model, input, output, cacheRead, cacheCreate);
+    estimatedCost += estimate.cost;
+    if (!estimate.priced) {
+      unpriced.set(r.model, {
+        model: r.model,
+        input_tokens: input,
+        output_tokens: output,
+        cache_read_tokens: cacheRead,
+        cache_creation_tokens: cacheCreate,
+      });
+    }
+    return {
+      model: r.model,
+      session_count: parseInt(r.session_count, 10),
+      total_tokens: parseInt(r.total_tokens, 10),
+      estimated_cost: Math.round(estimate.cost * 100) / 100,
+      priced: estimate.priced,
+    };
+  });
+
+  const projects = new Map<string, {
+    id: string | null;
+    project: string;
+    name: string;
+    session_count: number;
+    total_tokens: number;
+    estimated_cost: number;
+    estimated_cost_complete: boolean;
+  }>();
+  for (const row of byProject) {
+    const input = parseInt(row.total_input, 10);
+    const output = parseInt(row.total_output, 10);
+    const cacheRead = parseInt(row.total_cache_read, 10);
+    const cacheCreate = parseInt(row.total_cache_creation, 10);
+    const estimate = estimateCostWithStatus(row.model, input, output, cacheRead, cacheCreate);
+    const key = row.project_id ?? 'unlinked';
+    const project = projects.get(key) ?? {
+      id: row.project_id,
+      project: row.project_handle,
+      name: row.project_name,
+      session_count: 0,
+      total_tokens: 0,
+      estimated_cost: 0,
+      estimated_cost_complete: true,
+    };
+    project.session_count += parseInt(row.session_count, 10);
+    project.total_tokens += parseInt(row.total_tokens, 10);
+    project.estimated_cost += estimate.cost;
+    project.estimated_cost_complete &&= estimate.priced;
+    projects.set(key, project);
+  }
+
   return {
+    assistant,
+    assistant_label: assistant === 'codex-cli' ? 'Codex' : 'Claude',
     total_sessions: parseInt(totals?.total_sessions || '0', 10),
     total_input_tokens: totalInput,
     total_output_tokens: totalOutput,
     total_cache_creation_tokens: totalCacheCreation,
     total_cache_read_tokens: totalCacheRead,
     cache_hit_rate: Math.round(cacheHitRate * 100) / 100,
-    estimated_cost: Math.round(byModel.reduce((sum, r) => {
-      return sum + estimateCost(r.model, parseInt(r.total_input, 10), parseInt(r.total_output, 10),
-        parseInt(r.total_cache_read, 10), parseInt(r.total_cache_creation, 10));
-    }, 0) * 100) / 100,
-    by_model: byModel.map((r) => ({
-      model: r.model,
-      session_count: parseInt(r.session_count, 10),
-      total_tokens: parseInt(r.total_tokens, 10),
-    })),
-    by_project: byProject.map((r) => {
-      const inp = parseInt(r.total_input, 10);
-      const out = parseInt(r.total_output, 10);
-      const cr = parseInt(r.total_cache_read, 10);
-      const cc = parseInt(r.total_cache_creation, 10);
-      return {
-        id: r.project_id,
-        project: r.project_handle,
-        name: r.project_name,
-        session_count: parseInt(r.session_count, 10),
-        total_tokens: parseInt(r.total_tokens, 10),
-        estimated_cost: Math.round(estimateCost(null, inp, out, cr, cc) * 100) / 100,
-      };
-    }),
+    estimated_cost: Math.round(estimatedCost * 100) / 100,
+    estimated_cost_complete: unpriced.size === 0,
+    unpriced_models: [...unpriced.values()],
+    by_model: modelRows,
+    by_project: [...projects.values()]
+      .map((project) => ({ ...project, estimated_cost: Math.round(project.estimated_cost * 100) / 100 }))
+      .sort((a, b) => b.total_tokens - a.total_tokens)
+      .slice(0, 10),
     weekly_usage: weeklyUsage.map((r) => ({
       week: r.week,
       input_tokens: parseInt(r.input_tokens, 10),
@@ -943,6 +1015,13 @@ async function gatherUsage(f: ResolvedFilters) {
       total_input: parseInt(r.total_input, 10),
       total_output: parseInt(r.total_output, 10),
       context_window_tokens: r.context_window_tokens ? parseInt(r.context_window_tokens, 10) : null,
+      // Resolved server-side so the UI does not keep its own copy of the
+      // model-to-window table. The UI's copy had drifted and went null for
+      // Opus 5 and Fable, hiding the context percentage for those sessions.
+      context_window_max: getContextWindowSize(
+        r.model,
+        r.context_window_tokens ? parseInt(r.context_window_tokens, 10) : 0,
+      ),
       started_at: r.started_at,
       ended_at: r.ended_at,
     })),

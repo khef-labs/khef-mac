@@ -244,6 +244,12 @@
   font-variant-numeric: tabular-nums;
 }
 
+.contextReading {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
 .contextBar {
   display: inline-block;
   width: 48px;
@@ -263,6 +269,110 @@
 
 .contextPct {
   opacity: 0.7;
+}
+
+/* Info icon + popover breaking the window down into summarizable text, tool
+   results, and everything else. The popover is the shared InfoPopover; these
+   rules style its content. Font weight/colour reset so the hot (warning)
+   variant of the chip does not bleed into the popover. */
+.contextInfo {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 0.25rem;
+  color: inherit;
+  font-weight: 400;
+}
+
+.compositionTitle {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 1rem;
+  margin-bottom: 0.5rem;
+  color: var(--text, inherit);
+  font-weight: 600;
+}
+
+.compositionTotal {
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.compositionBar {
+  display: flex;
+  height: 8px;
+  border-radius: var(--radius-full);
+  overflow: hidden;
+  background: color-mix(in srgb, var(--muted) 20%, transparent);
+  margin-bottom: 0.5rem;
+}
+
+.compositionSeg {
+  display: block;
+  height: 100%;
+}
+
+.compositionRows {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.compositionRow {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 0.5rem;
+  color: var(--text, inherit);
+}
+
+.compositionDot {
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-full);
+}
+
+.compositionLabel {
+  white-space: nowrap;
+}
+
+.compositionValue {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.compositionPct {
+  color: var(--muted);
+  margin-left: 0.25rem;
+}
+
+.compositionNote {
+  margin-top: 0.5rem;
+  padding-top: 0.5rem;
+  border-top: 1px solid var(--border-subtle);
+  color: var(--muted);
+}
+
+.segBaseline {
+  background: var(--muted-2);
+}
+
+.compositionUnmeasured {
+  color: var(--muted);
+  font-style: italic;
+}
+
+.segProse {
+  background: var(--accent);
+}
+
+.segTool {
+  background: var(--warning, #d97706);
+}
+
+.segOther {
+  background: color-mix(in srgb, var(--muted) 35%, transparent);
 }
 
 /* Context is at or past the summarize threshold (ADVISE_SUMMARIZE_TOKENS).

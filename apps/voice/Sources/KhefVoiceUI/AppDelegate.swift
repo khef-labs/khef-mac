@@ -2,13 +2,13 @@ import AppKit
 import SwiftUI
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var panelController: FloatingPanelController?
     private var viewModel: VoicePanelViewModel?
     private var statusItem: NSStatusItem?
     private var hotKeyController: HotKeyController?
 
-    func applicationDidFinishLaunching(_ notification: Notification) {
+    public func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
 
         let apiBaseURL = URL(string: ProcessInfo.processInfo.environment["KHEF_API_URL"] ?? "http://localhost:3201")
@@ -26,11 +26,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.viewModel = viewModel
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+    public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
     }
 
-    func applicationWillTerminate(_ notification: Notification) {
+    public func applicationWillTerminate(_ notification: Notification) {
         hotKeyController?.unregister()
     }
 

@@ -71,7 +71,7 @@ async function resolveByAncestorPid(
     try {
       const result = await client.getActiveSessionByPid(pid);
       const session = getSessionFromResponse(result);
-      if (session?.session_id) {
+      if (session?.id) {
         return { session, depth };
       }
     } catch {

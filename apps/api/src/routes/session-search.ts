@@ -6,6 +6,7 @@
 import { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import * as fs from 'fs';
 import { query, querySingle, getClient } from '../db/client';
+import { computeContextBudget, resolveBudgetMemories } from '../services/context-budget';
 import { triggerSessionSync, getSessionSyncStatus } from '../services/session-worker';
 import { markdownToSlack } from '../services/markdown-to-slack';
 import { readSessionByFilePath } from '../services/sessions';
@@ -67,6 +68,7 @@ interface SessionListQuery {
   project?: string;
   q?: string;
   meta_q?: string;
+  has_summary?: string;
   name_q?: string;
   nickname?: string;
   session_id?: string;
@@ -100,7 +102,6 @@ const SORT_EXPRESSIONS: Record<string, string> = {
 
 interface SessionRow {
   id: string;
-  session_id: string;
   assistant_handle: string;
   assistant_name: string;
   project_id: string | null;
@@ -121,15 +122,22 @@ interface SessionRow {
   total_input_tokens: string | null;
   total_output_tokens: string | null;
   context_window_tokens: string | null;
+  context_prose_chars: string | null;
+  context_tool_result_chars: string | null;
+  context_baseline_tokens: string | null;
+  context_baseline_at: Date | null;
+  context_baseline_shared_tokens: string | null;
   chunk_count: string;
   search_excerpt?: string | null;
   pid: number | null;
   status: string | null;
+  /** Only selected by the list query — see the has_summary columns there. */
+  has_summary?: boolean | null;
+  summary_updated_at?: Date | null;
 }
 
 interface SessionSearchResult {
   id: string;
-  session_id: string;
   nickname: string | null;
   assistant_handle: string;
   project_id: string | null;
@@ -150,18 +158,13 @@ async function maybeGetIdentityScopeByName(name: string) {
   }
 }
 
-async function resolveSessionByIdParam(id: string): Promise<{ id: string; session_id: string } | null> {
-  let session = await querySingle<{ id: string; session_id: string }>(
-    'SELECT id, session_id FROM sessions WHERE id = $1',
+async function resolveSessionByIdParam(id: string): Promise<{ id: string } | null> {
+  // Sessions have one identifier: sessions.id (the file UUID). The grace-period
+  // translation of pre-consolidation DB uuids ended with session_id_migration_map.
+  return querySingle<{ id: string }>(
+    'SELECT id FROM sessions WHERE id = $1',
     [id]
   );
-  if (!session) {
-    session = await querySingle<{ id: string; session_id: string }>(
-      'SELECT id, session_id FROM sessions WHERE session_id = $1',
-      [id]
-    );
-  }
-  return session ?? null;
 }
 
 function formatIdentityScope(scope: SessionIdentityScope | null) {
@@ -172,7 +175,6 @@ function formatIdentityScope(scope: SessionIdentityScope | null) {
     normalized_name: scope.identity.normalized_name,
     current_session_id: scope.identity.current_session_id,
     members: scope.members.map((member) => ({
-      session_db_id: member.session_db_id,
       session_id: member.session_id,
       nickname: member.nickname,
       status: member.status,
@@ -192,10 +194,10 @@ async function addNamedSessionScopeCondition(
 ): Promise<number> {
   const normalized = name.toLowerCase().trim();
   const scope = await maybeGetIdentityScopeByName(normalized);
-  const memberIds = scope?.members.map((member) => member.session_db_id) ?? [];
+  const memberIds = scope?.members.map((member) => member.session_id) ?? [];
 
   if (memberIds.length > 0) {
-    conditions.push(`s.id = ANY($${paramIndex}::uuid[])`);
+    conditions.push(`s.id = ANY($${paramIndex}::text[])`);
     params.push(memberIds);
     return paramIndex + 1;
   }
@@ -212,7 +214,6 @@ async function addNamedSessionScopeCondition(
 function formatSession(r: SessionRow, checkResumable = false) {
   return {
     id: r.id,
-    session_id: r.session_id,
     assistant: {
       handle: r.assistant_handle,
       name: r.assistant_name,
@@ -238,8 +239,17 @@ function formatSession(r: SessionRow, checkResumable = false) {
     total_input_tokens: r.total_input_tokens ? parseInt(r.total_input_tokens, 10) : null,
     total_output_tokens: r.total_output_tokens ? parseInt(r.total_output_tokens, 10) : null,
     context_window_tokens: r.context_window_tokens ? parseInt(r.context_window_tokens, 10) : null,
+    context_prose_chars: r.context_prose_chars != null ? parseInt(r.context_prose_chars, 10) : null,
+    context_tool_result_chars: r.context_tool_result_chars != null ? parseInt(r.context_tool_result_chars, 10) : null,
+    context_baseline_tokens: r.context_baseline_tokens != null ? parseInt(r.context_baseline_tokens, 10) : null,
+    context_baseline_at: r.context_baseline_at ? r.context_baseline_at.toISOString() : null,
+    context_baseline_shared_tokens: r.context_baseline_shared_tokens != null ? parseInt(r.context_baseline_shared_tokens, 10) : null,
     pid: r.pid ?? null,
     status: r.status ?? null,
+    ...(r.has_summary === undefined ? {} : {
+      has_summary: !!r.has_summary,
+      summary_updated_at: r.summary_updated_at?.toISOString() ?? null,
+    }),
     ...(r.search_excerpt ? { search_excerpt: r.search_excerpt } : {}),
     ...(checkResumable ? { resumable: r.file_path ? fs.existsSync(r.file_path) : false } : {}),
   };
@@ -287,7 +297,7 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
     request: FastifyRequest<{ Querystring: SessionListQuery }>,
     reply: FastifyReply
   ) => {
-    const { assistant, project, q, meta_q, name_q, nickname, session_id, no_summary, no_nickname, max_messages, limit = '50', offset = '0', sort: rawSort = 'started_at', order = 'desc', includeHidden } = request.query;
+    const { assistant, project, q, meta_q, name_q, nickname, session_id, no_summary, has_summary, no_nickname, max_messages, limit = '50', offset = '0', sort: rawSort = 'started_at', order = 'desc', includeHidden } = request.query;
     const sortExpression = SORT_EXPRESSIONS[rawSort] ?? SORT_EXPRESSIONS.started_at;
     // Resolved through an allowlist for the same reason as sort — the value is
     // interpolated into ORDER BY. Anything unrecognized falls back to DESC.
@@ -323,7 +333,7 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
     if (session_id) {
       // Partial match: prefix OR suffix on the file-based session_id
       const sid = session_id.toLowerCase();
-      conditions.push(`(s.session_id::text ILIKE $${paramIndex} || '%' OR s.session_id::text ILIKE '%' || $${paramIndex})`);
+      conditions.push(`(s.id::text ILIKE $${paramIndex} || '%' OR s.id::text ILIKE '%' || $${paramIndex})`);
       params.push(sid);
       paramIndex++;
     }
@@ -332,6 +342,19 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
       // Resolve a durable named identity first. If no identity exists yet,
       // preserve the original prefix match against legacy stored nicknames.
       paramIndex = await addNamedSessionScopeCondition(conditions, params, paramIndex, nickname, { legacyPrefix: true });
+    }
+
+    if (has_summary === 'true') {
+      // Mirrors the has_summary select column: a short description on the
+      // session, or a live snapshot on it or on an identity it belongs to.
+      conditions.push(`((s.summary IS NOT NULL AND s.summary <> '') OR EXISTS (
+        SELECT 1 FROM session_summary_snapshots fss
+        WHERE fss.trashed_at IS NULL AND fss.session_id = s.id
+      ) OR EXISTS (
+        SELECT 1 FROM session_summary_snapshots fssi
+        JOIN session_identity_members fsim ON fsim.identity_id = fssi.identity_id
+        WHERE fssi.trashed_at IS NULL AND fsim.session_id = s.id
+      ))`);
     }
 
     if (no_summary === 'true') {
@@ -405,7 +428,6 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
     const sql = `
       SELECT
         s.id,
-        s.session_id,
         a.handle as assistant_handle,
         a.name as assistant_name,
         s.project_id,
@@ -425,9 +447,39 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
         s.total_input_tokens,
         s.total_output_tokens,
         s.context_window_tokens,
+        s.context_prose_chars,
+        s.context_tool_result_chars,
+        s.context_baseline_tokens,
+        s.context_baseline_at,
+        s.context_baseline_shared_tokens,
         s.pid,
         s.status,
-        (SELECT COUNT(*) FROM session_chunks sc WHERE sc.session_id = s.id) as chunk_count
+        (SELECT COUNT(*) FROM session_chunks sc WHERE sc.session_id = s.id) as chunk_count,
+        -- Whether the row has anything summary-like to read, for the list's
+        -- marker: the short description on the session, or a live snapshot.
+        -- The description is far more common (288 rows vs 33 at time of writing),
+        -- so it is checked first and short-circuits the snapshot lookups.
+        -- The snapshot half is deliberately two EXISTS rather than one with an
+        -- OR: the OR form defeats the partial index and re-scans the snapshot
+        -- table once per returned row, while this lets the planner hash each
+        -- subplan a single time. A snapshot can attach to the session directly
+        -- or to an identity it belongs to.
+        ((s.summary IS NOT NULL AND s.summary <> '')
+         OR EXISTS (
+           SELECT 1 FROM session_summary_snapshots sss
+           WHERE sss.trashed_at IS NULL AND sss.session_id = s.id
+         ) OR EXISTS (
+           SELECT 1 FROM session_summary_snapshots sssi
+           JOIN session_identity_members sim ON sim.identity_id = sssi.identity_id
+           WHERE sssi.trashed_at IS NULL AND sim.session_id = s.id
+         )) as has_summary,
+        GREATEST(
+          (SELECT MAX(ssd.created_at) FROM session_summary_snapshots ssd
+            WHERE ssd.trashed_at IS NULL AND ssd.session_id = s.id),
+          (SELECT MAX(ssdi.created_at) FROM session_summary_snapshots ssdi
+            JOIN session_identity_members simd ON simd.identity_id = ssdi.identity_id
+            WHERE ssdi.trashed_at IS NULL AND simd.session_id = s.id)
+        ) as summary_updated_at
         ${excerptColumn}
       FROM sessions s
       JOIN assistants a ON a.id = s.assistant_id
@@ -499,12 +551,12 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
     } else if (session_id && !isUuid(session_id)) {
       paramIndex = await addNamedSessionScopeCondition(conditions, params, paramIndex, session_id, { legacyPrefix: false });
     } else if (session_id) {
-      conditions.push(`s.session_id = $${paramIndex++}`);
+      conditions.push(`s.id = $${paramIndex++}`);
       params.push(session_id);
     }
 
     if (exclude_session_id) {
-      conditions.push(`s.session_id != $${paramIndex++}`);
+      conditions.push(`s.id != $${paramIndex++}`);
       params.push(exclude_session_id);
     }
 
@@ -550,7 +602,6 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
     const sql = `
       SELECT
         s.id,
-        s.session_id,
         s.nickname,
         a.handle as assistant_handle,
         p.id::text as project_id,
@@ -587,7 +638,6 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
 
     const results = rows.map(r => ({
       id: r.id,
-      session_id: r.session_id,
       nickname: r.nickname || null,
       assistant_handle: r.assistant_handle,
       project_id: r.project_id || null,
@@ -602,9 +652,132 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
     return { results, query: q };
   });
 
+  /** GET /api/sessions/chunks/:chunkId - Resolve a UI-copied chunk UUID. */
+  fastify.get('/chunks/:chunkId', async (
+    request: FastifyRequest<{ Params: { chunkId: string } }>,
+    reply: FastifyReply
+  ) => {
+    const { chunkId } = request.params;
+    if (!isUuid(chunkId)) {
+      return reply.status(400).send({ error: 'chunkId must be a UUID' });
+    }
+
+    const row = await querySingle<{
+      chunk_id: string;
+      session_id: string;
+      chunk_index: number;
+      chunk_message_count: number | null;
+      content: string;
+      nickname: string | null;
+      session_name: string | null;
+      summary: string | null;
+      session_message_count: number | null;
+      started_at: Date | null;
+      ended_at: Date | null;
+      assistant_handle: string;
+      assistant_name: string;
+      project_id: string | null;
+      project_handle: string | null;
+      project_name: string | null;
+      project_display_name: string | null;
+    }>(
+      `SELECT sc.id AS chunk_id,
+              sc.session_id,
+              sc.chunk_index,
+              sc.message_count AS chunk_message_count,
+              sc.content,
+              s.nickname,
+              s.name AS session_name,
+              s.summary,
+              s.message_count AS session_message_count,
+              s.started_at,
+              s.ended_at,
+              a.handle AS assistant_handle,
+              a.name AS assistant_name,
+              p.id AS project_id,
+              p.handle AS project_handle,
+              p.name AS project_name,
+              p.display_name AS project_display_name
+         FROM session_chunks sc
+         JOIN sessions s ON s.id = sc.session_id
+         JOIN assistants a ON a.id = s.assistant_id
+         LEFT JOIN projects p ON p.id = s.project_id
+        WHERE sc.id = $1`,
+      [chunkId]
+    );
+
+    if (!row) {
+      return reply.status(404).send({ error: 'Session chunk not found' });
+    }
+
+    return {
+      chunk: {
+        id: row.chunk_id,
+        session_id: row.session_id,
+        chunk_index: row.chunk_index,
+        message_count: row.chunk_message_count,
+        content: row.content,
+      },
+      session: {
+        id: row.session_id,
+        nickname: row.nickname,
+        name: row.session_name,
+        summary: row.summary,
+        message_count: row.session_message_count,
+        started_at: row.started_at,
+        ended_at: row.ended_at,
+        assistant: {
+          handle: row.assistant_handle,
+          name: row.assistant_name,
+        },
+        project: row.project_id ? {
+          id: row.project_id,
+          handle: row.project_handle,
+          name: row.project_name,
+          display_name: row.project_display_name,
+        } : null,
+      },
+    };
+  });
+
   /**
-   * GET /api/sessions/:id - Get a single session with chunks
+   * GET /api/sessions/:id/context-budget - What fills the session's baseline
+   * context (system prompt, instructions, tool schemas): the measured baseline
+   * from the sessions row, per-input estimates sized from the project and user
+   * config roots plus the MCP tools manifest, and the residual between them.
    */
+  fastify.get('/:id/context-budget', async (
+    request: FastifyRequest<{ Params: { id: string } }>,
+    reply: FastifyReply
+  ) => {
+    const { id } = request.params;
+    const row = await querySingle<{
+      id: string;
+      context_baseline_tokens: string | null;
+      context_baseline_at: Date | null;
+      context_baseline_shared_tokens: string | null;
+      project_path: string | null;
+      project_id: string | null;
+    }>(
+      `SELECT s.id, s.context_baseline_tokens, s.context_baseline_at, s.context_baseline_shared_tokens, p.path AS project_path, p.id AS project_id
+         FROM sessions s
+         LEFT JOIN projects p ON p.id = s.project_id
+        WHERE s.id = $1`,
+      [id]
+    );
+    if (!row) {
+      return reply.status(404).send({ error: 'Session not found' });
+    }
+    const budget = await computeContextBudget({
+      projectPath: row.project_path,
+      baselineTokens: row.context_baseline_tokens === null ? null : parseInt(row.context_baseline_tokens, 10),
+      baselineAt: row.context_baseline_at,
+      baselineSharedTokens: row.context_baseline_shared_tokens === null ? null : parseInt(row.context_baseline_shared_tokens, 10),
+    });
+    await resolveBudgetMemories(budget, row.project_id);
+    return { session_id: row.id, budget };
+  });
+
   fastify.get('/:id', async (
     request: FastifyRequest<{ Params: { id: string }; Querystring: { include_chunks?: string } }>,
     reply: FastifyReply
@@ -612,11 +785,9 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
     const { id } = request.params;
     const includeChunks = request.query.include_chunks === 'true';
 
-    // Try to find by database ID first, then by file-based session_id
-    let session = await querySingle<SessionRow>(`
+    const session = await querySingle<SessionRow>(`
       SELECT
         s.id,
-        s.session_id,
         a.handle as assistant_handle,
         a.name as assistant_name,
         s.project_id,
@@ -636,6 +807,11 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
         s.total_input_tokens,
         s.total_output_tokens,
         s.context_window_tokens,
+        s.context_prose_chars,
+        s.context_tool_result_chars,
+        s.context_baseline_tokens,
+        s.context_baseline_at,
+        s.context_baseline_shared_tokens,
         s.pid,
         s.status,
         (SELECT COUNT(*) FROM session_chunks sc WHERE sc.session_id = s.id) as chunk_count
@@ -644,41 +820,6 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
       LEFT JOIN projects p ON p.id = s.project_id
       WHERE s.id = $1
     `, [id]);
-
-    // If not found by database ID, try by file-based session_id
-    if (!session) {
-      session = await querySingle<SessionRow>(`
-        SELECT
-          s.id,
-          s.session_id,
-          a.handle as assistant_handle,
-          a.name as assistant_name,
-          s.project_id,
-          p.handle as project_handle,
-          p.display_name as project_display_name, p.name as project_name,
-          s.name,
-          s.nickname,
-          s.summary,
-          s.message_count,
-          s.file_size,
-          s.file_path,
-          s.started_at,
-          s.ended_at,
-          s.created_at,
-          s.updated_at,
-          s.model,
-          s.total_input_tokens,
-          s.total_output_tokens,
-          s.context_window_tokens,
-          s.pid,
-          s.status,
-          (SELECT COUNT(*) FROM session_chunks sc WHERE sc.session_id = s.id) as chunk_count
-        FROM sessions s
-        JOIN assistants a ON a.id = s.assistant_id
-        LEFT JOIN projects p ON p.id = s.project_id
-        WHERE s.session_id = $1
-      `, [id]);
-    }
 
     if (!session) {
       return reply.status(404).send({ error: 'Session not found' });
@@ -714,11 +855,8 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
       return reply.status(400).send({ error: 'At least one field (summary, name) is required' });
     }
 
-    // Find session by DB ID or file UUID
-    let session = await querySingle<{ id: string }>('SELECT id FROM sessions WHERE id = $1', [id]);
-    if (!session) {
-      session = await querySingle<{ id: string }>('SELECT id FROM sessions WHERE session_id = $1', [id]);
-    }
+    // One identifier: sessions.id.
+    const session = await querySingle<{ id: string }>('SELECT id FROM sessions WHERE id = $1', [id]);
     if (!session) {
       return reply.status(404).send({ error: 'Session not found' });
     }
@@ -746,68 +884,6 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
   });
 
   /**
-   * GET /api/sessions/by-session-id/:sessionId - Lookup by original file UUID
-   */
-  fastify.get('/by-session-id/:sessionId', async (
-    request: FastifyRequest<{ Params: { sessionId: string }; Querystring: { include_chunks?: string } }>,
-    reply: FastifyReply
-  ) => {
-    const { sessionId } = request.params;
-    const includeChunks = request.query.include_chunks === 'true';
-
-    const session = await querySingle<SessionRow>(`
-      SELECT
-        s.id,
-        s.session_id,
-        a.handle as assistant_handle,
-        a.name as assistant_name,
-        s.project_id,
-        p.handle as project_handle,
-        p.display_name as project_display_name, p.name as project_name,
-        s.name,
-        s.nickname,
-        s.summary,
-        s.message_count,
-        s.file_size,
-        s.file_path,
-        s.started_at,
-        s.ended_at,
-        s.created_at,
-        s.updated_at,
-        s.model,
-        s.total_input_tokens,
-        s.total_output_tokens,
-        s.context_window_tokens,
-        s.pid,
-        s.status,
-        (SELECT COUNT(*) FROM session_chunks sc WHERE sc.session_id = s.id) as chunk_count
-      FROM sessions s
-      JOIN assistants a ON a.id = s.assistant_id
-      LEFT JOIN projects p ON p.id = s.project_id
-      WHERE s.session_id = $1
-    `, [sessionId]);
-
-    if (!session) {
-      return reply.status(404).send({ error: 'Session not found' });
-    }
-
-    let chunks: Array<{ id: string; chunk_index: number; content: string; message_count: number | null }> | undefined;
-
-    if (includeChunks) {
-      const chunkRows = await query<{ id: string; chunk_index: number; content: string; message_count: number | null }>(
-        'SELECT id, chunk_index, content, message_count FROM session_chunks WHERE session_id = $1 ORDER BY chunk_index',
-        [session.id]
-      );
-      chunks = chunkRows;
-    }
-
-    return {
-      session: formatSession(session, true),
-      chunks,
-    };
-  });
-
-  /**
    * GET /api/sessions/:id/raw - Paginated raw transcript entries from the session's file_path.
    * Assistant-agnostic — works for both Claude `<projectDir>/<id>.jsonl` and Codex
    * `YYYY/MM/DD/<id>.jsonl` since the path is read from the synced sessions row.
@@ -823,19 +899,19 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
     const limit = request.query.limit ? parseInt(request.query.limit, 10) : 100;
     const offset = request.query.offset ? parseInt(request.query.offset, 10) : 0;
 
-    let row = await querySingle<{ session_id: string; file_path: string }>(
-      'SELECT session_id, file_path FROM sessions WHERE id = $1',
+    let row = await querySingle<{ id: string; file_path: string }>(
+      'SELECT id, file_path FROM sessions WHERE id = $1',
       [id]
     );
     if (!row) {
-      row = await querySingle<{ session_id: string; file_path: string }>(
-        'SELECT session_id, file_path FROM sessions WHERE session_id = $1',
+      row = await querySingle<{ id: string; file_path: string }>(
+        'SELECT id, file_path FROM sessions WHERE id = $1',
         [id]
       );
     }
     if (!row) return reply.status(404).send({ error: 'Session not found' });
 
-    const result = await readSessionByFilePath(row.file_path, row.session_id, { limit, offset });
+    const result = await readSessionByFilePath(row.file_path, row.id, { limit, offset });
     if (!result) return reply.status(404).send({ error: 'Session file not found on disk' });
     return result;
   });
@@ -856,7 +932,7 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
     const session = await resolveSessionByIdParam(id);
     if (!session) return reply.status(404).send({ error: 'Session not found' });
     const identityScope = await getSessionIdentityScopeForSession(session.id);
-    const identityMemberIds = identityScope?.members.map((member) => member.session_db_id) ?? [session.id];
+    const identityMemberIds = identityScope?.members.map((member) => member.session_id) ?? [session.id];
 
     const compactions = await query<{
       id: string;
@@ -865,7 +941,6 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
       content: string;
       created_at: string;
       event_at: string | null;
-      source_session_db_id: string;
       source_session_id: string;
       source_session_nickname: string | null;
     }>(
@@ -876,12 +951,11 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
                   sc.content,
                   sc.created_at,
                   sc.event_at,
-                  src.id::text AS source_session_db_id,
-                  src.session_id AS source_session_id,
+                  src.id AS source_session_id,
                   src.nickname AS source_session_nickname
              FROM session_compactions sc
              JOIN sessions src ON src.id = COALESCE(sc.source_session_id, sc.session_id)
-            WHERE (sc.identity_id = $1 OR (sc.identity_id IS NULL AND sc.session_id = ANY($2::uuid[])))
+            WHERE (sc.identity_id = $1 OR (sc.identity_id IS NULL AND sc.session_id = ANY($2::text[])))
             ORDER BY src.created_at DESC, COALESCE(sc.source_chunk_index, sc.chunk_index) DESC`
         : `SELECT sc.id,
                   COALESCE(sc.source_chunk_index, sc.chunk_index) AS chunk_index,
@@ -889,8 +963,7 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
                   sc.content,
                   sc.created_at,
                   sc.event_at,
-                  src.id::text AS source_session_db_id,
-                  src.session_id AS source_session_id,
+                  src.id AS source_session_id,
                   src.nickname AS source_session_nickname
              FROM session_compactions sc
              JOIN sessions src ON src.id = COALESCE(sc.source_session_id, sc.session_id)
@@ -912,16 +985,10 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
   ) => {
     const { id, compactionId } = request.params;
 
-    let session = await querySingle<{ id: string }>(
+    const session = await querySingle<{ id: string }>(
       'SELECT id FROM sessions WHERE id = $1',
       [id]
     );
-    if (!session) {
-      session = await querySingle<{ id: string }>(
-        'SELECT id FROM sessions WHERE session_id = $1',
-        [id]
-      );
-    }
     if (!session) return reply.status(404).send({ error: 'Session not found' });
 
     const deleted = await query<{ id: string }>(
@@ -954,7 +1021,7 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
     );
     if (!session) {
       session = await querySingle<{ pid: number | null; status: string | null }>(
-        'SELECT pid, status FROM sessions WHERE session_id = $1',
+        'SELECT pid, status FROM sessions WHERE id = $1',
         [id]
       );
     }
@@ -981,13 +1048,13 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
   ) => {
     const { id } = request.params;
 
-    // Find session by DB id, file-based session_id, or snapshot UUID. Pulls
+    // Find session by DB id, file-based id, or snapshot UUID. Pulls
     // the full identity row in one query so the response can echo back
-    // session_id / nickname / project / assistant — the historian agent and
+    // id / nickname / project / assistant — the historian agent and
     // /rem-summary skill rely on these being in the tool result, not on a
     // second round trip.
     const sessionMetaSql = `
-      SELECT s.id, s.session_id, s.nickname,
+      SELECT s.id, s.nickname,
              p.handle as project_handle, p.name as project_name,
              a.handle as assistant_handle
       FROM sessions s
@@ -996,7 +1063,6 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
     `;
     type SessionMetaRow = {
       id: string;
-      session_id: string;
       nickname: string | null;
       project_handle: string | null;
       project_name: string | null;
@@ -1009,7 +1075,7 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
     );
     if (!session) {
       session = await querySingle<SessionMetaRow>(
-        `${sessionMetaSql} WHERE s.session_id = $1`,
+        `${sessionMetaSql} WHERE s.id = $1`,
         [id]
       );
     }
@@ -1024,7 +1090,7 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
       return reply.status(404).send({ error: 'Session not found' });
     }
     const identityScope = await getSessionIdentityScopeForSession(session.id);
-    const identityMemberIds = identityScope?.members.map((member) => member.session_db_id) ?? [session.id];
+    const identityMemberIds = identityScope?.members.map((member) => member.session_id) ?? [session.id];
 
     // Check for existing summary (snapshot pattern) — include assistant_handle.
     // `chunk_count` is the gather-time chunk boundary the current summary
@@ -1038,7 +1104,6 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
       updated_at: string;
       chunk_count: number | null;
       source_session_id: string | null;
-      source_session_file_uuid: string | null;
       source_session_nickname: string | null;
     };
     let summary: CurrentSummaryRow | null = null;
@@ -1049,7 +1114,6 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
                 sss.created_at as snapshot_created_at, sis.updated_at,
                 sss.chunk_count,
                 COALESCE(sss.source_session_id, sss.session_id) AS source_session_id,
-                src.session_id AS source_session_file_uuid,
                 src.nickname AS source_session_nickname
          FROM session_identity_summaries sis
          JOIN session_summary_snapshots sss ON sss.id = sis.current_snapshot_id
@@ -1068,7 +1132,6 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
                   sss.created_at as snapshot_created_at, ss.updated_at,
                   sss.chunk_count,
                   COALESCE(sss.source_session_id, sss.session_id) AS source_session_id,
-                  src.session_id AS source_session_file_uuid,
                   src.nickname AS source_session_nickname
            FROM session_summaries ss
            JOIN session_summary_snapshots sss ON sss.id = ss.current_snapshot_id
@@ -1076,7 +1139,7 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
            JOIN kdag.job_runs jr ON jr.id = sss.job_run_id
            JOIN kdag.jobs j ON j.id = jr.job_id
            JOIN assistants a ON a.id = j.assistant_id
-           WHERE ss.session_id = ANY($1::uuid[])
+           WHERE ss.session_id = ANY($1::text[])
              AND sss.trashed_at IS NULL
            ORDER BY ss.updated_at DESC
            LIMIT 1`,
@@ -1090,7 +1153,6 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
                 sss.created_at as snapshot_created_at, ss.updated_at,
                 sss.chunk_count,
                 COALESCE(sss.source_session_id, sss.session_id) AS source_session_id,
-                src.session_id AS source_session_file_uuid,
                 src.nickname AS source_session_nickname
          FROM session_summaries ss
          JOIN session_summary_snapshots sss ON sss.id = ss.current_snapshot_id
@@ -1170,7 +1232,7 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
         ? `SELECT sss.id, a.handle as assistant_handle, sss.created_at,
                   substring(sss.content from 1 for 200) AS content_head,
                   jd.key AS definition_key,
-                  src.session_id AS source_session_id,
+                  src.id AS source_session_id,
                   src.nickname AS source_session_nickname
              FROM session_summary_snapshots sss
              JOIN sessions src ON src.id = COALESCE(sss.source_session_id, sss.session_id)
@@ -1178,13 +1240,13 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
              JOIN kdag.jobs j ON j.id = jr.job_id
              JOIN assistants a ON a.id = j.assistant_id
              LEFT JOIN kdag.job_definitions jd ON jd.id = j.definition_id
-            WHERE (sss.identity_id = $1 OR (sss.identity_id IS NULL AND sss.session_id = ANY($2::uuid[])))
+            WHERE (sss.identity_id = $1 OR (sss.identity_id IS NULL AND sss.session_id = ANY($2::text[])))
               AND sss.trashed_at IS NULL
             ORDER BY sss.created_at DESC`
         : `SELECT sss.id, a.handle as assistant_handle, sss.created_at,
                   substring(sss.content from 1 for 200) AS content_head,
                   jd.key AS definition_key,
-                  src.session_id AS source_session_id,
+                  src.id AS source_session_id,
                   src.nickname AS source_session_nickname
              FROM session_summary_snapshots sss
              JOIN sessions src ON src.id = COALESCE(sss.source_session_id, sss.session_id)
@@ -1244,7 +1306,7 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
        WHERE jt.key = 'session_summary'
          AND it.key = 'transcript'
          AND ji.ref_type = 'session'
-         AND ji.ref_id = ANY($1::uuid[])
+         AND ji.ref_id = ANY($1::text[])
        ORDER BY j.created_at DESC
        LIMIT 1`,
       [identityMemberIds]
@@ -1283,7 +1345,6 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
     return {
       session: {
         id: session.id,
-        session_id: session.session_id,
         nickname: session.nickname,
         project_handle: session.project_handle,
         project_name: session.project_name,
@@ -1296,7 +1357,7 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
         assistant_handle: summary.assistant_handle,
         created_at: summary.snapshot_created_at,
         updated_at: summary.updated_at,
-        source_session_id: summary.source_session_file_uuid,
+        source_session_id: summary.source_session_id,
         source_session_nickname: summary.source_session_nickname,
       } : null,
       snapshots: snapshotsWithProvenance,
@@ -1337,16 +1398,10 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
     }
 
     // Find session
-    let session = await querySingle<{ id: string }>(
+    const session = await querySingle<{ id: string }>(
       'SELECT id FROM sessions WHERE id = $1',
       [id]
     );
-    if (!session) {
-      session = await querySingle<{ id: string }>(
-        'SELECT id FROM sessions WHERE session_id = $1',
-        [id]
-      );
-    }
     if (!session) {
       return reply.status(404).send({ error: 'Session not found' });
     }
@@ -1396,16 +1451,10 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
       return reply.status(400).send({ error: 'content is required' });
     }
 
-    let session = await querySingle<{ id: string }>(
+    const session = await querySingle<{ id: string }>(
       'SELECT id FROM sessions WHERE id = $1',
       [id]
     );
-    if (!session) {
-      session = await querySingle<{ id: string }>(
-        'SELECT id FROM sessions WHERE session_id = $1',
-        [id]
-      );
-    }
     if (!session) {
       return reply.status(404).send({ error: 'Session not found' });
     }
@@ -1465,17 +1514,11 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
       return reply.status(400).send({ error: 'scope must be current or all' });
     }
 
-    // Resolve session (DB id or session_uuid)
-    let session = await querySingle<{ id: string; name: string | null; session_id: string }>(
-      'SELECT id, name, session_id FROM sessions WHERE id::text = $1',
+    // Resolve the session — one identifier, so this is an existence check.
+    const session = await querySingle<{ id: string; name: string | null; session_id: string }>(
+      'SELECT name, id, id AS session_id FROM sessions WHERE id = $1',
       [id]
     );
-    if (!session) {
-      session = await querySingle<{ id: string; name: string | null; session_id: string }>(
-        'SELECT id, name, session_id FROM sessions WHERE session_id = $1',
-        [id]
-      );
-    }
     if (!session) {
       return reply.status(404).send({ error: 'Session not found' });
     }
@@ -1491,7 +1534,7 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
          WHERE sss.session_id = $1
            AND sss.trashed_at IS NULL
          ORDER BY sss.created_at ASC`,
-        [session.id]
+        [session.session_id]
       );
 
       if (snapshots.length === 0) {
@@ -1520,7 +1563,7 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
        FROM session_summaries ss
        JOIN session_summary_snapshots sss ON sss.id = ss.current_snapshot_id
        WHERE ss.session_id = $1`,
-      [session.id]
+      [session.session_id]
     );
 
     if (!snapshot) {
@@ -1548,7 +1591,7 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
       return reply.status(404).send({ error: 'Session not found' });
     }
     const identityScope = await getSessionIdentityScopeForSession(session.id);
-    const identityMemberIds = identityScope?.members.map((member) => member.session_db_id) ?? [session.id];
+    const identityMemberIds = identityScope?.members.map((member) => member.session_id) ?? [session.id];
 
     const snapshot = await querySingle<{
       id: string;
@@ -1563,7 +1606,7 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
                   sss.content,
                   a.handle as assistant_handle,
                   sss.created_at,
-                  src.session_id AS source_session_id,
+                  src.id AS source_session_id,
                   src.nickname AS source_session_nickname
              FROM session_summary_snapshots sss
              JOIN sessions src ON src.id = COALESCE(sss.source_session_id, sss.session_id)
@@ -1571,13 +1614,13 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
              JOIN kdag.jobs j ON j.id = jr.job_id
              JOIN assistants a ON a.id = j.assistant_id
             WHERE sss.id = $1
-              AND (sss.identity_id = $2 OR (sss.identity_id IS NULL AND sss.session_id = ANY($3::uuid[])))
+              AND (sss.identity_id = $2 OR (sss.identity_id IS NULL AND sss.session_id = ANY($3::text[])))
               AND sss.trashed_at IS NULL`
         : `SELECT sss.id,
                   sss.content,
                   a.handle as assistant_handle,
                   sss.created_at,
-                  src.session_id AS source_session_id,
+                  src.id AS source_session_id,
                   src.nickname AS source_session_nickname
              FROM session_summary_snapshots sss
              JOIN sessions src ON src.id = COALESCE(sss.source_session_id, sss.session_id)
@@ -1618,16 +1661,10 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
   ) => {
     const { id, snapshotId } = request.params;
 
-    let session = await querySingle<{ id: string }>(
+    const session = await querySingle<{ id: string }>(
       'SELECT id FROM sessions WHERE id = $1',
       [id]
     );
-    if (!session) {
-      session = await querySingle<{ id: string }>(
-        'SELECT id FROM sessions WHERE session_id = $1',
-        [id]
-      );
-    }
     if (!session) {
       return reply.status(404).send({ error: 'Session not found' });
     }
@@ -1707,16 +1744,10 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
   ) => {
     const { id } = request.params;
 
-    let session = await querySingle<{ id: string }>(
+    const session = await querySingle<{ id: string }>(
       'SELECT id FROM sessions WHERE id = $1',
       [id]
     );
-    if (!session) {
-      session = await querySingle<{ id: string }>(
-        'SELECT id FROM sessions WHERE session_id = $1',
-        [id]
-      );
-    }
     if (!session) {
       return reply.status(404).send({ error: 'Session not found' });
     }
@@ -1766,16 +1797,10 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
   ) => {
     const { id } = request.params;
 
-    let session = await querySingle<{ id: string }>(
+    const session = await querySingle<{ id: string }>(
       'SELECT id FROM sessions WHERE id = $1',
       [id]
     );
-    if (!session) {
-      session = await querySingle<{ id: string }>(
-        'SELECT id FROM sessions WHERE session_id = $1',
-        [id]
-      );
-    }
     if (!session) {
       return reply.status(404).send({ error: 'Session not found' });
     }
@@ -1819,16 +1844,10 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
   ) => {
     const { id, snapshotId } = request.params;
 
-    let session = await querySingle<{ id: string }>(
+    const session = await querySingle<{ id: string }>(
       'SELECT id FROM sessions WHERE id = $1',
       [id]
     );
-    if (!session) {
-      session = await querySingle<{ id: string }>(
-        'SELECT id FROM sessions WHERE session_id = $1',
-        [id]
-      );
-    }
     if (!session) {
       return reply.status(404).send({ error: 'Session not found' });
     }
@@ -1891,16 +1910,10 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
   ) => {
     const { id, snapshotId } = request.params;
 
-    let session = await querySingle<{ id: string }>(
+    const session = await querySingle<{ id: string }>(
       'SELECT id FROM sessions WHERE id = $1',
       [id]
     );
-    if (!session) {
-      session = await querySingle<{ id: string }>(
-        'SELECT id FROM sessions WHERE session_id = $1',
-        [id]
-      );
-    }
     if (!session) {
       return reply.status(404).send({ error: 'Session not found' });
     }
@@ -1934,16 +1947,10 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
   ) => {
     const { id } = request.params;
 
-    let session = await querySingle<{ id: string }>(
+    const session = await querySingle<{ id: string }>(
       'SELECT id FROM sessions WHERE id = $1',
       [id]
     );
-    if (!session) {
-      session = await querySingle<{ id: string }>(
-        'SELECT id FROM sessions WHERE session_id = $1',
-        [id]
-      );
-    }
     if (!session) {
       return reply.status(404).send({ error: 'Session not found' });
     }
@@ -1965,12 +1972,18 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
    * POST /api/sessions/sync - Trigger manual sync
    */
   fastify.post('/sync', async (
-    request: FastifyRequest<{ Querystring: { force?: string; assistant?: string } }>,
+    request: FastifyRequest<{ Querystring: { force?: string; assistant?: string; modified_since?: string } }>,
     reply: FastifyReply
   ) => {
     const force = request.query.force === 'true';
     const assistant = request.query.assistant?.trim();
-    const result = await triggerSessionSync({ force, assistant });
+    let modifiedSince: Date | undefined;
+    try {
+      modifiedSince = parseModifiedSince(request.query.modified_since);
+    } catch (error) {
+      return reply.status(400).send({ error: error instanceof Error ? error.message : 'Invalid modified_since' });
+    }
+    const result = await triggerSessionSync({ force, assistant, modifiedSince });
     return result;
   });
 
@@ -2001,7 +2014,6 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
 
     const session = await querySingle<{
       id: string;
-      session_id: string;
       nickname: string | null;
       project_handle: string | null;
       project_name: string | null;
@@ -2010,7 +2022,7 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
       started_at: string | null;
       ended_at: string | null;
     }>(
-      `SELECT s.id, s.session_id, s.nickname,
+      `SELECT s.id, s.nickname,
               p.handle as project_handle, p.name as project_name,
               a.handle as assistant_handle,
               s.message_count, s.started_at, s.ended_at
@@ -2056,4 +2068,39 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
       return reply.code(code).send({ error: msg });
     }
   });
+}
+/** Parse the API's explicit RFC 3339 mtime cutoff without Date's permissive coercions. */
+export function parseModifiedSince(value?: string): Date | undefined {
+  const trimmed = value?.trim();
+  if (!trimmed) return undefined;
+
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|[+-](\d{2}):(\d{2}))$/.exec(trimmed);
+  if (!match) throw new Error('modified_since must be an RFC 3339 date-time');
+
+  const [, yearText, monthText, dayText, hourText, minuteText, secondText, offsetHourText, offsetMinuteText] = match;
+  const year = Number(yearText);
+  const month = Number(monthText);
+  const day = Number(dayText);
+  const hour = Number(hourText);
+  const minute = Number(minuteText);
+  const second = Number(secondText);
+  const offsetHour = Number(offsetHourText ?? 0);
+  const offsetMinute = Number(offsetMinuteText ?? 0);
+  const daysInMonth = month >= 1 && month <= 12
+    ? new Date(Date.UTC(year, month, 0)).getUTCDate()
+    : 0;
+
+  if (
+    day < 1 || day > daysInMonth
+    || hour > 23 || minute > 59 || second > 59
+    || offsetHour > 23 || offsetMinute > 59
+  ) {
+    throw new Error('modified_since must be a valid RFC 3339 date-time');
+  }
+
+  const parsed = new Date(trimmed);
+  if (!Number.isFinite(parsed.getTime())) {
+    throw new Error('modified_since must be a valid RFC 3339 date-time');
+  }
+  return parsed;
 }

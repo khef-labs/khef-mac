@@ -52,6 +52,11 @@ function parseTiers(raw: string | null): Tier[] {
 
 let interval: NodeJS.Timeout | null = null;
 const suppressedCompactionBySession = new Map<string, string>();
+// Highest tier threshold already alerted per session. highestTierCrossed is a
+// level check, not a crossing check, so without this a session parked above a
+// tier re-raises every tick. Cleared alongside the notification whenever the
+// alert is invalidated (below lowest tier, compaction, session ended).
+const alertedTierBySession = new Map<string, number>();
 
 interface LatestCompaction {
   id: string;
@@ -59,15 +64,66 @@ interface LatestCompaction {
   compacted_at: string | null;
 }
 
-function getContextWindowSize(model: string | null): number | null {
-  if (!model) return null;
-  if (model.startsWith('claude-opus-4')) return 1_000_000;
-  if (model.startsWith('claude-sonnet-4')) return 200_000;
-  if (model.startsWith('claude-haiku-4')) return 200_000;
-  if (model.startsWith('claude-3')) return 200_000;
-  if (model.includes('gpt-4o') || model.includes('gpt-4')) return 128_000;
-  if (model.includes('o3') || model.includes('o4')) return 200_000;
+/** Window sizes we know by name, largest-family-first. */
+const KNOWN_WINDOWS: { match: (m: string) => boolean; size: number }[] = [
+  // Claude large-context families. Opus 4.x, Opus 5, Fable, and Mythos all ship
+  // a 1M window in this setup. Matched by family rather than exact version so a
+  // point release does not silently fall through.
+  { match: (m) => /^claude-(opus|fable|mythos)-\d/.test(m), size: 1_000_000 },
+  { match: (m) => /^claude-(sonnet|haiku)-\d/.test(m), size: 200_000 },
+  { match: (m) => m.startsWith('claude-3'), size: 200_000 },
+  { match: (m) => /^gpt-5/.test(m), size: 400_000 },
+  { match: (m) => m.includes('gpt-4o') || m.includes('gpt-4'), size: 128_000 },
+  { match: (m) => m.includes('o3') || m.includes('o4'), size: 200_000 },
+];
+
+/**
+ * Round an observed token count up to a plausible window size.
+ *
+ * Used when the model name is unrecognized. A session that has actually held N
+ * tokens proves its window is at least N, so the ceiling is the next standard
+ * size above the high-water mark. Erring high only delays an alert; erring low
+ * would fire at a percentage that is not real.
+ */
+const WINDOW_LADDER = [128_000, 200_000, 400_000, 1_000_000, 2_000_000];
+
+function inferWindowFromObserved(tokens: number): number | null {
+  // Below the smallest rung there is nothing to infer from — a session that has
+  // only ever held a few thousand tokens tells us nothing about its ceiling.
+  if (tokens <= 0) return null;
+  for (const rung of WINDOW_LADDER) {
+    if (tokens <= rung) return rung;
+  }
   return null;
+}
+
+/**
+ * Resolve the context window for a session.
+ *
+ * Two sources, in order:
+ *
+ * 1. The model name, matched by family. This is exact when we know the family.
+ * 2. The session's own observed peak, when the name is unrecognized.
+ *
+ * The second exists because the name alone is not always sufficient. Claude
+ * Code reports `claude-opus-5` for both the standard and the 1M-context
+ * variant — the `[1m]` suffix the UI shows never reaches the transcript — so a
+ * name-only table cannot distinguish them. It also means a model released after
+ * this code was written still gets alerts instead of silently going dark, which
+ * is the failure this function had for every Opus 5 and Fable session.
+ *
+ * Whichever source wins, the result is never below the observed peak: a
+ * session cannot be at 130% of its own window.
+ */
+export function getContextWindowSize(model: string | null, observedTokens = 0): number | null {
+  const named = model ? KNOWN_WINDOWS.find((w) => w.match(model))?.size ?? null : null;
+  const inferred = inferWindowFromObserved(observedTokens);
+
+  if (named === null) return inferred;
+  // A known family whose observed usage exceeds the table is a stale table —
+  // trust the session over the constant rather than reporting >100%.
+  if (inferred !== null && inferred > named) return inferred;
+  return named;
 }
 
 function formatTokens(n: number): string {
@@ -128,8 +184,8 @@ function isNewCompactionForExistingAlert(
   return Number.isFinite(compactedAt) && Number.isFinite(alertCreatedAt) && compactedAt > alertCreatedAt;
 }
 
-async function getLatestCompactions(sessionDbIds: string[]): Promise<Map<string, LatestCompaction>> {
-  if (sessionDbIds.length === 0) return new Map();
+async function getLatestCompactions(sessionIds: string[]): Promise<Map<string, LatestCompaction>> {
+  if (sessionIds.length === 0) return new Map();
 
   const rows = await query<LatestCompaction>(
     `SELECT DISTINCT ON (session_id)
@@ -137,9 +193,9 @@ async function getLatestCompactions(sessionDbIds: string[]): Promise<Map<string,
         session_id::text AS session_id,
         COALESCE(event_at, created_at)::text AS compacted_at
       FROM session_compactions
-      WHERE session_id = ANY($1::uuid[])
+      WHERE session_id = ANY($1::text[])
       ORDER BY session_id, COALESCE(event_at, created_at) DESC, created_at DESC`,
-    [sessionDbIds]
+    [sessionIds]
   );
 
   return new Map(rows.map((row) => [row.session_id, row]));
@@ -169,21 +225,22 @@ async function tick(): Promise<void> {
   }
 
   for (const s of sessions) {
-    activeSessionIds.add(s.session_id);
+    activeSessionIds.add(s.id);
     const tokens = s.context_window_tokens ? parseInt(s.context_window_tokens, 10) : null;
-    const max = getContextWindowSize(s.model);
+    const max = getContextWindowSize(s.model, tokens ?? 0);
     if (!tokens || !max || tokens <= 0) continue;
 
     const ratio = tokens / max;
     const tier = highestTierCrossed(ratio, tiers);
-    const id = notificationId(s.session_id);
+    const id = notificationId(s.id);
     const latestCompaction = latestCompactions.get(s.id);
     const latestCompactionId = latestCompaction?.id ?? null;
 
     if (!tier) {
       // Below lowest tier — clear any stale notification (e.g. after compact)
       clearNotification(id);
-      suppressedCompactionBySession.delete(s.session_id);
+      suppressedCompactionBySession.delete(s.id);
+      alertedTierBySession.delete(s.id);
       continue;
     }
 
@@ -193,16 +250,17 @@ async function tick(): Promise<void> {
     const existing = getNotification(id);
     if (isNewCompactionForExistingAlert(latestCompaction, existing)) {
       clearNotification(id);
+      alertedTierBySession.delete(s.id);
       if (latestCompactionId) {
-        suppressedCompactionBySession.set(s.session_id, latestCompactionId);
+        suppressedCompactionBySession.set(s.id, latestCompactionId);
       }
       continue;
     }
 
-    const suppressedCompactionId = suppressedCompactionBySession.get(s.session_id);
+    const suppressedCompactionId = suppressedCompactionBySession.get(s.id);
     if (latestCompactionId && suppressedCompactionId) {
       if (suppressedCompactionId !== latestCompactionId) {
-        suppressedCompactionBySession.set(s.session_id, latestCompactionId);
+        suppressedCompactionBySession.set(s.id, latestCompactionId);
       }
       continue;
     }
@@ -210,25 +268,48 @@ async function tick(): Promise<void> {
     liveIds.add(id);
 
     if (existing?.dismissed) {
-      const dismissedTier = Number(existing.dismissed_meta?.tier ?? 0);
+      // A missing dismissed tier must not read as 0 — that would make every
+      // tier "higher than" the dismissal and clear it on the very next tick,
+      // defeating the dismiss entirely. Absent an anchor, assume the dismissal
+      // was for the current tier and stay silent.
+      const rawDismissedTier = Number(existing.dismissed_meta?.tier);
+      const dismissedTier = Number.isFinite(rawDismissedTier) ? rawDismissedTier : tier.threshold;
       if (tier.threshold > dismissedTier) {
         clearNotification(id);
+      } else {
+        // Same or lower tier and already dismissed — nothing to surface.
+        continue;
       }
     }
 
-    const label = s.nickname ? `${s.nickname}` : s.session_id.slice(0, 8);
+    // Only raise on an actual tier crossing. Re-raising the same tier every
+    // tick is what produced repeat desktop notifications for a session parked
+    // between thresholds (e.g. sitting at 66% against a 50% tier).
+    const alertedTier = alertedTierBySession.get(s.id);
+    if (alertedTier !== undefined && tier.threshold <= alertedTier) continue;
+    alertedTierBySession.set(s.id, tier.threshold);
+
+    const label = s.nickname ? `${s.nickname}` : s.id.slice(0, 8);
     const pct = Math.round(ratio * 100);
 
+    // The title must stay stable for a given (session, tier). raiseNotification
+    // emits a 'raised' delta whenever the title changes, and the UI toasts (and
+    // fires an OS notification) for any notification missing from its seen
+    // cache. Embedding the live percentage here meant every tick that moved the
+    // number re-notified a session the user had already dismissed — once a
+    // minute, indefinitely. The moving figures live in the body instead.
     raiseNotification({
       id,
       kind: 'session.context',
       severity: tier.severity,
-      title: `${label}: context at ${pct}% (${formatTokens(tokens)} of ${formatTokens(max)})`,
-      body: 'Consider compacting the session (/compact) or starting a follow-up to avoid a runaway context window.',
+      // The tier is the alert condition — token drift within a tier is not
+      // news, so the title is free to change without re-notifying.
+      alert_key: `tier:${tier.threshold}`,
+      title: `${label}: context past ${tier.label}`,
+      body: `Context at ${pct}% (${formatTokens(tokens)} of ${formatTokens(max)}). Consider compacting the session (/compact) or starting a follow-up to avoid a runaway context window.`,
       dismissible: true,
       meta: {
-        session_id: s.session_id,
-        session_db_id: s.id,
+        session_id: s.id,
         nickname: s.nickname,
         tokens,
         max_tokens: max,
@@ -255,6 +336,12 @@ async function tick(): Promise<void> {
       suppressedCompactionBySession.delete(sessionId);
     }
   }
+
+  for (const sessionId of alertedTierBySession.keys()) {
+    if (!activeSessionIds.has(sessionId)) {
+      alertedTierBySession.delete(sessionId);
+    }
+  }
 }
 
 export function startSessionContextWatcher(): void {
@@ -278,4 +365,5 @@ export async function __runSessionContextWatcherTickForTest(): Promise<void> {
 
 export function __resetSessionContextWatcherStateForTest(): void {
   suppressedCompactionBySession.clear();
+  alertedTierBySession.clear();
 }

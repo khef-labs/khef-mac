@@ -1,6 +1,9 @@
 import { test, expect } from '@playwright/test'
 import { expectNoVisibleErrors, resolveApiBase } from './utils/test-helpers'
 
+// Note: the sessions pages keep live/polling connections open, so networkidle
+// never settles — wait on concrete selectors instead of load state.
+
 function parseRelativeTimeToMinutes(value: string): number | null {
   const trimmed = value.trim().toLowerCase()
   const match = trimmed.match(/^(\d+)\s*([smhdw])\s*ago$/)
@@ -92,7 +95,6 @@ test.describe('Session Page', () => {
       : `/assistants/claude-code/sessions/${encodeURIComponent(dirName)}/${encodeURIComponent(sessionId)}`
 
     await page.goto(sessionUrl)
-    await page.waitForLoadState('networkidle')
 
     // Skip if session page didn't load transcript (e.g., test env with no session files)
     // Check for the sort order select which only appears on the session transcript page
@@ -120,7 +122,6 @@ test.describe('Session Page', () => {
     const nextButton = page.locator('button', { hasText: 'Next' })
     if (await nextButton.isEnabled()) {
       await nextButton.click()
-      await page.waitForLoadState('networkidle')
       const page2FirstValue = await timestampSpans.nth(0).textContent()
       const page2FirstMinutes = page2FirstValue ? parseRelativeTimeToMinutes(page2FirstValue) : null
       if (page2FirstMinutes === null) {
@@ -215,28 +216,36 @@ test.describe('Session Page', () => {
     const dirName = projectWithSessions.dir_name || projectWithSessions.dirName
     const projectId = projectWithSessions.matched_project?.id
 
-    // Get all session IDs in sorted order
+    // ids_only and the list rows now return the same session id. Use it only to
+    // confirm the project really has enough sessions; row order is read from the DOM.
     const idsRes = await request.get(
       `${apiBase}/assistants/claude-code/sessions/${encodeURIComponent(dirName)}?sort=date&order=desc&ids_only=true`
     )
     const idsData = await idsRes.json()
-    const sortedIds = idsData.ids
 
-    if (sortedIds.length < 3) {
+    if ((idsData.ids?.length ?? 0) < 3) {
       test.skip(true, 'Need at least 3 sessions to test navigation')
     }
 
-    // Navigate to sessions list page
+    // The transcripts page is the list whose order matches the ids_only sort
+    // above. /projects/:id/sessions redirects to the global grouped list, which
+    // orders by started_at within project groups and would not agree.
     const sessionsUrl = projectId
-      ? `/projects/${projectId}/sessions`
+      ? `/projects/${projectId}/sessions/transcripts`
       : `/assistants/claude-code/sessions/${encodeURIComponent(dirName)}`
     await page.goto(sessionsUrl)
-    await page.waitForLoadState('networkidle')
+
+    // The order the arrows must follow is the order the rows are rendered in.
+    const rows = page.locator('[data-testid^="session-card--"]')
+    await expect.poll(() => rows.count(), { timeout: 15000 }).toBeGreaterThanOrEqual(3)
+    const rowIds = await rows.evaluateAll(els =>
+      els.map(el => (el.getAttribute('data-testid') || '').replace('session-card--', ''))
+    )
+    expect(rowIds.length).toBeGreaterThanOrEqual(3)
 
     // Click the first session card
     const firstCard = page.locator('[data-testid^="session-card--"]').first()
     await firstCard.click()
-    await page.waitForLoadState('networkidle')
 
     // Should be on session page with nav showing "1 of N"
     const navPosition = page.locator('[class*="_navPosition_"]')
@@ -245,21 +254,26 @@ test.describe('Session Page', () => {
     // Navigate right to session 2
     const rightButton = page.locator('[class*="_navButton_"]').last()
     await rightButton.click()
-    await page.waitForLoadState('networkidle')
 
     // Should now be at session 2
     await expect(navPosition).toContainText('2 of', { timeout: 5000 })
 
     const secondUrl = page.url()
     expect(secondUrl).not.toBe(sessionsUrl)
+    expect(secondUrl).toContain(rowIds[1])
 
     // Navigate right again to session 3
     await rightButton.click()
-    await page.waitForLoadState('networkidle')
 
     await expect(navPosition).toContainText('3 of', { timeout: 5000 })
-    const url3 = page.url()
-    expect(url3).toContain(sortedIds[2])
+    expect(page.url()).toContain(rowIds[2])
+
+    // Arrow navigation must keep the project scope it started in, otherwise the
+    // prev/next controls disappear after a single press.
+    if (projectId) {
+      expect(page.url()).toContain(`/projects/${projectId}/`)
+      await expect(navPosition).toBeVisible()
+    }
   })
 
   test('Parsed view renders prose segments as formatted markdown', async ({ page, request }) => {
@@ -310,6 +324,104 @@ test.describe('Session Page', () => {
     await expect(htmlElements.first()).toBeAttached({ timeout: 10000 })
     expect(await htmlElements.count()).toBeGreaterThan(0)
 
+    await expectNoVisibleErrors(page)
+  })
+})
+
+test.describe('Session Page context composition', () => {
+  test('shows an info icon whose tooltip splits the context window into summarizable text and tool results', async ({ page, request }) => {
+    test.skip(!!process.env.KHEF_USE_TEST_ENV, 'Requires real synced sessions')
+
+    const apiBase = await resolveApiBase(request)
+    const listRes = await request.get(`${apiBase}/sessions?assistant=claude-code&limit=50&sort=started_at&order=desc`)
+    const listData = await listRes.json().catch(() => null)
+    const sessions: any[] = listData?.sessions || []
+    // Counters accrue from sync, so pick a session that has both a context
+    // reading and composition data; skip when none exists yet.
+    const candidate = sessions.find((s) =>
+      (s.context_window_tokens ?? 0) > 0 &&
+      ((s.context_prose_chars ?? 0) + (s.context_tool_result_chars ?? 0)) > 0 &&
+      s.project?.id
+    )
+    if (!candidate) {
+      test.skip(true, 'No session with context composition counters yet')
+    }
+
+    await page.goto(`/projects/${candidate.project.id}/sessions/${encodeURIComponent(candidate.id)}`)
+
+    const icon = page.locator('[data-testid="session-page--context-composition"]')
+    await expect(icon).toBeVisible({ timeout: 15000 })
+    const popover = page.locator('[data-testid="session-page--context-composition-popover"]')
+    await expect(popover).toBeHidden()
+    await icon.hover()
+    await expect(popover).toBeVisible()
+    // Visible is not enough: the chip lives in an overflow:hidden bar, so also
+    // prove the popover is actually on top and unclipped at its centre.
+    const onTop = await popover.evaluate((el) => {
+      // The popover is pointer-events:none by design, so lift that for the
+      // hit test only; elementFromPoint still misses it if it is clipped or
+      // painted under later content.
+      const prev = (el as HTMLElement).style.pointerEvents
+      ;(el as HTMLElement).style.pointerEvents = 'auto'
+      try {
+        const r = el.getBoundingClientRect()
+        const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
+        return !!hit && el.contains(hit)
+      } finally {
+        ;(el as HTMLElement).style.pointerEvents = prev
+      }
+    })
+    expect(onTop, 'popover is clipped or covered').toBe(true)
+    await expect(popover).toContainText('Summarizable text')
+    await expect(popover).toContainText('Tool results')
+    await expect(popover).toContainText('System prompt, rules, tools')
+    await expectNoVisibleErrors(page)
+  })
+})
+
+test.describe('Session Page context budget', () => {
+  test('renders the budget rows and the not-sized footer for a real session', async ({ page, request }) => {
+    test.skip(!!process.env.KHEF_USE_TEST_ENV, 'Requires real synced sessions')
+
+    const apiBase = await resolveApiBase(request)
+    const listRes = await request.get(`${apiBase}/sessions?assistant=claude-code&limit=20&sort=started_at&order=desc`)
+    const listData = await listRes.json().catch(() => null)
+    const candidate = (listData?.sessions || []).find((s: any) => s.project?.id)
+    if (!candidate) {
+      test.skip(true, 'No session with a project found')
+    }
+
+    await page.goto(`/projects/${candidate.project.id}/sessions/${encodeURIComponent(candidate.id)}`)
+
+    const panel = page.locator('[data-testid="session-page--context-budget"]')
+    await expect(panel).toBeVisible({ timeout: 15000 })
+    // Collapsed by default; the headline summarises without opening.
+    const headline = page.locator('[data-testid="session-page--context-budget-headline"]')
+    await expect(headline).not.toHaveText('Loading…', { timeout: 15000 })
+    await expect(headline).not.toHaveText('')
+
+    await panel.locator('button').first().click()
+    await expect(page.locator('[data-testid="session-page--context-budget-row-mcp_tools"]')).toBeVisible()
+    await expect(page.locator('[data-testid="session-page--context-budget-row-rules"]')).toBeVisible()
+    await expect(page.locator('[data-testid="session-page--context-budget-residual"]')).toBeVisible()
+    const footer = page.locator('[data-testid="session-page--context-budget-footer"]')
+    await expect(footer).toContainText('Not sized here')
+    // The provider prompt leaves this list once the shared prefix is measured,
+    // so assert on an input that is never sized instead.
+    await expect(footer).toContainText('environment and system reminders')
+    await expectNoVisibleErrors(page)
+  })
+})
+
+test.describe('Sessions list baseline column', () => {
+  test('shows a Baseline column with a per-row value or a dash', async ({ page }) => {
+    test.skip(!!process.env.KHEF_USE_TEST_ENV, 'Requires real synced sessions')
+    await page.goto('/sessions')
+    const cells = page.locator('[data-testid="session-row--baseline"]')
+    await expect(cells.first()).toBeVisible({ timeout: 15000 })
+    await expect(page.getByText('Baseline', { exact: true }).first()).toBeVisible()
+    const text = (await cells.first().textContent())?.trim() ?? ''
+    expect(text === '—' || /^\d+k$/.test(text)).toBe(true)
     await expectNoVisibleErrors(page)
   })
 })

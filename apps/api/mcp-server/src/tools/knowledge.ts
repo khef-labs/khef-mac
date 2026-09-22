@@ -2,7 +2,7 @@ import { Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { KhefClient } from "../clients/khef-client.js";
 import type { DbClient } from "../clients/db-client.js";
 import type { ToolResult } from "../types.js";
-import { formatProjectKnowledge, formatAgentRules } from "../formatters/knowledge.js";
+import { formatProjectKnowledge, formatAgentRules, formatLongKnowledgeMemories } from "../formatters/knowledge.js";
 
 export const tools: Tool[] = [
   {
@@ -134,6 +134,36 @@ export const tools: Tool[] = [
       },
     },
     required: ["project_handle", "handle"],
+  },
+},
+
+  {
+  name: "find_long_knowledge_memories",
+  description:
+    "List a project's knowledge memories (commands, context, pattern) at or above a character threshold — the condense candidates. Each row shows size, whether it is seed-backed, whether it already has a brief, and whether it still syncs to Claude. Use this before writing pointer briefs, or to check what is inflating every session's auto-imported context. Seed-backed memories cannot be condensed via the API (their seed file is the source of truth) and are flagged, not hidden.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      project_handle: {
+        type: "string",
+        description: "Project handle (e.g., 'khef'), name, or UUID",
+      },
+      min_length: {
+        type: "number",
+        description:
+          "Minimum content length in characters (default 8000, matching the condense-knowledge job threshold and the UI's large-memory flag)",
+      },
+      include_briefs: {
+        type: "boolean",
+        description:
+          "Include memories whose handle ends in '-brief' (default false — a brief is the condensed form, not a candidate)",
+      },
+      limit: {
+        type: "number",
+        description: "Maximum rows to return (default 50)",
+      },
+    },
+    required: ["project_handle"],
   },
 },
 
@@ -305,6 +335,59 @@ export async function handleTool(
           {
             type: "text",
             text: JSON.stringify(result, null, 2),
+          },
+        ],
+      };
+    }
+
+    case "find_long_knowledge_memories": {
+      const minLengthRaw = args.min_length;
+      const minLength =
+        typeof minLengthRaw === "number" && Number.isFinite(minLengthRaw) && minLengthRaw > 0
+          ? Math.floor(minLengthRaw)
+          : 8000;
+      const limitRaw = args.limit;
+      const limit =
+        typeof limitRaw === "number" && Number.isFinite(limitRaw) && limitRaw > 0
+          ? Math.floor(limitRaw)
+          : 50;
+      const includeBriefs = args.include_briefs === true;
+
+      const result = await client.searchMemories(args.project_handle as string, {
+        type: "knowledge",
+        min_length: minLength,
+        compact: true,
+        limit,
+      });
+
+      // Briefs are by design far smaller than the threshold, so they are never
+      // in the filtered result. Fetch the project's knowledge handles separately
+      // to tell which candidates already have one — checking within the result
+      // set could never match.
+      let existingHandles: string[] = [];
+      try {
+        const allKnowledge = await client.searchMemories(args.project_handle as string, {
+          type: "knowledge",
+          compact: true,
+          limit: 500,
+        });
+        existingHandles = ((allKnowledge as any)?.memories || []).map((m: any) =>
+          String(m.handle || "")
+        );
+      } catch {
+        // Non-fatal: without this the rows simply omit the "brief exists" note.
+      }
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: formatLongKnowledgeMemories(result, {
+              projectHandle: args.project_handle as string,
+              minLength,
+              includeBriefs,
+              existingHandles,
+            }),
           },
         ],
       };

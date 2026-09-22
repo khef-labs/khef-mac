@@ -7,21 +7,22 @@ import { resolveCurrentSession } from "../lib/current-session.js";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
- * Resolve a notify_session_id arg from create_kdag_job / run_kdag_job into
- * the file UUID that kdag.jobs.notify_live_session_id stores.
+ * Resolve a session-id style arg (notify_session_id, session_id) from
+ * create_kdag_job / run_kdag_job into the session id the API stores.
  *
- *   'me'      → resolveCurrentSession(client).session.session_id (file UUID).
- *               Returns null and logs a warning if resolution fails so the
- *               job create/run is not blocked by a self-resolve miss.
- *   <uuid>    → assumed to be the file UUID. Returns as-is.
+ *   'me'      → resolveCurrentSession(client).session.id. Returns null and logs
+ *               a warning if resolution fails so the job create/run is not
+ *               blocked by a self-resolve miss.
+ *   literal   → a session id, returned as-is. No uuid-shape check: session ids
+ *               are not all UUID-shaped (subagent transcripts are `agent-<hex>`).
  *   undefined → returns undefined (caller leaves the field untouched).
  */
-async function resolveNotifySessionIdArg(
+async function resolveSessionIdArg(
   raw: unknown,
   client: KhefClient,
+  argName: string,
 ): Promise<string | null | undefined> {
   if (raw === undefined || raw === null) return undefined;
   if (typeof raw !== 'string') return undefined;
@@ -30,20 +31,60 @@ async function resolveNotifySessionIdArg(
   if (s === 'me') {
     try {
       const { session } = await resolveCurrentSession(client);
-      const fileUuid = session?.session_id ?? null;
-      if (!fileUuid) {
-        console.warn('[create_kdag_job/run_kdag_job] notify_session_id="me" resolved a session with no session_id field');
+      const sessionId = session?.id ?? null;
+      if (!sessionId) {
+        console.warn(`[create_kdag_job/run_kdag_job] ${argName}="me" resolved a session with no id field`);
         return null;
       }
-      return fileUuid;
+      return sessionId;
     } catch (err: any) {
-      console.warn('[create_kdag_job/run_kdag_job] notify_session_id="me" resolve failed:', err?.message ?? String(err));
+      console.warn(`[create_kdag_job/run_kdag_job] ${argName}="me" resolve failed:`, err?.message ?? String(err));
       return null;
     }
   }
-  if (UUID_RE.test(s)) return s;
-  console.warn(`[create_kdag_job/run_kdag_job] notify_session_id is not "me" and not a valid UUID: ${s}`);
-  return null;
+  // A literal session id. No uuid-shape check: session ids are not all
+  // UUID-shaped (subagent transcripts use an `agent-<hex>` form), and gating on
+  // shape silently dropped the live message for those targets.
+  return s;
+}
+
+async function resolveNotifySessionIdArg(raw: unknown, client: KhefClient) {
+  return resolveSessionIdArg(raw, client, 'notify_session_id');
+}
+
+/** Render a POST /api/kdag/job/plan response as readable text. */
+function formatJobPlan(plan: any): string {
+  const lines: string[] = ['# Kdag job plan (dry run — nothing created)', ''];
+  lines.push(`Job type: ${plan.job_type}${plan.definition_key ? ` (definition ${plan.definition_key})` : ''}`);
+  if (plan.mode) lines.push(`Mode: ${plan.mode}`);
+  if (plan.session) {
+    lines.push(`Session: ${plan.session.nickname ? `${plan.session.nickname} (${plan.session.id})` : plan.session.id}`);
+    lines.push(`Existing summary: ${plan.existing_summary ? 'yes' : 'no'}${plan.mode === 'full' && plan.existing_summary ? ' — a full run here REGENERATES it from scratch' : ''}`);
+  }
+  if (plan.input_chunks) {
+    const c = plan.input_chunks;
+    lines.push(`Session chunks: ${c.count} included (index ${c.offset} → ${c.total - 1}; new snapshot boundary ${c.total})`);
+  }
+  if (plan.consolidate_sources) {
+    const c = plan.consolidate_sources;
+    lines.push(`Consolidate sources: ${c.snapshots} snapshot(s) + ${c.compactions} compaction(s)${c.explicit ? ' (explicit selection)' : ''}`);
+  }
+  lines.push(`Transcript: ${plan.transcript_chars.toLocaleString()} chars`);
+  if (plan.map_reduce) {
+    const m = plan.map_reduce;
+    lines.push(`Batches: ${m.batch_count}`);
+    lines.push(`LLM calls: ${m.llm_calls}`);
+    lines.push(m.below_threshold
+      ? `Map-reduce (${m.step_key}): transcript is under the ${m.threshold.toLocaleString()}-char threshold, so no fan-out — one single-pass call`
+      : `Map-reduce (${m.step_key}): transcript exceeds the ${m.threshold.toLocaleString()}-char threshold — ${m.batch_count} map batches of up to ${m.chunk_size.toLocaleString()} chars, then 1 synthesis call`);
+  } else {
+    lines.push('Batches: n/a (definition has no map_reduce step)');
+  }
+  if (Array.isArray(plan.inputs) && plan.inputs.length) {
+    lines.push('', 'Inputs:');
+    for (const i of plan.inputs) lines.push(`- ${i.type}: ${i.chars.toLocaleString()} chars`);
+  }
+  return lines.join('\n');
 }
 
 function parseMaybeJsonArray(value: unknown, fieldName: string): unknown {
@@ -263,13 +304,30 @@ export const tools: Tool[] = [
   {
   name: "create_kdag_job",
   description:
-    "Create a new kdag job for a pipeline definition. Provide the definition key, optional assistant handle, and input values (map of input_type to content). Does not start execution — call run_kdag_job to begin. Set notify_session_id: 'me' to receive a live message in your inbox when this job completes; set notify_os_banner: true to also request a native OS banner.",
+    "Create a new kdag job. Two shapes: (1) a pipeline definition — provide definition_key, optional assistant handle, and input values (map of input_type to content); (2) a session summary — provide job_type: 'session_summary' with session_id ('me' for the calling session) and mode ('full', 'incremental', or 'consolidate'); the API builds the transcript input from the session's synced chunks, so run trigger_session_sync first if the session is still active. Does not start execution — call run_kdag_job to begin. Set notify_session_id: 'me' to receive a live message in your inbox when this job completes; set notify_os_banner: true to also request a native OS banner.",
   inputSchema: {
     type: "object",
     properties: {
       definition_key: {
         type: "string",
-        description: "Pipeline definition key to run (e.g., 'custom', 'session-summary')",
+        description: "Pipeline definition key to run (e.g., 'custom', 'session-summary'). Required unless job_type is 'session_summary'.",
+      },
+      job_type: {
+        type: "string",
+        description: "Legacy job type key. Set to 'session_summary' to summarize a session; the definition is derived from mode, so definition_key is not needed.",
+      },
+      session_id: {
+        type: "string",
+        description: "Session to summarize (job_type: 'session_summary' only). Accepts 'me' (resolves to the calling session) or a literal session id (the value shown in list_active_sessions; not always UUID-shaped).",
+      },
+      mode: {
+        type: "string",
+        enum: ["full", "incremental", "consolidate"],
+        description: "Session summary mode (job_type: 'session_summary' only). 'full' summarizes the whole transcript; 'incremental' updates the existing summary from chunks added since it was generated (400 if none exist); 'consolidate' merges the session's archived snapshots and compactions into one.",
+      },
+      model: {
+        type: "string",
+        description: "Model override recorded on the job (e.g., 'claude-opus-4-7'). Pass the same value to run_kdag_job to apply it to the run.",
       },
       assistant_handle: {
         type: "string",
@@ -286,14 +344,18 @@ export const tools: Tool[] = [
       },
       notify_session_id: {
         type: "string",
-        description: "When set, send a live message to this session's inbox on completion. Accepts 'me' (resolves to the calling session) or a literal session file UUID (the value shown in list_active_sessions — NOT the DB UUID). Skip the param to leave the job silent.",
+        description: "When set, send a live message to this session's inbox on completion. Accepts 'me' (resolves to the calling session) or a literal session id (the value shown in list_active_sessions; not always UUID-shaped). Skip the param to leave the job silent.",
       },
       notify_os_banner: {
         type: "boolean",
         description: "When true, post a server-side native OS banner when the job completes or fails. Also requires the global notifications.desktop.os_banner setting.",
       },
+      dry_run: {
+        type: "boolean",
+        description: "When true, validate the request and report what the job WOULD process — session chunks included, transcript size, map_reduce batch count, LLM call count — without creating a job. Use before a session_summary run to confirm the size; a 'full' on a long session can fan out to 100+ batches. Same 400/409 errors as a real create.",
+      },
     },
-    required: ["definition_key"],
+    required: [],
   },
 },
 
@@ -674,22 +736,46 @@ export async function handleTool(
     }
 
     case "create_kdag_job": {
-      const notifyLiveSessionId = await resolveNotifySessionIdArg(args.notify_session_id, client);
-      const result = await client.createKdagJob({
-        definition_key: args.definition_key as string,
+      const jobType = args.job_type as string | undefined;
+      const definitionKey = args.definition_key as string | undefined;
+      if (!definitionKey && !jobType) {
+        throw new Error("create_kdag_job requires definition_key, or job_type: 'session_summary' with session_id");
+      }
+      const notifySessionId = await resolveNotifySessionIdArg(args.notify_session_id, client);
+      let sessionId: string | undefined;
+      if (jobType === 'session_summary') {
+        const resolved = await resolveSessionIdArg(args.session_id, client, 'session_id');
+        if (!resolved) {
+          throw new Error("create_kdag_job with job_type 'session_summary' requires session_id ('me' or a literal session id); 'me' could not be resolved to the calling session");
+        }
+        sessionId = resolved;
+      }
+      const jobBody = {
+        ...(definitionKey && { definition_key: definitionKey }),
+        ...(jobType && { job_type: jobType }),
+        ...(sessionId && { session_id: sessionId }),
+        ...(args.mode !== undefined && { mode: args.mode as 'full' | 'incremental' | 'consolidate' }),
+        ...(args.model !== undefined && { model: args.model as string }),
         assistant_handle: args.assistant_handle as string | undefined,
         inputs: args.inputs as Record<string, string> | undefined,
         project_id: args.project_id as string | undefined,
-        ...(notifyLiveSessionId !== undefined && { notify_live_session_id: notifyLiveSessionId }),
+        ...(notifySessionId !== undefined && { notify_session_id: notifySessionId }),
         ...(args.notify_os_banner !== undefined && { notify_os_banner: args.notify_os_banner as boolean }),
-      });
+      };
+      if (args.dry_run === true) {
+        const { plan } = await client.planKdagJob(jobBody);
+        return {
+          content: [{ type: "text", text: formatJobPlan(plan) }],
+        };
+      }
+      const result = await client.createKdagJob(jobBody);
       return {
         content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
       };
     }
 
     case "run_kdag_job": {
-      const notifyLiveSessionId = await resolveNotifySessionIdArg(args.notify_session_id, client);
+      const notifySessionId = await resolveNotifySessionIdArg(args.notify_session_id, client);
       const result = await client.runKdagJob(
         args.job_id as string,
         {
@@ -699,7 +785,7 @@ export async function handleTool(
           step_timeout_ms: args.step_timeout_ms as number | undefined,
           batch_delay_ms: args.batch_delay_ms as number | undefined,
           queue: args.queue as boolean | undefined,
-          ...(notifyLiveSessionId !== undefined && { notify_live_session_id: notifyLiveSessionId }),
+          ...(notifySessionId !== undefined && { notify_session_id: notifySessionId }),
           ...(args.notify_os_banner !== undefined && { notify_os_banner: args.notify_os_banner as boolean }),
         },
       );

@@ -218,7 +218,7 @@ describe('Backup Routes', () => {
 
       // Seed DB rows so the claude-code file can be linked
       await client.query(
-        `INSERT INTO sessions (session_id, assistant_id, project_dir, file_path, file_size, nickname)
+        `INSERT INTO sessions (id, assistant_id, project_dir, file_path, file_size, nickname)
          VALUES ($1, $2, $3, $4, 5000, 'biggie')`,
         [claudeUuid, assistantId, projectDir, path.join(claudeDir, `${claudeUuid}.jsonl`)]
       );
@@ -233,12 +233,12 @@ describe('Backup Routes', () => {
       expect(body.largest_files[0].filename).toMatch(new RegExp(`${codexUuid}\\.jsonl$`));
       expect(body.largest_files[0].assistant_handle).toBe('codex-cli');
       // No DB row for the codex session, so no link
-      expect(body.largest_files[0].session_db_id).toBeNull();
+      expect(body.largest_files[0].session_id).toBeNull();
 
       expect(body.largest_files[1].size).toBe(5000);
       expect(body.largest_files[1].assistant_handle).toBe('claude-code');
       expect(body.largest_files[1].nickname).toBe('biggie');
-      expect(body.largest_files[1].session_db_id).not.toBeNull();
+      expect(body.largest_files[1].session_id).not.toBeNull();
 
       // Confirm strictly descending size
       const sizes = body.largest_files.map((f: any) => f.size);
@@ -359,7 +359,7 @@ describe('Backup Routes', () => {
       // (no files created for this one)
 
       await client.query(
-        `INSERT INTO sessions (session_id, assistant_id, project_dir, file_path, file_size, nickname)
+        `INSERT INTO sessions (id, assistant_id, project_dir, file_path, file_size, nickname)
          VALUES
            ($1, $2, $3, $4, 4, 'alpha'),
            ($5, $2, $3, $6, 16, 'bravo'),
@@ -380,7 +380,7 @@ describe('Backup Routes', () => {
       expect(body.sessions).toHaveLength(1);
 
       const only = body.sessions[0];
-      expect(only.session_id).toBe(archivedId);
+      expect(only.id).toBe(archivedId);
       expect(only.nickname).toBe('bravo');
       expect(only.archive_path).toBe(archivePath);
       expect(only.size).toBe('archived content'.length);

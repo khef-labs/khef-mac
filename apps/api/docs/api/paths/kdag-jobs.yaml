@@ -41,6 +41,39 @@ KdagJob:
         $ref: ../components/responses.yaml#/BadRequest
       '409':
         description: Duplicate run already exists (session_summary only)
+KdagJobPlan:
+  post:
+    operationId: planKdagJob
+    tags:
+      - jobs
+    summary: Dry-run a job request
+    description: >
+      Validate the same body as `POST /api/kdag/job` and gather its inputs exactly as
+      a real create would, but return a plan instead of creating a job. Reports the
+      session chunks included, transcript size, and how the definition's map_reduce
+      step would batch it. Use before a `session_summary` run to confirm the size —
+      a `full` run on a long session can fan out to 100+ batches. Returns the same
+      400/409 errors as the real create.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: ../components/schemas.yaml#/CreateKdagJobBody
+    responses:
+      '200':
+        description: Plan computed; nothing was created
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                plan:
+                  $ref: ../components/schemas.yaml#/KdagJobPlan
+      '400':
+        $ref: ../components/responses.yaml#/BadRequest
+      '409':
+        description: A summary job is already pending or running (session_summary only)
 
 KdagJobById:
   get:
@@ -127,7 +160,7 @@ KdagJobRun:
       '409':
         description: >
           Another job is already running (only when queue=false), OR
-          notify_live_session_id was supplied but the job's latest run is
+          notify_session_id was supplied but the job's latest run is
           already completed (cannot set a notify target on a done job).
       '429':
         description: Queue is full

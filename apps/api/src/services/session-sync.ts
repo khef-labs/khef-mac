@@ -14,10 +14,27 @@ import * as os from 'os';
 import * as readline from 'readline';
 import pool, { query, querySingle } from '../db/client';
 import { reconcileSessionDocsInBackground } from './summary-embeddings';
+import { getStringSetting } from './settings';
+import {
+  buildUsageBuckets,
+  hostTimezone,
+  normalizeTimezone,
+  type UsageBucket,
+  type UsageEvent,
+} from './usage';
 
 /** md5 of a UTF-8 string, matching Postgres `md5(content)` for chunk diffing. */
 function md5(content: string): string {
   return createHash('md5').update(content, 'utf8').digest('hex');
+}
+
+/** Parse transcript timestamps without allowing Invalid Date into sync state. */
+function parseValidTimestamp(value: unknown): Date | undefined {
+  if (typeof value !== 'string' && typeof value !== 'number' && !(value instanceof Date)) {
+    return undefined;
+  }
+  const date = value instanceof Date ? value : new Date(value);
+  return Number.isFinite(date.getTime()) ? date : undefined;
 }
 
 const CHUNK_TARGET_SIZE = 2000; // Target characters per chunk
@@ -29,6 +46,56 @@ const BATCH_SIZE = 20;         // Max sessions to process per sync cycle
 // balances "rare enough to keep the O(tail) win" against "frequent enough to
 // bound drift" without needing a separate sync-counter column (DBG-002 Phase 2).
 const SELF_HEAL_BYTES = 512 * 1024;
+
+/** The prompt Claude Code injects as the first user turn after /compact. */
+const CONTINUATION_PROMPT_RE = /^\s*This session is being continued/;
+
+interface ContentComposition {
+  proseChars: number;
+  toolResultChars: number;
+  /** True when the content is a /compact continuation prompt (a new context window starts here). */
+  isContinuation: boolean;
+}
+
+/** Character length of a tool_result payload as the model would have seen it. */
+export function measureToolResultChars(content: unknown): number {
+  if (content === undefined || content === null) return 0;
+  if (typeof content === 'string') return content.length;
+  try {
+    return JSON.stringify(content).length;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Split a Claude message's content into the characters a session summary can
+ * see (text, thinking, tool-call inputs) and the characters it cannot (tool
+ * results). Used for the context-composition counters on the sessions row.
+ */
+export function measureClaudeContentComposition(content: unknown): ContentComposition {
+  const out: ContentComposition = { proseChars: 0, toolResultChars: 0, isContinuation: false };
+  if (typeof content === 'string') {
+    out.proseChars += content.length;
+    out.isContinuation = CONTINUATION_PROMPT_RE.test(content);
+    return out;
+  }
+  if (!Array.isArray(content)) return out;
+  for (const block of content as Array<Record<string, unknown>>) {
+    if (!block || typeof block !== 'object') continue;
+    if (block.type === 'text' && typeof block.text === 'string') {
+      out.proseChars += block.text.length;
+      if (!out.isContinuation && CONTINUATION_PROMPT_RE.test(block.text)) out.isContinuation = true;
+    } else if (block.type === 'thinking' && typeof block.thinking === 'string') {
+      out.proseChars += block.thinking.length;
+    } else if (block.type === 'tool_use') {
+      out.proseChars += block.input === undefined ? 0 : JSON.stringify(block.input).length;
+    } else if (block.type === 'tool_result') {
+      out.toolResultChars += measureToolResultChars(block.content);
+    }
+  }
+  return out;
+}
 
 // Tools whose results we want preserved in session chunks (most results are stripped for size).
 const WHITELISTED_TOOL_RESULTS = new Set<string>([
@@ -90,6 +157,12 @@ export const SESSION_PATHS: Record<string, { basePath: string; structure: 'proje
   },
 };
 
+export interface SessionSyncOptions {
+  force?: boolean;
+  /** Include only transcript files whose filesystem mtime is at or after this instant. */
+  modifiedSince?: Date;
+}
+
 export interface SessionSyncResult {
   synced: number;
   updated: number;
@@ -111,6 +184,37 @@ export interface UsageStats {
   totalCacheCreationTokens: number;
   totalCacheReadTokens: number;
   contextWindowTokens: number; // last turn's context fill (input + cache_creation + cache_read)
+  /**
+   * Characters of summarizable content (user/assistant text, thinking, tool-call
+   * inputs) since the last compaction boundary. Estimates the part of the
+   * context window a session summary can see.
+   */
+  contextProseChars: number;
+  /**
+   * Characters of tool results since the last compaction boundary. Tool results
+   * are stripped from session chunks (except WHITELISTED_TOOL_RESULTS), so this
+   * is the part of the context window a session summary never sees.
+   */
+  contextToolResultChars: number;
+  /**
+   * First non-zero assistant usage total after the last compaction boundary:
+   * the window before any work in this cycle (system prompt, instructions,
+   * tool schemas, first message). Null when not yet measured in this cycle.
+   */
+  contextBaselineTokens: number | null;
+  /** Timestamp of the turn that produced contextBaselineTokens. */
+  contextBaselineAt: Date | null;
+  /**
+   * Cache-read tokens on the baseline turn: the prefix shared with every other
+   * session (the provider's own system prompt on Claude Code). Null with the
+   * baseline.
+   */
+  contextBaselineSharedTokens: number | null;
+  /** Per-turn deltas grouped by configured local calendar day, hour, and model. */
+  buckets?: UsageBucket[];
+  /** Latest provider-owned quota snapshot observed in the transcript. */
+  providerRateLimits?: Record<string, unknown> | null;
+  providerRateLimitsAt?: Date;
 }
 
 export interface ParsedSession {
@@ -146,10 +250,17 @@ export interface ResumeState {
   totalCacheCreationTokens: number;
   totalCacheReadTokens: number;
   contextWindowTokens: number;
+  contextProseChars: number;
+  contextToolResultChars: number;
+  contextBaselineTokens: number | null;
+  contextBaselineAt: Date | null;
+  contextBaselineSharedTokens: number | null;
   model: string | null;
   startedAt?: Date;
   endedAt?: Date;
   summary?: string;
+  providerRateLimits: Record<string, unknown> | null;
+  providerRateLimitsAt?: Date;
 }
 
 /**
@@ -165,6 +276,8 @@ export interface ParseOptions {
   startByte?: number;
   usageFromByte?: number;
   prior?: ResumeState;
+  /** IANA timezone used to convert each usage event into a local day/hour bucket. */
+  usageTimezone?: string;
 }
 
 /**
@@ -201,7 +314,13 @@ function emptyResumeState(): ResumeState {
     totalCacheCreationTokens: 0,
     totalCacheReadTokens: 0,
     contextWindowTokens: 0,
+    contextProseChars: 0,
+    contextToolResultChars: 0,
+    contextBaselineTokens: null,
+    contextBaselineAt: null,
+    contextBaselineSharedTokens: null,
     model: null,
+    providerRateLimits: null,
   };
 }
 
@@ -336,6 +455,7 @@ export async function parseClaudeSession(
   const startByte = opts.startByte ?? 0;
   const usageFromByte = opts.usageFromByte ?? 0;
   const prior = opts.prior ?? emptyResumeState();
+  const usageTimezone = normalizeTimezone(opts.usageTimezone);
 
   const messages: ParsedMessage[] = [];
   const messageOffsets: number[] = [];
@@ -349,6 +469,16 @@ export async function parseClaudeSession(
   let totalCacheCreationTokens = prior.totalCacheCreationTokens;
   let totalCacheReadTokens = prior.totalCacheReadTokens;
   let lastContextWindowTokens = prior.contextWindowTokens;
+  let contextProseChars = prior.contextProseChars ?? 0;
+  let contextToolResultChars = prior.contextToolResultChars ?? 0;
+  let contextBaselineTokens: number | null = prior.contextBaselineTokens ?? null;
+  let contextBaselineAt: Date | null = prior.contextBaselineAt ?? null;
+  let contextBaselineSharedTokens: number | null = prior.contextBaselineSharedTokens ?? null;
+  let lastModel = prior.model;
+  const usageEvents: UsageEvent[] = [];
+  // `message.id`s whose usage has already been accrued this parse. See the
+  // dedup note at the accrual site below.
+  const seenUsageIds = new Set<string>();
   // Track tool_use id -> tool name so a tool_result can look up its originating
   // tool. On a tail parse this starts empty and is populated from the re-read
   // span; a whitelisted tool_result whose tool_use predates the span flips
@@ -372,9 +502,11 @@ export async function parseClaudeSession(
 
       // Track timestamps
       if (entry.timestamp) {
-        const ts = new Date(entry.timestamp);
-        if (!startedAt || ts < startedAt) startedAt = ts;
-        if (!endedAt || ts > endedAt) endedAt = ts;
+        const ts = parseValidTimestamp(entry.timestamp);
+        if (ts) {
+          if (!startedAt || ts < startedAt) startedAt = ts;
+          if (!endedAt || ts > endedAt) endedAt = ts;
+        }
       }
 
       // Capture summary
@@ -392,7 +524,27 @@ export async function parseClaudeSession(
       // Track usage from assistant messages. Gated on accrueUsage so records in
       // the [startByte, usageFromByte) content-only span (already summed into the
       // stored totals last sync) don't get counted twice.
-      if (accrueUsage && entry.type === 'assistant' && message.usage) {
+      // One API response is written to the transcript as several assistant
+      // entries — a thinking/text block, then each tool_use — and every one of
+      // them repeats the SAME `message.usage`. Accruing per entry counts a
+      // single response two to eighteen times, which inflated estimated spend
+      // by ~1.76x on this repo's transcripts. Accrue once per `message.id`.
+      //
+      // Ids are collected across the whole re-read span, including records
+      // below `usageFromByte` that are not themselves accrued, so a response
+      // whose entries straddle the tail watermark is not counted a second time.
+      // Entries with no id (older transcripts) fall through to per-entry
+      // accrual rather than being dropped.
+      let usageIsRepeat = false;
+      if (entry.type === 'assistant' && message.usage) {
+        const usageId: string | undefined = message.id;
+        if (usageId) {
+          usageIsRepeat = seenUsageIds.has(usageId);
+          seenUsageIds.add(usageId);
+        }
+      }
+
+      if (accrueUsage && !usageIsRepeat && entry.type === 'assistant' && message.usage) {
         const u = message.usage;
         totalInputTokens += (u.input_tokens || 0);
         totalOutputTokens += (u.output_tokens || 0);
@@ -410,10 +562,45 @@ export async function parseClaudeSession(
         const computed = (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0);
         if (computed > 0) {
           lastContextWindowTokens = computed;
+          // Baseline = first non-zero reading in this cycle. A later zero
+          // sample never clears it (it is skipped above), and a later non-zero
+          // sample never replaces it.
+          if (contextBaselineTokens === null) {
+            contextBaselineTokens = computed;
+            contextBaselineAt = parseValidTimestamp(entry.timestamp) ?? null;
+            contextBaselineSharedTokens = u.cache_read_input_tokens || 0;
+          }
         }
+        usageEvents.push({
+          timestamp: parseValidTimestamp(entry.timestamp),
+          model: message.model || lastModel,
+          inputTokens: u.input_tokens || 0,
+          outputTokens: u.output_tokens || 0,
+          cacheCreationTokens: u.cache_creation_input_tokens || 0,
+          cacheReadTokens: u.cache_read_input_tokens || 0,
+        });
       }
       if (entry.type === 'assistant' && message.model) {
+        lastModel = message.model;
         modelCounts.set(message.model, (modelCounts.get(message.model) || 0) + 1);
+      }
+
+      // Context composition accounting (UsageStats.contextProseChars /
+      // contextToolResultChars). Gated on accrueUsage like the token totals so
+      // a tail parse's re-read span is not double counted. A /compact
+      // continuation prompt opens a fresh window, so the counters reset before
+      // that prompt is counted.
+      if (accrueUsage) {
+        const comp = measureClaudeContentComposition(message.content);
+        if (comp.isContinuation) {
+          contextProseChars = 0;
+          contextToolResultChars = 0;
+          contextBaselineTokens = null;
+          contextBaselineAt = null;
+          contextBaselineSharedTokens = null;
+        }
+        contextProseChars += comp.proseChars;
+        contextToolResultChars += comp.toolResultChars;
       }
 
       let content = '';
@@ -480,7 +667,7 @@ export async function parseClaudeSession(
         messages.push({
           role: entry.type as 'user' | 'assistant',
           content,
-          timestamp: entry.timestamp ? new Date(entry.timestamp) : undefined,
+          timestamp: parseValidTimestamp(entry.timestamp),
         });
         messageOffsets.push(rec.startOffset);
       }
@@ -519,6 +706,16 @@ export async function parseClaudeSession(
       totalCacheCreationTokens,
       totalCacheReadTokens,
       contextWindowTokens: lastContextWindowTokens,
+      contextProseChars,
+      contextToolResultChars,
+      contextBaselineTokens,
+      contextBaselineAt,
+      contextBaselineSharedTokens,
+      buckets: buildUsageBuckets(
+        usageEvents,
+        startedAt && Number.isFinite(startedAt.getTime()) ? startedAt : stat.mtime,
+        usageTimezone,
+      ),
     },
     messageOffsets,
     totalMessageCount: prior.messageCountBefore + messages.length,
@@ -614,9 +811,9 @@ export async function readCodexSessionMeta(
         if (entry?.type !== 'session_meta') continue;
         const payload = entry.payload ?? {};
         if (typeof payload.id !== 'string' || !payload.id) continue;
-        const startedAt = typeof payload.timestamp === 'string' && payload.timestamp
-          ? new Date(payload.timestamp)
-          : (typeof entry.timestamp === 'string' ? new Date(entry.timestamp) : null);
+        const startedAt = parseValidTimestamp(payload.timestamp)
+          ?? parseValidTimestamp(entry.timestamp)
+          ?? null;
         return {
           sessionId: payload.id,
           cwd: typeof payload.cwd === 'string' && payload.cwd ? payload.cwd : null,
@@ -646,6 +843,7 @@ export async function parseCodexSession(
   const startByte = opts.startByte ?? 0;
   const usageFromByte = opts.usageFromByte ?? 0;
   const prior = opts.prior ?? emptyResumeState();
+  const usageTimezone = normalizeTimezone(opts.usageTimezone);
 
   const messages: ParsedMessage[] = [];
   const messageOffsets: number[] = [];
@@ -659,6 +857,15 @@ export async function parseCodexSession(
   let totalCacheCreationTokens = prior.totalCacheCreationTokens;
   let totalCacheReadTokens = prior.totalCacheReadTokens;
   let lastContextWindowTokens = prior.contextWindowTokens;
+  let contextProseChars = prior.contextProseChars ?? 0;
+  let contextToolResultChars = prior.contextToolResultChars ?? 0;
+  let contextBaselineTokens: number | null = prior.contextBaselineTokens ?? null;
+  let contextBaselineAt: Date | null = prior.contextBaselineAt ?? null;
+  let contextBaselineSharedTokens: number | null = prior.contextBaselineSharedTokens ?? null;
+  let currentModel = prior.model;
+  let providerRateLimits = prior.providerRateLimits;
+  let providerRateLimitsAt = prior.providerRateLimitsAt;
+  const usageEvents: UsageEvent[] = [];
   const toolUseIdToName = new Map<string, string>();
   let unresolvedWhitelistedResult = false;
   // Byte offset of the record currently being processed, so addMessage can stamp
@@ -675,7 +882,7 @@ export async function parseCodexSession(
     messages.push({
       role,
       content: trimmed,
-      timestamp: timestamp ? new Date(timestamp) : undefined,
+      timestamp: parseValidTimestamp(timestamp),
     });
     messageOffsets.push(currentOffset);
   };
@@ -713,21 +920,42 @@ export async function parseCodexSession(
       .join('\n');
   };
 
-  const trackTokenUsage = (usage: any) => {
+  const trackTokenUsage = (usage: any, timestamp?: string) => {
     if (!usage || typeof usage !== 'object') return;
     const total = usage.total_token_usage ?? usage;
     const last = usage.last_token_usage ?? total;
 
-    totalInputTokens = total.input_tokens || 0;
+    const totalCachedInput = total.cached_input_tokens || total.cache_read_input_tokens || 0;
+    const lastCachedInput = last.cached_input_tokens || last.cache_read_input_tokens || 0;
+    const totalCacheWrite = total.cache_write_input_tokens || total.cache_creation_input_tokens || 0;
+    const lastCacheWrite = last.cache_write_input_tokens || last.cache_creation_input_tokens || 0;
+    // Codex reports cache reads and writes as subsets of input_tokens. Normalize
+    // the stored input column to uncached input so each category is priced once.
+    totalInputTokens = Math.max(0, (total.input_tokens || 0) - totalCachedInput - totalCacheWrite);
     totalOutputTokens = total.output_tokens || 0;
-    totalCacheCreationTokens = total.cache_creation_input_tokens || 0;
-    totalCacheReadTokens = total.cached_input_tokens || total.cache_read_input_tokens || 0;
+    totalCacheCreationTokens = totalCacheWrite;
+    totalCacheReadTokens = totalCachedInput;
     // Skip all-zero last-usage samples — see the Claude parser above for the
     // full rationale. Same defect class affects Codex sessions.
     const computed = last.input_tokens || 0;
     if (computed > 0) {
       lastContextWindowTokens = computed;
+      // First non-zero reading in this cycle is the baseline; see the Claude
+      // parser for the rules.
+      if (contextBaselineTokens === null) {
+        contextBaselineTokens = computed;
+        contextBaselineAt = parseValidTimestamp(timestamp) ?? null;
+        contextBaselineSharedTokens = lastCachedInput;
+      }
     }
+    usageEvents.push({
+      timestamp: parseValidTimestamp(timestamp),
+      model: currentModel,
+      inputTokens: Math.max(0, (last.input_tokens || 0) - lastCachedInput - lastCacheWrite),
+      outputTokens: last.output_tokens || 0,
+      cacheCreationTokens: lastCacheWrite,
+      cacheReadTokens: lastCachedInput,
+    });
   };
 
   for await (const rec of readJsonlRecords(filePath, startByte)) {
@@ -742,9 +970,11 @@ export async function parseCodexSession(
 
       // Track timestamps
       if (entry.timestamp) {
-        const ts = new Date(entry.timestamp);
-        if (!startedAt || ts < startedAt) startedAt = ts;
-        if (!endedAt || ts > endedAt) endedAt = ts;
+        const ts = parseValidTimestamp(entry.timestamp);
+        if (ts) {
+          if (!startedAt || ts < startedAt) startedAt = ts;
+          if (!endedAt || ts > endedAt) endedAt = ts;
+        }
       }
 
       // Session meta
@@ -757,10 +987,23 @@ export async function parseCodexSession(
           projectPath = payload.cwd;
         }
         if (typeof payload.timestamp === 'string' && payload.timestamp) {
-          startedAt = new Date(payload.timestamp);
+          startedAt = parseValidTimestamp(payload.timestamp) ?? startedAt;
         }
         if (typeof payload.model === 'string' && payload.model) {
+          currentModel = payload.model;
           modelCounts.set(payload.model, (modelCounts.get(payload.model) || 0) + 1);
+        }
+        continue;
+      }
+
+      // Modern Codex records the active model per turn rather than in
+      // session_meta. Capture it before the following token_count event so the
+      // daily bucket and price resolver retain the exact model identifier.
+      if (entry.type === 'turn_context') {
+        const model = entry.payload?.model;
+        if (typeof model === 'string' && model) {
+          currentModel = model;
+          modelCounts.set(model, (modelCounts.get(model) || 0) + 1);
         }
         continue;
       }
@@ -773,7 +1016,9 @@ export async function parseCodexSession(
         if (payload.type === 'message') {
           const role = payload.role as 'user' | 'assistant' | 'developer' | 'system';
           if (role !== 'user' && role !== 'assistant') continue;
-          addMessage(role, extractCodexContent(payload.content), entry.timestamp);
+          const codexText = extractCodexContent(payload.content);
+          if (accrueUsage) contextProseChars += codexText.length;
+          addMessage(role, codexText, entry.timestamp);
           continue;
         }
 
@@ -783,6 +1028,8 @@ export async function parseCodexSession(
             toolUseIdToName.set(payload.call_id, toolName);
           }
           const rawInput = payload.arguments ?? payload.input ?? '';
+          // The model saw the full arguments; the chunk keeps a 200-char preview.
+          if (accrueUsage) contextProseChars += typeof rawInput === 'string' ? rawInput.length : JSON.stringify(rawInput).length;
           const inputText = typeof rawInput === 'string' ? rawInput : JSON.stringify(rawInput).slice(0, 200);
           addMessage('assistant', `[Tool: ${toolName}] ${inputText}`, entry.timestamp);
           continue;
@@ -796,6 +1043,7 @@ export async function parseCodexSession(
         }
 
         if (payload.type === 'function_call_output' || payload.type === 'custom_tool_call_output') {
+          if (accrueUsage) contextToolResultChars += measureToolResultChars(payload.output);
           const hasCallId = typeof payload.call_id === 'string';
           const toolName = hasCallId ? toolUseIdToName.get(payload.call_id) : undefined;
           if (hasCallId && toolName === undefined && startByte > 0) {
@@ -818,11 +1066,32 @@ export async function parseCodexSession(
         // token_count carries cumulative totals. On a tail parse, apply only
         // snapshots past usageFromByte — an older snapshot in the content-only
         // re-read span would regress the stored totals below their true value.
-        if (accrueUsage) trackTokenUsage(entry.payload.info);
+        if (accrueUsage) trackTokenUsage(entry.payload.info, entry.timestamp);
+        // rate_limits is a last-value-wins snapshot, not an accumulator, so it
+        // is read outside the accrueUsage gate. Re-reading one cannot double
+        // anything, and gating it meant a session fully synced before this
+        // column existed could never backfill its quota: every record sat below
+        // the watermark. The observedAt comparison already keeps the newest.
+        const rateLimits = entry.payload.rate_limits;
+        if (rateLimits && typeof rateLimits === 'object' && !Array.isArray(rateLimits)) {
+          const observedAt = parseValidTimestamp(entry.timestamp) ?? stat.mtime;
+          if (!providerRateLimitsAt || observedAt >= providerRateLimitsAt) {
+            providerRateLimits = rateLimits as Record<string, unknown>;
+            providerRateLimitsAt = observedAt;
+          }
+        }
         continue;
       }
 
       if (entry.type === 'event_msg' && entry.payload?.type === 'context_compacted') {
+        // A fresh context window starts here — reset the composition counters.
+        if (accrueUsage) {
+          contextProseChars = 0;
+          contextToolResultChars = 0;
+          contextBaselineTokens = null;
+          contextBaselineAt = null;
+          contextBaselineSharedTokens = null;
+        }
         addMessage('assistant', '[Tool: context_compaction] Codex reported that context compaction completed.', entry.timestamp);
         continue;
       }
@@ -837,13 +1106,24 @@ export async function parseCodexSession(
         // twice.
         if (accrueUsage && role === 'assistant' && entry.usage) {
           const u = entry.usage;
-          totalInputTokens += (u.input_tokens || 0);
+          const cachedInput = u.cached_input_tokens || u.cache_read_input_tokens || 0;
+          const cacheWrite = u.cache_write_input_tokens || u.cache_creation_input_tokens || 0;
+          totalInputTokens += Math.max(0, (u.input_tokens || 0) - cachedInput - cacheWrite);
           totalOutputTokens += (u.output_tokens || 0);
-          totalCacheCreationTokens += (u.cache_creation_input_tokens || 0);
-          totalCacheReadTokens += (u.cache_read_input_tokens || 0);
-          lastContextWindowTokens = (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0);
+          totalCacheCreationTokens += cacheWrite;
+          totalCacheReadTokens += cachedInput;
+          lastContextWindowTokens = u.input_tokens || 0;
+          usageEvents.push({
+            timestamp: parseValidTimestamp(entry.timestamp),
+            model: entry.model || currentModel,
+            inputTokens: Math.max(0, (u.input_tokens || 0) - cachedInput - cacheWrite),
+            outputTokens: u.output_tokens || 0,
+            cacheCreationTokens: cacheWrite,
+            cacheReadTokens: cachedInput,
+          });
         }
         if (role === 'assistant' && entry.model) {
+          currentModel = entry.model;
           modelCounts.set(entry.model, (modelCounts.get(entry.model) || 0) + 1);
         }
 
@@ -854,9 +1134,11 @@ export async function parseCodexSession(
           for (const c of entry.content) {
             if ((c.type === 'text' || c.type === 'input_text' || c.type === 'output_text') && c.text) {
               parts.push(c.text);
+              if (accrueUsage) contextProseChars += c.text.length;
             }
             if (c.type === 'tool_use' && c.name) {
               if (c.id) toolUseIdToName.set(c.id, c.name);
+              if (accrueUsage && c.input !== undefined) contextProseChars += JSON.stringify(c.input).length;
               // Preserve full Bash commands; truncate other tool inputs for size.
               let inputKey: string;
               if (
@@ -876,6 +1158,7 @@ export async function parseCodexSession(
               }
             }
             if (c.type === 'tool_result' && c.tool_use_id) {
+              if (accrueUsage) contextToolResultChars += measureToolResultChars(c.content);
               const toolName = toolUseIdToName.get(c.tool_use_id);
               if (toolName === undefined) {
                 if (startByte > 0) unresolvedWhitelistedResult = true;
@@ -890,6 +1173,7 @@ export async function parseCodexSession(
           content = parts.filter(Boolean).join('\n');
         } else if (typeof entry.content === 'string') {
           content = entry.content;
+          if (accrueUsage) contextProseChars += entry.content.length;
         }
 
         addMessage(role, content, entry.timestamp);
@@ -930,6 +1214,18 @@ export async function parseCodexSession(
       totalCacheCreationTokens,
       totalCacheReadTokens,
       contextWindowTokens: lastContextWindowTokens,
+      contextProseChars,
+      contextToolResultChars,
+      contextBaselineTokens,
+      contextBaselineAt,
+      contextBaselineSharedTokens,
+      providerRateLimits,
+      providerRateLimitsAt,
+      buckets: buildUsageBuckets(
+        usageEvents,
+        startedAt && Number.isFinite(startedAt.getTime()) ? startedAt : stat.mtime,
+        usageTimezone,
+      ),
     },
     messageOffsets,
     totalMessageCount: prior.messageCountBefore + messages.length,
@@ -1222,10 +1518,17 @@ interface ExistingSession {
   total_cache_creation_tokens: number;
   total_cache_read_tokens: number;
   context_window_tokens: number;
+  context_prose_chars: number;
+  context_tool_result_chars: number;
+  context_baseline_tokens: number | null;
+  context_baseline_at: Date | null;
+  context_baseline_shared_tokens: number | null;
   model: string | null;
   started_at: Date | null;
   ended_at: Date | null;
   summary: string | null;
+  provider_rate_limits: Record<string, unknown> | null;
+  provider_rate_limits_at: Date | null;
 }
 
 function toInt(v: string | number | null | undefined): number {
@@ -1239,7 +1542,10 @@ function toInt(v: string | number | null | undefined): number {
  * to seed an incremental (tail) parse.
  */
 async function getExistingSession(
-  assistantId: string,
+  // Retained for call-site symmetry, but no longer part of the lookup: id is the
+  // primary key now, so scoping by assistant would MISS a row owned by a different
+  // assistant and let the follow-up INSERT violate the PK.
+  _assistantId: string,
   sessionId: string
 ): Promise<ExistingSession | null> {
   const result = await querySingle<{
@@ -1253,17 +1559,26 @@ async function getExistingSession(
     total_cache_creation_tokens: string;
     total_cache_read_tokens: string;
     context_window_tokens: string;
+    context_prose_chars: string;
+    context_tool_result_chars: string;
+    context_baseline_tokens: string | null;
+    context_baseline_at: Date | null;
+    context_baseline_shared_tokens: string | null;
     model: string | null;
     started_at: Date | null;
     ended_at: Date | null;
     summary: string | null;
+    provider_rate_limits: Record<string, unknown> | null;
+    provider_rate_limits_at: Date | null;
   }>(
     `SELECT id, file_size, synced_bytes, chunk_boundary_offset, message_count,
             total_input_tokens, total_output_tokens, total_cache_creation_tokens,
             total_cache_read_tokens, context_window_tokens, model,
-            started_at, ended_at, summary
-       FROM sessions WHERE assistant_id = $1 AND session_id = $2`,
-    [assistantId, sessionId]
+            context_prose_chars, context_tool_result_chars,
+            context_baseline_tokens, context_baseline_at, context_baseline_shared_tokens,
+            started_at, ended_at, summary, provider_rate_limits, provider_rate_limits_at
+       FROM sessions WHERE id = $1`,
+    [sessionId]
   );
   if (!result) return null;
   return {
@@ -1277,10 +1592,17 @@ async function getExistingSession(
     total_cache_creation_tokens: toInt(result.total_cache_creation_tokens),
     total_cache_read_tokens: toInt(result.total_cache_read_tokens),
     context_window_tokens: toInt(result.context_window_tokens),
+    context_prose_chars: toInt(result.context_prose_chars),
+    context_tool_result_chars: toInt(result.context_tool_result_chars),
+    context_baseline_tokens: result.context_baseline_tokens === null ? null : toInt(result.context_baseline_tokens),
+    context_baseline_at: result.context_baseline_at ?? null,
+    context_baseline_shared_tokens: result.context_baseline_shared_tokens === null ? null : toInt(result.context_baseline_shared_tokens),
     model: result.model,
     started_at: result.started_at,
     ended_at: result.ended_at,
     summary: result.summary,
+    provider_rate_limits: result.provider_rate_limits,
+    provider_rate_limits_at: result.provider_rate_limits_at,
   };
 }
 
@@ -1354,12 +1676,12 @@ export async function upsertSession(
   try {
     await client.query('BEGIN');
 
-    let sessionDbId: string;
+    let sessionId: string;
     let isNew = false;
 
     // Look up nickname from sessions (may be null if session already exists)
     const nicknameRow = await client.query<{ nickname: string | null }>(
-      `SELECT nickname FROM sessions WHERE session_id = $1`,
+      `SELECT nickname FROM sessions WHERE id = $1`,
       [parsed.sessionId]
     );
     const nickname = nicknameRow.rows[0]?.nickname ?? null;
@@ -1383,8 +1705,25 @@ export async function upsertSession(
           total_cache_creation_tokens = $13,
           total_cache_read_tokens = $14,
           context_window_tokens = $15,
+          context_prose_chars = $21,
+          context_tool_result_chars = $22,
+          context_baseline_tokens = $23,
+          context_baseline_at = $24,
+          context_baseline_shared_tokens = $25,
           synced_bytes = $17,
           chunk_boundary_offset = $18,
+          provider_rate_limits = CASE
+            WHEN $20::timestamptz IS NOT NULL
+              AND (provider_rate_limits_at IS NULL OR $20::timestamptz >= provider_rate_limits_at)
+            THEN $19::jsonb
+            ELSE provider_rate_limits
+          END,
+          provider_rate_limits_at = CASE
+            WHEN $20::timestamptz IS NOT NULL
+              AND (provider_rate_limits_at IS NULL OR $20::timestamptz >= provider_rate_limits_at)
+            THEN $20::timestamptz
+            ELSE provider_rate_limits_at
+          END,
           updated_at = NOW()
         WHERE id = $16`,
         [
@@ -1412,19 +1751,28 @@ export async function upsertSession(
           existing.id,
           effectivePlan.syncedBytes,
           effectivePlan.chunkBoundaryOffset,
+          parsed.usage.providerRateLimits ?? null,
+          parsed.usage.providerRateLimitsAt ?? null,
+          parsed.usage.contextProseChars ?? 0,
+          parsed.usage.contextToolResultChars ?? 0,
+          parsed.usage.contextBaselineTokens ?? null,
+          parsed.usage.contextBaselineAt ?? null,
+          parsed.usage.contextBaselineSharedTokens ?? null,
         ]
       );
-      sessionDbId = existing.id;
+      sessionId = existing.id;
     } else {
       // Insert new session
       const result = await client.query<{ id: string }>(
         `INSERT INTO sessions (
-          session_id, assistant_id, project_id, name, summary,
+          id, assistant_id, project_id, name, summary,
           message_count, file_size, file_path, started_at, ended_at, nickname,
           model, total_input_tokens, total_output_tokens,
           total_cache_creation_tokens, total_cache_read_tokens, context_window_tokens,
-          synced_bytes, chunk_boundary_offset
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+          synced_bytes, chunk_boundary_offset, provider_rate_limits, provider_rate_limits_at,
+          context_prose_chars, context_tool_result_chars,
+          context_baseline_tokens, context_baseline_at, context_baseline_shared_tokens
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)
         RETURNING id`,
         [
           parsed.sessionId,
@@ -1448,10 +1796,60 @@ export async function upsertSession(
           parsed.usage.contextWindowTokens,
           effectivePlan.syncedBytes,
           effectivePlan.chunkBoundaryOffset,
+          parsed.usage.providerRateLimits ?? null,
+          parsed.usage.providerRateLimitsAt ?? null,
+          parsed.usage.contextProseChars ?? 0,
+          parsed.usage.contextToolResultChars ?? 0,
+          parsed.usage.contextBaselineTokens ?? null,
+          parsed.usage.contextBaselineAt ?? null,
+          parsed.usage.contextBaselineSharedTokens ?? null,
         ]
       );
-      sessionDbId = result.rows[0].id;
+      sessionId = result.rows[0].id;
       isNew = true;
+    }
+
+    // Full parses represent the complete transcript and therefore replace all
+    // prior local-day buckets. Tail parses contain only newly accrued usage and
+    // add their deltas. Keeping this in the session transaction prevents the
+    // aggregate totals and daily detail from drifting apart.
+    if (!plan) {
+      await client.query('DELETE FROM session_usage_daily WHERE session_id = $1', [sessionId]);
+    }
+
+    const usageBuckets = parsed.usage.buckets ?? [];
+    const USAGE_UPSERT_BATCH = 500;
+    for (let start = 0; start < usageBuckets.length; start += USAGE_UPSERT_BATCH) {
+      const slice = usageBuckets.slice(start, start + USAGE_UPSERT_BATCH);
+      const values: string[] = [];
+      const params: unknown[] = [sessionId];
+      let p = 2;
+      for (const bucket of slice) {
+        values.push(`($1, $${p++}::date, $${p++}, $${p++}, $${p++}, $${p++}, $${p++}, $${p++}, $${p++})`);
+        params.push(
+          bucket.day,
+          bucket.hour,
+          bucket.model,
+          bucket.inputTokens,
+          bucket.outputTokens,
+          bucket.cacheCreationTokens,
+          bucket.cacheReadTokens,
+          bucket.turnCount,
+        );
+      }
+      await client.query(
+        `INSERT INTO session_usage_daily (
+          session_id, day, hour, model, input_tokens, output_tokens,
+          cache_creation_tokens, cache_read_tokens, turn_count
+        ) VALUES ${values.join(', ')}
+        ON CONFLICT (session_id, day, hour, model) DO UPDATE SET
+          input_tokens = session_usage_daily.input_tokens + EXCLUDED.input_tokens,
+          output_tokens = session_usage_daily.output_tokens + EXCLUDED.output_tokens,
+          cache_creation_tokens = session_usage_daily.cache_creation_tokens + EXCLUDED.cache_creation_tokens,
+          cache_read_tokens = session_usage_daily.cache_read_tokens + EXCLUDED.cache_read_tokens,
+          turn_count = session_usage_daily.turn_count + EXCLUDED.turn_count`,
+        params,
+      );
     }
 
     // Diff-aware chunk write. For an existing session, only touch chunk rows
@@ -1467,7 +1865,7 @@ export async function upsertSession(
     if (existing) {
       const hashRows = await client.query<{ chunk_index: number; h: string }>(
         `SELECT chunk_index, md5(content) AS h FROM session_chunks WHERE session_id = $1 AND chunk_index >= $2`,
-        [sessionDbId, tailStartIndex]
+        [sessionId, tailStartIndex]
       );
       for (const row of hashRows.rows) {
         existingHashes.set(Number(row.chunk_index), row.h);
@@ -1480,7 +1878,7 @@ export async function upsertSession(
     if (deleteIndices.length > 0) {
       await client.query(
         `DELETE FROM session_chunks WHERE session_id = $1 AND chunk_index = ANY($2::int[])`,
-        [sessionDbId, deleteIndices]
+        [sessionId, deleteIndices]
       );
     }
 
@@ -1495,7 +1893,7 @@ export async function upsertSession(
     for (let start = 0; start < upsertIndices.length; start += CHUNK_UPSERT_BATCH) {
       const slice = upsertIndices.slice(start, start + CHUNK_UPSERT_BATCH);
       const values: string[] = [];
-      const params: unknown[] = [sessionDbId];
+      const params: unknown[] = [sessionId];
       let p = 2;
       for (const idx of slice) {
         const chunk = chunksByIndex.get(idx)!;
@@ -1538,7 +1936,7 @@ export async function upsertSession(
     const prunedCompactions = await client.query(
       `DELETE FROM session_compactions
         WHERE session_id = $1 AND chunk_index >= $3 AND chunk_index != ALL($2::int[])`,
-      [sessionDbId, detectedIndices, tailStartIndex]
+      [sessionId, detectedIndices, tailStartIndex]
     );
     if ((prunedCompactions.rowCount ?? 0) > 0) compactionsChanged = true;
 
@@ -1547,7 +1945,7 @@ export async function upsertSession(
         `INSERT INTO session_compactions (session_id, chunk_index, kind, content, event_at)
         VALUES ($1, $2, $3, $4, $5)
         ON CONFLICT (session_id, chunk_index) DO NOTHING`,
-        [sessionDbId, compaction.chunkIndex, compaction.kind, compaction.content, compaction.eventAt ?? null]
+        [sessionId, compaction.chunkIndex, compaction.kind, compaction.content, compaction.eventAt ?? null]
       );
       if ((res.rowCount ?? 0) > 0) compactionsChanged = true;
     }
@@ -1560,7 +1958,7 @@ export async function upsertSession(
     // per-sync DB churn added in bd0693e0). Fire-and-forget: sync must never
     // fail because the embed sidecar is down.
     if (compactionsChanged) {
-      reconcileSessionDocsInBackground(sessionDbId);
+      reconcileSessionDocsInBackground(sessionId);
     }
 
     return { isNew, chunksCreated: chunks.length, chunksWritten };
@@ -1639,7 +2037,7 @@ export function findCodexSessions(basePath: string): string[] {
 export async function syncAssistantSessions(
   assistantHandle: string,
   projectMap: Map<string, string>,
-  options?: { force?: boolean }
+  options?: SessionSyncOptions
 ): Promise<SessionSyncResult> {
   const result: SessionSyncResult = {
     synced: 0,
@@ -1654,6 +2052,9 @@ export async function syncAssistantSessions(
 
   const assistantId = await getAssistantId(assistantHandle);
   if (!assistantId) return result;
+  const usageTimezone = normalizeTimezone(
+    await getStringSetting('usage.timezone', hostTimezone())
+  );
 
   // Find session files
   const files = config.structure === 'project'
@@ -1661,6 +2062,8 @@ export async function syncAssistantSessions(
     : findCodexSessions(config.basePath);
 
   const batchLimit = options?.force ? Infinity : BATCH_SIZE;
+  const modifiedSinceMs = options?.modifiedSince?.getTime();
+  const validModifiedSinceMs = Number.isFinite(modifiedSinceMs) ? modifiedSinceMs : undefined;
   let processed = 0;
 
   for (const filePath of files) {
@@ -1669,6 +2072,10 @@ export async function syncAssistantSessions(
 
     try {
       const stat = fs.statSync(filePath);
+      if (validModifiedSinceMs !== undefined && stat.mtime.getTime() < validModifiedSinceMs) {
+        result.skipped++;
+        continue;
+      }
       const filename = path.basename(filePath);
       const { sessionId } = extractSessionId(filename, config.structure);
 
@@ -1683,8 +2090,8 @@ export async function syncAssistantSessions(
 
       // Parse session
       const parsed = config.structure === 'project'
-        ? await parseClaudeSession(filePath)
-        : await parseCodexSession(filePath);
+        ? await parseClaudeSession(filePath, { usageTimezone })
+        : await parseCodexSession(filePath, { usageTimezone });
 
       if (parsed.messages.length === 0) {
         result.skipped++;
@@ -1760,6 +2167,13 @@ export async function syncOneSessionFile(
   const config = SESSION_PATHS[handle];
   const assistantId = await getAssistantId(handle);
   if (!assistantId) return null;
+  const usageTimezone = normalizeTimezone(
+    await getStringSetting('usage.timezone', hostTimezone())
+  );
+
+  const parseFile = (opts: ParseOptions = {}) => config.structure === 'project'
+    ? parseClaudeSession(filePath, { ...opts, usageTimezone })
+    : parseCodexSession(filePath, { ...opts, usageTimezone });
 
   if (!fs.existsSync(filePath)) return null;
   const stat = fs.statSync(filePath);
@@ -1836,10 +2250,17 @@ export async function syncOneSessionFile(
         totalCacheCreationTokens: existing.total_cache_creation_tokens,
         totalCacheReadTokens: existing.total_cache_read_tokens,
         contextWindowTokens: existing.context_window_tokens,
+        contextProseChars: existing.context_prose_chars,
+        contextToolResultChars: existing.context_tool_result_chars,
+        contextBaselineTokens: existing.context_baseline_tokens,
+        contextBaselineAt: existing.context_baseline_at,
+        contextBaselineSharedTokens: existing.context_baseline_shared_tokens,
         model: existing.model,
         startedAt: existing.started_at ?? undefined,
         endedAt: existing.ended_at ?? undefined,
         summary: existing.summary ?? undefined,
+        providerRateLimits: existing.provider_rate_limits,
+        providerRateLimitsAt: existing.provider_rate_limits_at ?? undefined,
       };
       // messageCountBefore is the count of messages BEFORE the trailing chunk's
       // first message (i.e. excluding the trailing chunk itself, which the tail
@@ -1852,17 +2273,11 @@ export async function syncOneSessionFile(
       prior.messageCountBefore = messagesBeforeTail;
 
       try {
-        const tailParsed = config.structure === 'project'
-          ? await parseClaudeSession(filePath, {
-              startByte: existing.chunk_boundary_offset!,
-              usageFromByte: existing.synced_bytes!,
-              prior,
-            })
-          : await parseCodexSession(filePath, {
-              startByte: existing.chunk_boundary_offset!,
-              usageFromByte: existing.synced_bytes!,
-              prior,
-            });
+        const tailParsed = await parseFile({
+          startByte: existing.chunk_boundary_offset!,
+          usageFromByte: existing.synced_bytes!,
+          prior,
+        });
         // Fall back to a full parse if a whitelisted tool_result in the tail
         // referenced a tool_use before the boundary (chunk content could differ),
         // or if the tail produced no messages at the boundary (offset stale).
@@ -1871,26 +2286,18 @@ export async function syncOneSessionFile(
           plan = buildTailChunkPlan(tailParsed, tailStartIndex, messagesBeforeTail);
           usedTail = true;
         } else {
-          parsed = config.structure === 'project'
-            ? await parseClaudeSession(filePath)
-            : await parseCodexSession(filePath);
+          parsed = await parseFile();
         }
       } catch {
         // Any tail-parse failure (unreadable offset, bad JSONL at boundary) →
         // full re-parse.
-        parsed = config.structure === 'project'
-          ? await parseClaudeSession(filePath)
-          : await parseCodexSession(filePath);
+        parsed = await parseFile();
       }
     } else {
-      parsed = config.structure === 'project'
-        ? await parseClaudeSession(filePath)
-        : await parseCodexSession(filePath);
+      parsed = await parseFile();
     }
   } else {
-    parsed = config.structure === 'project'
-      ? await parseClaudeSession(filePath)
-      : await parseCodexSession(filePath);
+    parsed = await parseFile();
   }
 
   const parseMs = Date.now() - parseStart;
@@ -1980,7 +2387,7 @@ export async function loadSessionProjectMap(): Promise<Map<string, string>> {
  * Sync sessions for all supported assistants.
  */
 export async function syncAllSessions(
-  options?: { force?: boolean }
+  options?: SessionSyncOptions
 ): Promise<SessionSyncResult> {
   const total: SessionSyncResult = {
     synced: 0,

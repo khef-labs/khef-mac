@@ -150,7 +150,7 @@ export const tools: Tool[] = [
   description:
     "Get the latest archived summary snapshot for a session — the same content shown under the 'Archived' tab on /sessions/:id/summaries (top, current snapshot). Returns the full snapshot content, snapshot metadata, and latest job run status. " +
     "When called with no args, resolves the calling session automatically (same resolution as get_nickname / get_current_session). " +
-    "Accepts: nickname (most-recent session with that nickname), id (session DB row ID or snapshot UUID), or session_uuid (file UUID from the JSONL filename).",
+    "Accepts: nickname (most-recent session with that nickname), id (a session ID or a snapshot UUID), or session_id (the session ID from the JSONL filename).",
   inputSchema: {
     type: "object",
     properties: {
@@ -160,11 +160,13 @@ export const tools: Tool[] = [
       },
       id: {
         type: "string",
-        description: "Session database row ID or snapshot UUID — the endpoint resolves both",
+        description:
+          "A session ID or a snapshot UUID — the endpoint resolves both. Distinct from session_id, which is only ever a session.",
       },
-      session_uuid: {
+      session_id: {
         type: "string",
-        description: "Original session file UUID (from the JSONL filename)",
+        description:
+          "Session ID (not always UUID-shaped — subagent transcripts use an agent-<hex> form)",
       },
     },
   },
@@ -226,21 +228,22 @@ export async function handleTool(
     }
 
     case "get_session_summary": {
-      const sessionUuid = args.session_uuid as string | undefined;
+      const sessionUuid = args.session_id as string | undefined;
       const sessionId = args.id as string | undefined;
       const nickname = args.nickname as string | undefined;
 
-      // Resolve to a DB row id. Tiers:
-      //   1. Explicit `id`  → use directly (endpoint accepts session DB id or snapshot UUID).
-      //   2. Explicit `session_uuid`  → look up synced session by file UUID, take .id.
-      //   3. Explicit `nickname`      → look up most-recent session by nickname, take .id.
+      // Resolve to a session id. Tiers:
+      //   1. Explicit `id`            → use directly (also accepts a snapshot UUID).
+      //   2. Explicit `session_id`    → look up the synced session, take .id. This is now an
+      //      existence check: the grace-period redirect it also used to depend on is gone.
+      //   3. Explicit `nickname`      → look up the most-recent session by nickname, take .id.
       //   4. None of the above        → resolve the calling session via resolveCurrentSession().
-      let dbId = sessionId;
+      let resolvedId = sessionId;
 
-      if (!dbId && sessionUuid) {
-        const session = await client.getSyncedSessionByUuid(sessionUuid);
+      if (!resolvedId && sessionUuid) {
+        const session = await client.getSyncedSession(sessionUuid);
         if (session?.session?.id) {
-          dbId = session.session.id;
+          resolvedId = session.session.id;
         } else {
           return {
             content: [{ type: "text", text: JSON.stringify({ error: `Session not found for UUID: ${sessionUuid}` }) }],
@@ -249,11 +252,11 @@ export async function handleTool(
         }
       }
 
-      if (!dbId && nickname) {
+      if (!resolvedId && nickname) {
         try {
           const result = await client.getSessionByNickname(nickname);
           if (result?.session?.id) {
-            dbId = result.session.id;
+            resolvedId = result.session.id;
           } else {
             return {
               content: [{ type: "text", text: JSON.stringify({ error: `No session found for nickname: ${nickname}` }) }],
@@ -268,18 +271,18 @@ export async function handleTool(
         }
       }
 
-      if (!dbId) {
+      if (!resolvedId) {
         // No explicit identifier — resolve the calling session.
         try {
           const { resolveCurrentSession } = await import("../lib/current-session.js");
           const resolved = await resolveCurrentSession(client);
           if (!resolved?.session?.id) {
             return {
-              content: [{ type: "text", text: JSON.stringify({ error: "Could not resolve the current session. Pass nickname, id, or session_uuid." }) }],
+              content: [{ type: "text", text: JSON.stringify({ error: "Could not resolve the current session. Pass nickname, id, or session_id." }) }],
               isError: true,
             };
           }
-          dbId = resolved.session.id;
+          resolvedId = resolved.session.id;
         } catch (err: any) {
           return {
             content: [{ type: "text", text: JSON.stringify({ error: `Could not resolve the current session: ${err?.message || err}` }) }],
@@ -290,14 +293,33 @@ export async function handleTool(
 
       const fmt = (args.format as string) || "text";
       try {
-        const result = await client.getSessionSummary(dbId!);
+        const result = await client.getSessionSummary(resolvedId!);
         return {
           content: [{ type: "text", text: fmt === "text" ? formatSessionSummary(result) : JSON.stringify(result, null, 2) }],
         };
       } catch (err: any) {
         if (err.message?.includes('404')) {
+          // No summary yet. Still emit the session identity block so callers
+          // (e.g. /summarize-session on the nickname path) can read the
+          // Session ID line and decide on a `full` run without a second lookup.
+          const session: Record<string, unknown> = { id: resolvedId };
+          if (nickname) session.nickname = nickname;
+          try {
+            const synced = await client.getSyncedSession(resolvedId!);
+            const s: any = synced?.session;
+            if (s) {
+              if (s.nickname) session.nickname = s.nickname;
+              const projectHandle = s.project?.handle ?? s.project_handle;
+              if (projectHandle) session.project_handle = projectHandle;
+              const assistantHandle = s.assistant?.handle ?? s.assistant_handle;
+              if (assistantHandle) session.assistant_handle = assistantHandle;
+            }
+          } catch {
+            // Identity enrichment is best-effort; the id alone is still useful.
+          }
+          const empty = { session, summary: null, snapshots: [], job: null };
           return {
-            content: [{ type: "text", text: JSON.stringify({ summary: null, job: null, message: "No summary found for this session" }) }],
+            content: [{ type: "text", text: fmt === "text" ? formatSessionSummary(empty) : JSON.stringify(empty, null, 2) }],
           };
         }
         throw err;

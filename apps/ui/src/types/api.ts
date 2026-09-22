@@ -135,6 +135,12 @@ export interface Memory {
   updated_at: string
   is_pinned?: boolean
   is_seeded?: boolean
+  /** True when this memory is auto-imported into Claude's CLAUDE.md chain. */
+  synced_claude?: boolean
+  /** True when this memory is auto-imported into Codex's AGENTS.md. */
+  synced_codex?: boolean
+  /** Full content length in characters. Compact responses ship only a short excerpt, so this is the only size signal a card has. */
+  content_length?: number
   tags?: Tag[]
   comments?: Comment[]
   score?: number
@@ -212,9 +218,11 @@ export interface Pagination {
 
 export interface SearchParams {
   q?: string
+  mode?: 'keyword' | 'semantic' | 'hybrid'
   project_id?: string
   type?: MemoryType
   tag?: string
+  externalUrl?: string
   handle?: string
   status?: string
   sort?: 'relevance' | 'updated_at' | 'created_at' | 'created_at_asc' | 'title'
@@ -229,6 +237,8 @@ export interface SearchParams {
   pinned?: boolean
   syncedClaude?: boolean
   syncedCodex?: boolean
+  /** Minimum content length in characters. Used to find condense candidates. */
+  minLength?: number
 }
 
 export interface SearchResponse {
@@ -540,7 +550,6 @@ export interface SessionSearchResult {
   score: number
   content: string
   nickname?: string
-  db_id?: string
 }
 
 export interface SessionSearchResponse {
@@ -550,7 +559,6 @@ export interface SessionSearchResponse {
 // Session keyword search types (PostgreSQL-based)
 export interface SessionKeywordSearchResult {
   id: string
-  session_id: string
   nickname: string | null
   assistant_handle: string
   project_id: string | null
@@ -577,7 +585,6 @@ export interface SessionChunk {
 
 export interface SessionDetail {
   id: string
-  session_id: string
   assistant: {
     handle: string
     name: string
@@ -603,10 +610,74 @@ export interface SessionDetail {
   total_input_tokens: number | null
   total_output_tokens: number | null
   context_window_tokens: number | null
+  /** Chars of summarizable content (text, thinking, tool-call inputs) since the last compaction. */
+  context_prose_chars: number | null
+  /** Chars of tool results since the last compaction. Never reach a session summary. */
+  context_tool_result_chars: number | null
+  /** First non-zero usage total after the last compaction: the window before any work. Null when not measured. */
+  context_baseline_tokens: number | null
+  context_baseline_at: string | null
+  /** Cache-read tokens on the baseline turn: the shared provider prefix. Null with the baseline. */
+  context_baseline_shared_tokens: number | null
   pid: number | null
   status: string | null
+  /** Present on the sessions list payload; drives the row summary marker. */
+  has_summary?: boolean
+  summary_updated_at?: string | null
   search_excerpt?: string
   resumable?: boolean
+}
+
+export type ContextBudgetRowKey = 'claude_md_chain' | 'rules' | 'knowledge' | 'glossary' | 'skills' | 'mcp_tools' | 'provider_prefix'
+
+export interface ContextBudgetRow {
+  key: ContextBudgetRowKey
+  label: string
+  chars: number
+  est_tokens: number
+  files: number
+  source: 'fs' | 'manifest' | 'measured'
+  status: 'ok' | 'partial' | 'unavailable'
+  error?: string
+  top_files?: ContextBudgetFile[]
+}
+
+export interface ContextBudgetFile {
+  path: string
+  chars: number
+  /** Handle of the khef memory this file was generated from, when it is one. */
+  memory_handle?: string
+  /** Resolved memory id. Absent when the handle no longer matches a memory. */
+  memory_id?: string
+  /** Memory title, shown in place of the raw path. */
+  memory_title?: string
+}
+
+export interface SessionContextBudget {
+  baseline: { tokens: number | null; measured_at: string | null }
+  estimates: ContextBudgetRow[]
+  estimated_tokens: number
+  residual_tokens: number | null
+  unavailable: string[]
+  manifest: { path: string; version: number; generated_at: string; sha256: string; tool_count: number; total_bytes: number } | null
+  roots: { project: string | null; user: string | null }
+}
+
+export interface SessionContextBudgetResponse {
+  session_id: string
+  budget: SessionContextBudget
+}
+
+export interface ProjectContextBudgetResponse {
+  project_id: string
+  budget: SessionContextBudget
+  baseline_stats: {
+    sessions_measured: number
+    latest_session_id: string | null
+    min: number | null
+    median: number | null
+    max: number | null
+  }
 }
 
 export interface SessionDetailResponse {
@@ -648,7 +719,6 @@ export interface SessionSyncResult {
 // Active session types
 export interface ActiveSession {
   id: string
-  session_id: string
   assistant: { id: string; handle: string; name: string }
   project: { id: string; handle: string; name: string } | null
   file_path: string
@@ -904,6 +974,8 @@ export interface StatsMemoryResponse {
 }
 
 export interface StatsUsageResponse {
+  assistant: 'claude-code' | 'codex-cli'
+  assistant_label: string
   total_sessions: number
   total_input_tokens: number
   total_output_tokens: number
@@ -911,8 +983,10 @@ export interface StatsUsageResponse {
   total_cache_read_tokens: number
   cache_hit_rate: number
   estimated_cost: number
-  by_model: { model: string; session_count: number; total_tokens: number }[]
-  by_project: { id: string | null; project: string; name: string; session_count: number; total_tokens: number; estimated_cost: number }[]
+  estimated_cost_complete: boolean
+  unpriced_models: StatsUnpricedUsageModel[]
+  by_model: { model: string; session_count: number; total_tokens: number; estimated_cost: number; priced: boolean }[]
+  by_project: { id: string | null; project: string; name: string; session_count: number; total_tokens: number; estimated_cost: number; estimated_cost_complete: boolean }[]
   weekly_usage: { week: string; input_tokens: number; output_tokens: number; cache_read_tokens: number }[]
   recent_sessions: {
     nickname: string | null
@@ -923,9 +997,56 @@ export interface StatsUsageResponse {
     total_input: number
     total_output: number
     context_window_tokens: number | null
+    /** Window size resolved by the API from the model family and observed usage. */
+    context_window_max: number | null
     started_at: string | null
     ended_at: string | null
   }[]
+}
+
+export interface StatsUsageTodayResponse {
+  assistant: 'claude-code' | 'codex-cli'
+  assistant_label: string
+  day: string
+  timezone: string
+  limit_usd: number
+  warn_percent: number
+  quota_warn_percent: number
+  spend_usd: number
+  percent: number
+  burn_rate_usd_per_hour: number
+  projected_usd: number
+  starts_at: string
+  resets_at: string
+  seconds_until_reset: number
+  by_model: {
+    model: string
+    spend_usd: number
+    input_tokens: number
+    output_tokens: number
+    cache_read_tokens: number
+    cache_creation_tokens: number
+  }[]
+  by_hour: { hour: number; spend_usd: number }[]
+  top_sessions: { nickname: string; project: string | null; spend_usd: number }[]
+  provider_quota: {
+    primary: { used_percent: number; window_minutes: number; resets_at: string }
+    secondary: { used_percent: number; window_minutes: number; resets_at: string } | null
+    plan_type: string | null
+    spend_control_reached: boolean | null
+    credits: { has_credits: boolean | null; unlimited: boolean | null; balance: string | null } | null
+    observed_at: string
+  } | null
+  unpriced_models: StatsUnpricedUsageModel[]
+  estimated_cost_complete: boolean
+}
+
+export interface StatsUnpricedUsageModel {
+  model: string
+  input_tokens: number
+  output_tokens: number
+  cache_read_tokens: number
+  cache_creation_tokens: number
 }
 
 export interface StatsSystemResponse {
@@ -1423,13 +1544,12 @@ export interface KdagJob {
   project_name: string | null
   definition_key: string | null
   definition_name: string | null
-  notify_live_session_id?: string | null
+  notify_session_id?: string | null
   notify_os_banner?: boolean
-  /** For session-scoped jobs (e.g. session_summary): the covered session's DB
-   *  row id (for linking to /sessions/:id), file UUID, and nickname. Null on
-   *  jobs with no session transcript input. */
-  session_db_id?: string | null
-  session_file_uuid?: string | null
+  /** For session-scoped jobs (e.g. session_summary): the covered session's id
+   *  (for linking to /sessions/:id) and nickname. Null on jobs with no session
+   *  transcript input. */
+  session_id?: string | null
   session_nickname?: string | null
   latest_run: KdagJobRun | null
   created_at: string
@@ -1806,7 +1926,6 @@ export interface SessionSummaryTrashResponse {
 export interface SessionSummaryResponse {
   session: {
     id: string
-    session_id: string
     nickname: string | null
     project_handle: string | null
     project_name: string | null
@@ -1818,7 +1937,6 @@ export interface SessionSummaryResponse {
     normalized_name: string
     current_session_id: string | null
     members: Array<{
-      session_db_id: string
       session_id: string
       nickname: string | null
       status: string | null
@@ -1841,11 +1959,49 @@ export interface SessionSummaryResponse {
   // Batch projection for the summarize controls — estimated LLM calls each
   // mode would run (map_reduce batches; 1 = single-pass). total = a full
   // summarize; new = a Catch up over content past the current summary
-  // (equals total when no summary). Estimate only (run-time split varies ±1).
+  // (equals total when no summary).
+  //
+  // ESTIMATE ONLY, and it understates. It divides chars by chunk_size, but the
+  // real run uses splitIntoBatches (greedy packing on \n\n that never splits a
+  // segment), so actual batches >= this. The shortfall accumulates across
+  // segments, so the drift is NOT bounded at ±1 — it grows with segment count.
+  // It also omits the metadata header and the synthesis call.
+  //
+  // The UI prefers the exact count from planSessionSummary() and falls back to
+  // this only while the plan is in flight or if it fails.
   batches?: {
     total: number
     new: number
   }
+}
+
+/**
+ * Exact projection of what a session-summary job would run, from
+ * POST /api/kdag/job/plan. Unlike SessionSummaryResponse.batches, this executes
+ * the real splitIntoBatches over the assembled transcript, so batch_count and
+ * llm_calls match what the job will actually do. The transcript itself is never
+ * sent to the browser — only these sizes.
+ */
+export interface KdagJobPlan {
+  job_type: string
+  definition_key: string | null
+  mode: 'full' | 'incremental' | 'consolidate' | null
+  session: { id: string; nickname: string | null } | null
+  existing_summary: boolean
+  input_chunks: { offset: number; count: number; total: number } | null
+  consolidate_sources: { snapshots: number; compactions: number; explicit: boolean } | null
+  inputs: Array<{ type: string; chars: number }>
+  transcript_chars: number
+  map_reduce: {
+    step_key: string
+    threshold: number
+    chunk_size: number
+    below_threshold: boolean
+    /** Exact map batches — real greedy split, not ceil(chars / chunk_size). */
+    batch_count: number
+    /** batch_count + 1 for synthesis, or 1 when below threshold. */
+    llm_calls: number
+  } | null
 }
 
 // ============ kvec (Vector Collections) ============
@@ -2409,7 +2565,6 @@ export interface SessionCompaction {
   kind: 'continuation' | 'context_compaction'
   content: string
   created_at: string
-  source_session_db_id?: string
   source_session_id?: string
   source_session_nickname?: string | null
   /**

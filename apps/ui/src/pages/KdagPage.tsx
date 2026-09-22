@@ -71,7 +71,7 @@ export function KdagPage() {
     try {
       const [jobsData, defsData] = await Promise.all([
         listKdagJobs({ status: statusFilter !== 'all' ? statusFilter : undefined, limit: 8 }),
-        listJobDefinitions({ sort: defSort.field, order: defSort.direction }),
+        listJobDefinitions({ sort: defSort.field, order: defSort.direction, limit: 500 }),
       ])
       setRecentJobs(jobsData.jobs)
       const counts = jobsData.status_counts ?? {}

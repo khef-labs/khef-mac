@@ -4,6 +4,7 @@ import { getClient, query } from '../db/client';
 import { Memory, Comment, MemorySearchParams, SearchMode, CompactMemory, TagRef } from '../types';
 import { resolveProject } from './projects';
 import { generateExcerpt } from '../utils/excerpt';
+import { SYNC_FLAGS_SELECT } from '../utils/sync-eligibility';
 import { isUuid, isPartialUuid, resolvePartialMemoryId } from '../utils/uuid';
 import {
   checkGoogleStatus,
@@ -18,6 +19,34 @@ import {
 } from '../services/google';
 import { getCurrentSnapshot } from '../services/snapshots';
 import { buildCaseBoostPattern, normalizeWebsearchQuery } from '../utils/search-query';
+import {
+  hybridMemorySearch,
+  shouldShortCircuitForIdentifier,
+  exactIdentifierSearchMeta,
+  SemanticModeUnavailableError,
+  CANDIDATE_DEPTH,
+  type ExecutedMode,
+  type SearchMeta,
+} from '../services/hybrid-memory-search';
+import { getMemoriesCollection } from '../services/kvec-service';
+import {
+  caseBoostExpr as buildCaseBoostExpr,
+  titlePrefixBonusExpr,
+  titlePrefixToken,
+  matchSourceUnions,
+  countSourceUnions,
+  identifierMatchUnion,
+  identifierCountUnion,
+  identifierTierExpr,
+  identifierBonusExpr,
+  authorityModifierExpr,
+  normalizeIdentifier,
+  isUuidLike,
+  buildFallbackPlan,
+  outerFilterConditions,
+  shouldExpandSparseStrictQuery,
+  FALLBACK_RANK_FACTOR,
+} from '../utils/memory-search-sql';
 import { getHiddenProjectHandles } from '../utils/hidden-projects';
 
 function computeContentHash(content: string): string {
@@ -98,13 +127,14 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
   });
   // Global memory search - supports cross-project search
   fastify.get('/', async (request, reply) => {
-    const { type, tag, status, q, search_mode, sort, order, limit, offset, project_id, project_name, project_handle, compact, created_after, created_before, tz } = request.query as (GlobalMemorySearchParams & { handle?: string; name?: string }) & { q?: string };
+    const { type, tag, status, q, search_mode, sort, order, limit, offset, project_id, project_name, project_handle, compact, created_after, created_before, tz, external_url } = request.query as (GlobalMemorySearchParams & { handle?: string; name?: string }) & { q?: string };
     const includeHidden = (request.query as { includeHidden?: string }).includeHidden;
     // Default to UTC if no timezone provided
     const timezone = tz || 'UTC';
     const rq = request.query as any;
     const filterHandle: string | undefined = rq.handle;
     const filterName: string | undefined = rq.name;
+    const externalUrlFilter = external_url?.trim() || undefined;
     const pinnedFilter: string | undefined = rq.pinned;
 
     // id_prefix: resolve memories by a leading slice of their UUID. Agents often
@@ -124,7 +154,52 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
     }
     const syncedClaudeFilter: string | undefined = rq.synced_claude;
     const syncedCodexFilter: string | undefined = rq.synced_codex;
+    // Minimum content length, for finding memories big enough to be worth
+    // condensing. Non-numeric or non-positive values are ignored rather than
+    // erroring, matching how the other optional filters behave.
+    const minLengthRaw = Number(rq.min_length);
+    const minLength: number | null =
+      Number.isFinite(minLengthRaw) && minLengthRaw > 0 ? Math.floor(minLengthRaw) : null;
     const mode: SearchMode = search_mode || 'all';
+
+    // Retrieval strategy. Orthogonal to search_mode, which selects which FIELDS
+    // the lexical strategy searches:
+    //   mode        -> keyword | semantic | hybrid   (how we retrieve)
+    //   search_mode -> all | content | tags          (what lexical looks at)
+    // Omitting mode stays keyword, so existing callers are unaffected.
+    const retrievalRaw: string | undefined = rq.mode;
+    let retrievalMode: ExecutedMode = 'keyword';
+    if (retrievalRaw !== undefined) {
+      if (!['keyword', 'semantic', 'hybrid'].includes(retrievalRaw)) {
+        return reply.code(400).send({
+          error: "mode must be one of 'keyword', 'semantic', 'hybrid'",
+        });
+      }
+      retrievalMode = retrievalRaw as ExecutedMode;
+    }
+    const wantsSemantic = retrievalMode === 'semantic' || retrievalMode === 'hybrid';
+
+    if (wantsSemantic) {
+      // Each of these would silently return something other than what was
+      // asked for, which is worse than refusing.
+      if (!q || !q.trim()) {
+        return reply.code(400).send({ error: `q is required for mode '${retrievalMode}'` });
+      }
+      if (mode === 'tags') {
+        // Semantic retrieval searches content embeddings, not tag names, so
+        // this combination would quietly execute keyword-only.
+        return reply.code(400).send({
+          error: `search_mode 'tags' cannot be combined with mode '${retrievalMode}'`,
+        });
+      }
+      if (sort && sort !== 'relevance') {
+        // Fused results have no meaningful non-relevance order; honoring the
+        // sort would discard the retrieval the caller asked for.
+        return reply.code(400).send({
+          error: `sort '${sort}' cannot be combined with mode '${retrievalMode}'`,
+        });
+      }
+    }
 
     // Parse pagination parameters
     const limitNum = parseInt(limit || '20', 10);
@@ -185,6 +260,18 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
 
     let sql: string;
     const params: any[] = [];
+    // The lexical LIMIT/OFFSET. Fused modes need the full candidate window at
+    // offset 0; keyword mode — and an exact-identifier request, which serves
+    // the keyword result set unchanged — needs the requested page. The exact
+    // decision is not known until the preflight runs, so these are mutable and
+    // the SQL reads them lazily through a placeholder parameter.
+    let lexicalLimit = wantsSemantic ? CANDIDATE_DEPTH : limitNum;
+    let lexicalOffset = wantsSemantic ? 0 : offsetNum;
+    /** Position of the LIMIT/OFFSET pair in `params`, filled in at run time. */
+    let lexicalPageParamIndex = -1;
+    // Set inside the search branch; consumed by the zero-result fallback below.
+    let fallbackFilterClause: string | null = null;
+    let fallbackFilterParams: any[] = [];
 
     // If search query is provided, use full-text search
     if (q && q.trim()) {
@@ -288,8 +375,34 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
       if (syncedClaudeFilter === 'true') {
         searchConditions.push(`m.memory_type_id IN (SELECT id FROM memory_types WHERE name IN ('assistant-rule', 'commands', 'context', 'pattern')) AND NOT EXISTS (SELECT 1 FROM memory_metadata mm_cl JOIN metadata md_cl ON mm_cl.metadata_id = md_cl.id WHERE mm_cl.memory_id = m.id AND md_cl.field = 'sync_to_claude' AND mm_cl.value = 'false')`);
       }
+      if (minLength !== null) {
+        searchConditions.push(`LENGTH(m.content) >= ${minLength}`);
+      }
+      // id_prefix narrows to memories whose UUID starts with the given hex
+      // slice. It was previously honored only on the non-search branch, so
+      // passing q together with id_prefix silently ignored the prefix. Applying
+      // it here puts it in the shared filter snapshot, which reaches the strict
+      // match branches and the zero-result fallback. The zero-row recount below
+      // reuses that same snapshot, and the non-search count mirrors it
+      // separately.
+      //
+      // It is a FILTER, not an identifier tier: 4+ hex characters can match
+      // several memories, so it narrows candidates rather than resolving one.
+      if (idPrefix) {
+        // paramIndex is tracked separately from params.length here; the search
+        // text is placed at paramIndex below, so this must advance it too.
+        searchConditions.push(`m.id::text LIKE $${paramIndex}`);
+        params.push(idPrefix + '%');
+        paramIndex++;
+      }
 
       const searchWhereClause = searchConditions.length > 0 ? searchConditions.join(' AND ') + ' AND ' : '';
+      // Snapshot scope/filter state for the zero-result fallback. Re-resolving
+      // filters there previously dropped hidden-project exclusion, date bounds,
+      // pinned, sync flags, min_length, and knowledge-family expansion, so a
+      // fallback could return rows the strict pass had filtered out.
+      fallbackFilterClause = searchWhereClause;
+      fallbackFilterParams = params.slice();
 
       // Push q parameter (used for tsquery and tag LIKE)
       params.push(searchText);
@@ -307,61 +420,55 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
         params.push(casePattern);
         caseBoostParamIndex = params.length;
       }
-      const caseBoostExpr = caseBoostParamIndex
-        ? `* CASE WHEN (coalesce(m.title,'') ~ $${caseBoostParamIndex}
-                       OR m.content ~ $${caseBoostParamIndex}
-                       OR coalesce(m.handle,'') ~ $${caseBoostParamIndex})
-                  THEN 1.3 ELSE 1.0 END`
-        : '';
+      const caseBoostExpr = buildCaseBoostExpr(caseBoostParamIndex);
 
       // Title starts-with bonus: when the first alphanumeric token of the query
       // (>= 3 chars) matches the start of a memory's title, add a flat boost.
       // Handles common "Decision: X" / "Bug: Y" prefixed titles that otherwise
       // lose to content-dense matches under ts_rank_cd.
-      const firstToken = (searchText.match(/[A-Za-z0-9]+/)?.[0] ?? '').toLowerCase();
+      const firstToken = titlePrefixToken(searchText);
       let titlePrefixParamIndex: number | null = null;
-      if (firstToken.length >= 3) {
+      if (firstToken) {
         params.push(firstToken + '%');
         titlePrefixParamIndex = params.length;
       }
-      const titleBonusExpr = titlePrefixParamIndex
-        ? `+ CASE WHEN LOWER(coalesce(m.title,'')) LIKE $${titlePrefixParamIndex} THEN 0.3 ELSE 0 END`
+      const titleBonusExpr = titlePrefixBonusExpr(titlePrefixParamIndex);
+
+      // Identifier retrieval: a normalized handle (and a UUID, when the query
+      // looks like one) is a deterministic lookup, ordered ahead of relevance.
+      // tags-only mode searches tag names, not identifiers. Leaving the tier
+      // and bonus active there let a coincidental handle overlap reorder a
+      // tag search whose identifier branch is deliberately excluded.
+      // Parameters are pushed ONLY when referenced: an unused placeholder makes
+      // Postgres fail with "could not determine data type of parameter".
+      const identifiersApply = mode !== 'tags';
+      let normalizedParam = '';
+      let uuidParam: string | null = null;
+      if (identifiersApply) {
+        params.push(normalizeIdentifier(q));
+        normalizedParam = `$${params.length}`;
+        if (isUuidLike(q)) {
+          params.push(String(q).trim());
+          uuidParam = `$${params.length}`;
+        }
+      }
+      const tierExpr = identifiersApply
+        ? identifierTierExpr({ normalizedParam, uuidParam })
+        : String(0);
+      const identifierBonus = identifiersApply
+        ? identifierBonusExpr({ normalizedParam, uuidParam })
         : '';
 
-      // Build matching_memories CTE based on search mode
-      const cteUnions: string[] = [];
-
+      // Match sources come from the shared builder so both search routes stay
+      // in lockstep — see utils/memory-search-sql.ts.
+      const cteUnions = matchSourceUnions({
+        whereClause: searchWhereClause,
+        searchQuery,
+        tagPattern: tagSearchPattern,
+        mode,
+      });
       if (mode === 'all' || mode === 'content') {
-        // Matches in memories.title (heavier weight)
-        cteUnions.push(`
-          SELECT DISTINCT m.id, ts_rank_cd(to_tsvector('english', coalesce(m.title,'')), ${searchQuery}) * 3.0 AS rank
-          FROM memories m
-          WHERE ${searchWhereClause} to_tsvector('english', coalesce(m.title,'')) @@ ${searchQuery}
-        `);
-        // Matches in memories.content
-        cteUnions.push(`
-          SELECT DISTINCT m.id, ts_rank_cd(m.content_tsv, ${searchQuery}) * 1.0 AS rank
-          FROM memories m
-          WHERE ${searchWhereClause} m.content_tsv @@ ${searchQuery}
-        `);
-        // Matches in memory_chunks.content (slightly lower)
-        cteUnions.push(`
-          SELECT DISTINCT mc.memory_id AS id, ts_rank_cd(mc.content_tsv, ${searchQuery}) * 0.8 AS rank
-          FROM memory_chunks mc
-          INNER JOIN memories m ON mc.memory_id = m.id
-          WHERE ${searchWhereClause} mc.content_tsv @@ ${searchQuery}
-        `);
-      }
-
-      if (mode === 'all' || mode === 'tags') {
-        // Matches in tag names (case-insensitive partial match)
-        cteUnions.push(`
-          SELECT DISTINCT m.id, 0.05 AS rank
-          FROM memories m
-          INNER JOIN memory_tags mta ON m.id = mta.memory_id
-          INNER JOIN tags t ON mta.tag_id = t.id
-          WHERE ${searchWhereClause}LOWER(t.name) LIKE '%' || LOWER(${tagSearchPattern}) || '%'
-        `);
+        cteUnions.push(identifierMatchUnion({ whereClause: searchWhereClause, normalizedParam, uuidParam }));
       }
 
       sql = `
@@ -377,10 +484,12 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
           mts.status_value as status,
           p.handle as project_handle,
           p.display_name as project_name,
-          (MAX(mm.rank) ${caseBoostExpr} ${titleBonusExpr}) AS search_rank,
+          ((MAX(mm.rank) ${caseBoostExpr} ${titleBonusExpr} ${identifierBonus}) * ${authorityModifierExpr()}) AS search_rank,
+          ${tierExpr} AS identifier_tier,
           COUNT(*) OVER() AS total_count,
           (SELECT mm_p.value FROM memory_metadata mm_p JOIN metadata md_p ON mm_p.metadata_id = md_p.id WHERE mm_p.memory_id = m.id AND md_p.field = 'is-pinned') AS is_pinned_raw,
-          EXISTS(SELECT 1 FROM memory_metadata mm_s JOIN metadata md_s ON mm_s.metadata_id = md_s.id WHERE mm_s.memory_id = m.id AND md_s.field = 'seed-path') AS is_seeded_raw
+          EXISTS(SELECT 1 FROM memory_metadata mm_s JOIN metadata md_s ON mm_s.metadata_id = md_s.id WHERE mm_s.memory_id = m.id AND md_s.field = 'seed-path') AS is_seeded_raw,
+          ${SYNC_FLAGS_SELECT}
         FROM memories m
         INNER JOIN matching_memories mm ON m.id = mm.id
         INNER JOIN memory_types mt ON m.memory_type_id = mt.id
@@ -389,30 +498,20 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
         LEFT JOIN memory_type_statuses mts ON m.status_id = mts.id
       `;
 
-      // Add tag filter if present
-      if (tag) {
-        sql += `
-          INNER JOIN memory_tags mta ON m.id = mta.memory_id
-          INNER JOIN tags t ON mta.tag_id = t.id
-          WHERE t.name = $${params.length + 1}
-        `;
-        params.push(tag);
-      }
-
-      // Add handle/title filters if present
-      if (!tag) {
-        const extras: string[] = [];
-        if (filterHandle) {
-          extras.push(`m.handle = $${params.length + 1}`);
-          params.push(filterHandle);
-        }
-        if (filterName) {
-          extras.push(`m.title = $${params.length + 1}`);
-          params.push(filterName);
-        }
-        if (extras.length) {
-          sql += (/\n\s*WHERE\s/i.test(sql) ? ' AND ' : ' WHERE ') + extras.join(' AND ');
-        }
+      // tag / handle / name, via the same helper the fallback and recount use.
+      //
+      // These were appended as raw SQL with the join target chosen by testing
+      // the query text for /\n\s*WHERE\s/. That regex matches the WHERE inside
+      // the ranking CTE, so ` AND m.handle = $n` was appended to an outer SELECT
+      // that has no WHERE of its own — and the filter was silently dropped. A
+      // handle filter combined with q returned the entire unfiltered result set.
+      const searchOuter = outerFilterConditions(
+        { tag, handle: filterHandle, name: filterName, externalUrl: externalUrlFilter },
+        params.length + 1,
+      );
+      if (searchOuter.conditions.length > 0) {
+        sql += ` WHERE ${searchOuter.conditions.join(' AND ')}`;
+        params.push(...searchOuter.params);
       }
 
       sql += `
@@ -420,7 +519,7 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
                  m.status_updated_at, m.created_at, m.updated_at, mt.name, mt_parent.name, mt_parent.id, mts.status_value,
                  p.handle, p.display_name
         ${sortKey === 'relevance'
-          ? `ORDER BY search_rank DESC, m.updated_at DESC, m.id ASC`
+          ? `ORDER BY identifier_tier DESC, search_rank DESC, m.updated_at DESC, m.id ASC`
           : sortKey === 'updated_at'
             ? `ORDER BY m.updated_at ${orderKey.toUpperCase()}, m.id ASC`
             : sortKey === 'created_at'
@@ -428,7 +527,15 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
               : `ORDER BY m.title ${orderKey.toUpperCase()}, m.id ASC`}
         LIMIT $${params.length + 1} OFFSET $${params.length + 2}
       `;
-      params.push(limitNum, offsetNum);
+      // Hybrid and semantic modes fuse a fixed candidate window from both
+      // sources, so the lexical leg must fetch that window rather than one
+      // page. Fetching offset+limit here would let a dual-source candidate
+      // first seen on a later page outrank results already shown on an
+      // earlier one.
+      // Values are filled in at execution time, after the exact-identifier
+      // decision is known — see runLexicalPass.
+      params.push(null, null);
+      lexicalPageParamIndex = params.length - 2;
     } else {
       // No search - use regular query with pagination
       const conditions: string[] = [];
@@ -466,6 +573,16 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
       if (idPrefix) {
         conditions.push(`m.id::text LIKE $${params.length + 1}`);
         params.push(idPrefix + '%');
+      }
+      if (externalUrlFilter) {
+        conditions.push(`EXISTS (
+          SELECT 1 FROM memory_metadata mm_url
+          INNER JOIN metadata md_url ON mm_url.metadata_id = md_url.id
+          WHERE mm_url.memory_id = m.id
+            AND md_url.field = 'external-source-url'
+            AND mm_url.value = $${params.length + 1}
+        )`);
+        params.push(externalUrlFilter);
       }
 
       // Convert type name to memory_type_id for filtering
@@ -541,6 +658,9 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
       if (syncedClaudeFilter === 'true') {
         conditions.push(`m.memory_type_id IN (SELECT id FROM memory_types WHERE name IN ('assistant-rule', 'commands', 'context', 'pattern')) AND NOT EXISTS (SELECT 1 FROM memory_metadata mm_cl JOIN metadata md_cl ON mm_cl.metadata_id = md_cl.id WHERE mm_cl.memory_id = m.id AND md_cl.field = 'sync_to_claude' AND mm_cl.value = 'false')`);
       }
+      if (minLength !== null) {
+        conditions.push(`LENGTH(m.content) >= ${minLength}`);
+      }
 
       const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
@@ -559,7 +679,8 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
                p.handle as project_handle, p.display_name as project_name,
                t.cnt::text AS total_count,
                (SELECT mm_p.value FROM memory_metadata mm_p JOIN metadata md_p ON mm_p.metadata_id = md_p.id WHERE mm_p.memory_id = m.id AND md_p.field = 'is-pinned') AS is_pinned_raw,
-          EXISTS(SELECT 1 FROM memory_metadata mm_s JOIN metadata md_s ON mm_s.metadata_id = md_s.id WHERE mm_s.memory_id = m.id AND md_s.field = 'seed-path') AS is_seeded_raw
+          EXISTS(SELECT 1 FROM memory_metadata mm_s JOIN metadata md_s ON mm_s.metadata_id = md_s.id WHERE mm_s.memory_id = m.id AND md_s.field = 'seed-path') AS is_seeded_raw,
+          ${SYNC_FLAGS_SELECT}
         FROM memories m
         INNER JOIN memory_types mt ON m.memory_type_id = mt.id
         LEFT JOIN memory_types mt_parent ON mt.parent_id = mt_parent.id
@@ -579,107 +700,79 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
       params.push(limitNum, offsetNum);
     }
 
-    let results = await query<Memory & { total_count: string; project_handle: string; project_name: string; type: string; parent_type?: string; parent_type_id?: string; status: string; search_rank?: number; is_pinned_raw?: string; is_seeded_raw?: boolean }>(sql, params);
+    type LexicalRow = Memory & { total_count: string; project_handle: string; project_name: string; type: string; parent_type?: string; parent_type_id?: string; status: string; search_rank?: number; is_pinned_raw?: string; is_seeded_raw?: boolean; synced_claude_raw?: boolean; synced_codex_raw?: boolean; content_length_raw?: number; identifier_tier?: number };
 
+    let results: LexicalRow[] = [];
     let totalCount = 0;
+
+    /**
+     * Execute the lexical pass: strict query, zero-result recount, and fallback.
+     *
+     * Deferred into a function so hybrid/semantic retrieval controls WHEN it
+     * runs. Executing it inline made two claims false at once: hybrid latency
+     * was lexical + semantic instead of max(lexical, semantic), and mode=semantic
+     * ran a full keyword search the service reported it had not run.
+     */
+    const runLexicalPass = async (): Promise<void> => {
+      if (lexicalPageParamIndex >= 0) {
+        params[lexicalPageParamIndex] = lexicalLimit;
+        params[lexicalPageParamIndex + 1] = lexicalOffset;
+      }
+      results = await query<LexicalRow>(sql, params);
     if (results.length > 0) {
       totalCount = parseInt(results[0].total_count, 10);
     } else if (q && q.trim()) {
-      // Count for search query when no results
+      // Count for search query when no results.
+      //
+      // This recount decides whether the zero-result fallback runs, so it MUST
+      // apply the same eligibility as the strict pass. It previously rebuilt its
+      // own condition list and omitted pinned, sync flags, min_length, tag,
+      // handle, and name — so a strict match that the filters excluded still
+      // made the count non-zero, which both reported a count with no rows and
+      // suppressed a fallback that would have found an eligible memory.
+      //
+      // Reusing the snapshot captured for the fallback removes the second
+      // reconstruction entirely: by construction it carries every strict filter.
       const searchText = normalizeWebsearchQuery(q);
-      const countConditions: string[] = [];
-      const countParams: any[] = [];
-      let countParamIndex = 1;
-
-      if (resolvedProjectIds && resolvedProjectIds.length > 0) {
-        countConditions.push(`m.project_id = ANY($${countParamIndex})`);
-        countParams.push(resolvedProjectIds);
-        countParamIndex++;
+      const countParams: any[] = fallbackFilterParams.slice();
+      let countWhereBase = fallbackFilterClause ?? '';
+      // tag / handle / name live outside the strict CTE, so fold them in here
+      // the same way the fallback plan does.
+      const countOuter = outerFilterConditions(
+        { tag, handle: filterHandle, name: filterName, externalUrl: externalUrlFilter },
+        countParams.length + 1,
+      );
+      if (countOuter.conditions.length > 0) {
+        countWhereBase = `${countWhereBase}${countOuter.conditions.join(' AND ')} AND `;
+        countParams.push(...countOuter.params);
       }
-
-      if (hiddenProjectIds.length > 0) {
-        countConditions.push(`m.project_id <> ALL($${countParamIndex})`);
-        countParams.push(hiddenProjectIds);
-        countParamIndex++;
-      }
-
-      let countMemoryTypeId: string | undefined;
-      if (type) {
-        const typeResult = await query<{ id: string; is_parent_type: boolean }>(
-          'SELECT id, is_parent_type FROM memory_types WHERE name = $1',
-          [type]
-        );
-        if (typeResult.length > 0) {
-          countMemoryTypeId = typeResult[0].id;
-          if (typeResult[0].is_parent_type) {
-            const familyResult = await query<{ id: string }>(
-              'SELECT id FROM memory_types WHERE id = $1 OR parent_id = $1',
-              [countMemoryTypeId]
-            );
-            const familyIds = familyResult.map(r => r.id);
-            countConditions.push(`m.memory_type_id = ANY($${countParamIndex})`);
-            countParams.push(familyIds);
-            countParamIndex++;
-          } else {
-            countConditions.push(`m.memory_type_id = $${countParamIndex}`);
-            countParams.push(countMemoryTypeId);
-            countParamIndex++;
-          }
-        }
-      }
-
-      if (status && countMemoryTypeId) {
-        const statusResult = await query<{ id: string }>(
-          'SELECT id FROM memory_type_statuses WHERE status_value = $1 AND memory_type_id = $2',
-          [status, countMemoryTypeId]
-        );
-        if (statusResult.length > 0) {
-          countConditions.push(`m.status_id = $${countParamIndex}`);
-          countParams.push(statusResult[0].id);
-          countParamIndex++;
-        }
-      }
-
-      // Date filtering for count (convert UTC to user's timezone for comparison)
-      if (created_after) {
-        countConditions.push(`(m.created_at AT TIME ZONE $${countParamIndex})::date >= $${countParamIndex + 1}::date`);
-        countParams.push(timezone, created_after);
-        countParamIndex += 2;
-      }
-      if (created_before) {
-        countConditions.push(`(m.created_at AT TIME ZONE $${countParamIndex})::date <= $${countParamIndex + 1}::date`);
-        countParams.push(timezone, created_before);
-        countParamIndex += 2;
-      }
-
+      const countParamIndex = countParams.length + 1;
       countParams.push(searchText);
-      const countWhereClause = countConditions.length > 0 ? countConditions.join(' AND ') + ' AND ' : '';
+      const countWhereClause = countWhereBase;
 
-      // Build count unions based on mode
-      const countUnions: string[] = [];
-
+      // Count sources come from the same shared builder as the result query, so
+      // total_count can never drift from the rows actually returned.
+      const countUnions = countSourceUnions({
+        whereClause: countWhereClause,
+        searchQuery: `websearch_to_tsquery('english', $${countParamIndex})`,
+        tagPattern: `$${countParamIndex}`,
+        mode,
+      });
+      // The count must see identifier matches too, or a handle-only hit is
+      // returned by the result query and missing from total_count.
       if (mode === 'all' || mode === 'content') {
-        countUnions.push(`
-          SELECT m.id as memory_id
-          FROM memories m
-          WHERE ${countWhereClause}m.content_tsv @@ websearch_to_tsquery('english', $${countParamIndex})
-        `);
-        countUnions.push(`
-          SELECT mc.memory_id
-          FROM memory_chunks mc
-          INNER JOIN memories m ON mc.memory_id = m.id
-          WHERE ${countWhereClause}mc.content_tsv @@ websearch_to_tsquery('english', $${countParamIndex})
-        `);
-      }
-
-      if (mode === 'all' || mode === 'tags') {
-        countUnions.push(`
-          SELECT m.id as memory_id
-          FROM memories m
-          INNER JOIN memory_tags mta ON m.id = mta.memory_id
-          INNER JOIN tags t ON mta.tag_id = t.id
-          WHERE ${countWhereClause}LOWER(t.name) LIKE '%' || LOWER($${countParamIndex}) || '%'
-        `);
+        countParams.push(normalizeIdentifier(q));
+        const countNormalizedParam = `$${countParams.length}`;
+        let countUuidParam: string | null = null;
+        if (isUuidLike(q)) {
+          countParams.push(String(q).trim());
+          countUuidParam = `$${countParams.length}`;
+        }
+        countUnions.push(identifierCountUnion({
+          whereClause: countWhereClause,
+          normalizedParam: countNormalizedParam,
+          uuidParam: countUuidParam,
+        }));
       }
 
       const countSql = `
@@ -690,87 +783,58 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
 
       const countResult = await query<{ cnt: string }>(countSql, countParams);
       totalCount = countResult.length > 0 ? parseInt(countResult[0].cnt, 10) : 0;
-      // If no strict results, attempt fallback: any-of top terms with prefix match
-      if (totalCount === 0) {
-        const tokens = String(q)
-          .split(/\s+/)
-          .map(t => t.toLowerCase().replace(/[^a-z0-9]+/g, ''))
-          .filter(t => t.length >= 3)
-          .slice(0, 5);
-        if (tokens.length > 0) {
-          // Rebuild fallback query
-          const fbParams: any[] = [];
-          const searchConditions: string[] = [];
-          let paramIndex = 1;
-          if (resolvedProjectIds && resolvedProjectIds.length > 0) { searchConditions.push(`m.project_id = ANY($${paramIndex})`); fbParams.push(resolvedProjectIds); paramIndex++; }
-
-          let memoryTypeIdFb: string | undefined;
-          if (type) {
-            const typeResult = await query<{ id: string }>('SELECT id FROM memory_types WHERE name = $1', [type]);
-            if (typeResult.length === 0) { return reply.code(400).send({ error: `Invalid memory type: ${type}` }); }
-            memoryTypeIdFb = typeResult[0].id;
-            searchConditions.push(`m.memory_type_id = $${paramIndex}`);
-            fbParams.push(memoryTypeIdFb);
-            paramIndex++;
+    }
+    if (q && q.trim()) {
+      // If no strict results, or exactly one natural-language strict result,
+      // expand with prefix matches. In the sparse case the strict branches are
+      // INCLUDED in the same SQL universe; replacing them would lose the hit.
+      // tags-only mode has no fallback: the fallback matches title/content/chunk
+      // text, and in tags mode those branches are excluded, leaving a query with
+      // no branches at all. Postgres then rejects the unreferenced parameter
+      // with "could not determine data type of parameter".
+      let expandSparse = sortKey === 'relevance' && shouldExpandSparseStrictQuery(String(q), totalCount);
+      if (expandSparse && fallbackFilterClause !== null) {
+        const exactParams = fallbackFilterParams.slice();
+        let exactClause = fallbackFilterClause;
+        const outer = outerFilterConditions(
+          { tag, handle: filterHandle, name: filterName, externalUrl: externalUrlFilter }, exactParams.length + 1,
+        );
+        if (outer.conditions.length > 0) {
+          exactClause += `${outer.conditions.join(' AND ')} AND `;
+          exactParams.push(...outer.params);
+        }
+        // Exact handles/UUIDs are lookups, not free-text searches. Their
+        // existing count and pagination contract must not expand.
+        expandSparse = !(await shouldShortCircuitForIdentifier({
+          q: String(q), filterClause: exactClause, filterParams: exactParams,
+        }));
+      }
+      if ((totalCount === 0 || expandSparse) && mode !== 'tags' && fallbackFilterClause !== null) {
+        const plan = buildFallbackPlan({
+          q: String(q),
+          mode,
+          filterClause: fallbackFilterClause,
+          filterParams: fallbackFilterParams,
+          outerFilters: { tag, handle: filterHandle, name: filterName, externalUrl: externalUrlFilter },
+          includeStrict: expandSparse,
+        });
+        if (plan.tokens.length > 0) {
+          const fbParams: any[] = plan.params.slice();
+          const fbCtes = plan.ctes;
+          const titleBonusFbExpr = plan.titleBonusExpr;
+          let strictTierExpr = '0';
+          if (expandSparse) {
+            let strictId = results[0]?.id;
+            if (!strictId && lexicalPageParamIndex >= 0) {
+              const firstPageParams = params.slice();
+              firstPageParams[lexicalPageParamIndex] = 1;
+              firstPageParams[lexicalPageParamIndex + 1] = 0;
+              const firstStrict = await query<LexicalRow>(sql, firstPageParams);
+              strictId = firstStrict[0]?.id;
+            }
+            fbParams.push(strictId ?? null);
+            strictTierExpr = `CASE WHEN m.id = $${fbParams.length}::uuid THEN 1 ELSE 0 END`;
           }
-          if (status) {
-            if (!memoryTypeIdFb && !type) { return reply.code(400).send({ error: 'type is required when filtering by status' }); }
-            const statusResult = await query<{ id: string }>('SELECT id FROM memory_type_statuses WHERE status_value = $1 AND memory_type_id = $2', [status, memoryTypeIdFb]);
-            if (statusResult.length === 0) { return reply.code(400).send({ error: `Invalid status '${status}' for memory type '${type}'` }); }
-            searchConditions.push(`m.status_id = $${paramIndex}`);
-            fbParams.push(statusResult[0].id);
-            paramIndex++;
-          }
-
-          const searchWhereClause = searchConditions.length > 0 ? searchConditions.join(' AND ') + ' AND ' : '';
-          const tsq = tokens.map(t => `${t}:*`).join(' | ');
-          fbParams.push(tsq);
-          const fbParamIndex = paramIndex;
-          const fbQuery = `to_tsquery('english', $${fbParamIndex})`;
-
-          const fbCtes: string[] = [];
-          if (mode === 'all' || mode === 'content') {
-            fbCtes.push(`
-              SELECT DISTINCT m.id, ts_rank_cd(to_tsvector('english', coalesce(m.title,'')), ${fbQuery}) * 3.0 * 0.6 AS rank
-              FROM memories m
-              WHERE ${searchWhereClause} to_tsvector('english', coalesce(m.title,'')) @@ ${fbQuery}
-            `);
-            fbCtes.push(`
-              SELECT DISTINCT m.id, ts_rank_cd(m.content_tsv, ${fbQuery}) * 1.0 * 0.6 AS rank
-              FROM memories m
-              WHERE ${searchWhereClause} m.content_tsv @@ ${fbQuery}
-            `);
-            fbCtes.push(`
-              SELECT DISTINCT mc.memory_id AS id, ts_rank_cd(mc.content_tsv, ${fbQuery}) * 0.8 * 0.6 AS rank
-              FROM memory_chunks mc
-              INNER JOIN memories m ON mc.memory_id = m.id
-              WHERE ${searchWhereClause} mc.content_tsv @@ ${fbQuery}
-            `);
-          }
-          // Tag fallback: match any term as a whole word prefix in tag names (still lower weight)
-          const tagConditions = tokens.map((_, i) => `LOWER(t.name) LIKE LOWER($${fbParamIndex + 1 + i})`).join(' OR ');
-          tokens.forEach(tok => fbParams.push(`${tok}%`));
-          if (mode === 'all' || mode === 'tags') {
-            fbCtes.push(`
-              SELECT DISTINCT m.id, 0.05 AS rank
-              FROM memories m
-              INNER JOIN memory_tags mta ON m.id = mta.memory_id
-              INNER JOIN tags t ON mta.tag_id = t.id
-              WHERE ${searchWhereClause} (${tagConditions})
-            `);
-          }
-
-          // Title starts-with bonus for the fallback path. Pushed after the
-          // tag-LIKE tokens so their positional indices remain stable.
-          const firstTokenFb = (tokens[0] ?? '').toLowerCase();
-          let titlePrefixFbParamIndex: number | null = null;
-          if (firstTokenFb.length >= 3) {
-            fbParams.push(firstTokenFb + '%');
-            titlePrefixFbParamIndex = fbParams.length;
-          }
-          const titleBonusFbExpr = titlePrefixFbParamIndex
-            ? `+ CASE WHEN LOWER(coalesce(m.title,'')) LIKE $${titlePrefixFbParamIndex} THEN 0.3 ELSE 0 END`
-            : '';
 
           let fbSql = `
             WITH matching_memories AS (
@@ -785,8 +849,13 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
               mts.status_value as status,
               p.handle as project_handle,
               p.display_name as project_name,
-              (MAX(mm.rank) ${titleBonusFbExpr}) AS search_rank,
-              COUNT(*) OVER() AS total_count
+              ((MAX(mm.rank) ${titleBonusFbExpr} ${plan.identifierBonusExpr ?? ''}) * ${authorityModifierExpr()}) AS search_rank,
+              ${strictTierExpr} AS strict_match_tier,
+              ${plan.identifierTierExpr ?? '0'} AS identifier_tier,
+              COUNT(*) OVER() AS total_count,
+              (SELECT mm_p.value FROM memory_metadata mm_p JOIN metadata md_p ON mm_p.metadata_id = md_p.id WHERE mm_p.memory_id = m.id AND md_p.field = 'is-pinned') AS is_pinned_raw,
+              EXISTS(SELECT 1 FROM memory_metadata mm_s JOIN metadata md_s ON mm_s.metadata_id = md_s.id WHERE mm_s.memory_id = m.id AND md_s.field = 'seed-path') AS is_seeded_raw,
+              ${SYNC_FLAGS_SELECT}
             FROM memories m
             INNER JOIN matching_memories mm ON m.id = mm.id
             INNER JOIN memory_types mt ON m.memory_type_id = mt.id
@@ -794,33 +863,35 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
             INNER JOIN projects p ON m.project_id = p.id
             LEFT JOIN memory_type_statuses mts ON m.status_id = mts.id
           `;
-          if (tag) {
-            fbSql += `
-              INNER JOIN memory_tags mta ON m.id = mta.memory_id
-              INNER JOIN tags t ON mta.tag_id = t.id
-              WHERE t.name = $${fbParams.length + 1}
-            `;
-            fbParams.push(tag);
-          }
-          if (!tag) {
-            const extras: string[] = [];
-            if (filterHandle) { extras.push(`m.handle = $${fbParams.length + 1}`); fbParams.push(filterHandle); }
-            if (filterName) { extras.push(`m.title = $${fbParams.length + 1}`); fbParams.push(filterName); }
-            if (extras.length) { fbSql += (/\n\s*WHERE\s/i.test(fbSql) ? ' AND ' : ' WHERE ') + extras.join(' AND '); }
-          }
+          // tag / handle / name are folded into the plan's filter clause, so
+          // they are not reapplied here — one place to forget them, not two.
           fbSql += `
             GROUP BY m.id, m.project_id, m.handle, m.title, m.content, m.memory_type_id, m.status_id,
                      m.status_updated_at, m.created_at, m.updated_at, mt.name, mt_parent.name, mt_parent.id, mts.status_value,
                      p.handle, p.display_name
-            ORDER BY search_rank DESC, m.updated_at DESC, m.id ASC
+            ORDER BY strict_match_tier DESC, identifier_tier DESC, search_rank DESC, m.updated_at DESC, m.id ASC
             LIMIT $${fbParams.length + 1} OFFSET $${fbParams.length + 2}
           `;
-          fbParams.push(limitNum, offsetNum);
+          // When fusing, the fallback is a lexical CANDIDATE source, not a page:
+          // it must return the full window at offset 0 so fusion can order and
+          // page the union. Fetching offset+limit here applied the offset twice
+          // and made a truncated page look exhausted.
+          fbParams.push(lexicalLimit, lexicalOffset);
           results = await query<Memory & { total_count: string; project_handle: string; project_name: string; type: string; status: string; search_rank?: number }>(fbSql, fbParams);
-          totalCount = results.length > 0 ? parseInt(results[0].total_count, 10) : 0;
+          if (results.length === 0 && lexicalOffset > 0) {
+            // COUNT(*) OVER() has no row to attach to beyond the last page.
+            // Reuse the identical eligibility/ranking SQL at offset zero.
+            fbParams[fbParams.length - 2] = 1;
+            fbParams[fbParams.length - 1] = 0;
+            const first = await query<LexicalRow>(fbSql, fbParams);
+            totalCount = first.length > 0 ? parseInt(first[0].total_count, 10) : 0;
+          } else {
+            totalCount = results.length > 0 ? parseInt(results[0].total_count, 10) : 0;
+          }
         }
       }
-    } else {
+    }
+    if (results.length === 0 && !(q && q.trim())) {
       // Count for regular query when no results
       const countConditions: string[] = [];
       const countParams: any[] = [];
@@ -842,6 +913,16 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
       if (idPrefix) {
         countConditions.push(`m.id::text LIKE $${countParams.length + 1}`);
         countParams.push(idPrefix + '%');
+      }
+      if (externalUrlFilter) {
+        countConditions.push(`EXISTS (
+          SELECT 1 FROM memory_metadata mm_url
+          INNER JOIN metadata md_url ON mm_url.metadata_id = md_url.id
+          WHERE mm_url.memory_id = m.id
+            AND md_url.field = 'external-source-url'
+            AND mm_url.value = $${countParams.length + 1}
+        )`);
+        countParams.push(externalUrlFilter);
       }
 
       let countMemoryTypeId: string | undefined;
@@ -883,6 +964,150 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
 
       const countResult = await query<{ cnt: string }>(countSql, countParams);
       totalCount = countResult.length > 0 ? parseInt(countResult[0].cnt, 10) : 0;
+      }
+    };
+
+    // The complete eligibility predicate for semantic work. `fallbackFilterClause`
+    // is captured before tag/handle/name, which the lexical SQL applies outside
+    // the ranking CTE — so the raw snapshot would let semantic candidates and
+    // the identifier preflight bypass those three.
+    let semanticClause = fallbackFilterClause ?? '';
+    const semanticParams = (fallbackFilterParams ?? []).slice();
+    if (wantsSemantic && fallbackFilterClause !== null) {
+      const semanticOuter = outerFilterConditions(
+        { tag, handle: filterHandle, name: filterName, externalUrl: externalUrlFilter },
+        semanticParams.length + 1,
+      );
+      if (semanticOuter.conditions.length > 0) {
+        semanticClause = `${semanticClause}${semanticOuter.conditions.join(' AND ')} AND `;
+        semanticParams.push(...semanticOuter.params);
+      }
+    }
+
+    // An exact identifier means the caller wants THIS memory: serve the whole
+    // request from the keyword path so its rank 1, filters, exact count, and
+    // pagination are preserved untouched. Routing it through fusion instead
+    // capped total_count at the candidate window and dropped pages beyond it.
+    let exactShortCircuit = false;
+    if (wantsSemantic && fallbackFilterClause !== null) {
+      exactShortCircuit = await shouldShortCircuitForIdentifier({
+        q: q!,
+        filterClause: semanticClause,
+        filterParams: semanticParams,
+      });
+    }
+
+    // Keyword mode — and an exact-identifier request, which is keyword mode in
+    // all but name — runs the lexical pass directly. Other fused modes hand it
+    // to the service, which starts it concurrently with the semantic leg and
+    // skips it entirely for ordinary semantic requests.
+    const fuseThisRequest = wantsSemantic && !exactShortCircuit;
+    if (exactShortCircuit) {
+      // Serve the keyword page, not the candidate window: this request keeps
+      // the keyword count and pagination contract exactly.
+      lexicalLimit = limitNum;
+      lexicalOffset = offsetNum;
+    }
+    if (!fuseThisRequest) {
+      await runLexicalPass();
+    }
+
+    // Hybrid / semantic fusion.
+    //
+    // The lexical pass is deferred into runLexicalPass() so the service starts
+    // it concurrently with the semantic leg — and skips it entirely for
+    // ordinary semantic requests. Running it inline made hybrid latency
+    // additive and made mode=semantic silently perform a full keyword search.
+    let searchMeta: SearchMeta | undefined;
+    let fusedCountIsExact = false;
+    let fusedHasMore = false;
+    /** Fused score per returned memory, so the response reports the value that
+     *  actually ordered it rather than a fabricated lexical rank. */
+    let fusedScoreById: Map<string, number> | undefined;
+
+    if (exactShortCircuit) {
+      // Keyword results, keyword counts, keyword pagination — reported as what
+      // it is so callers can see why no semantic work happened.
+      searchMeta = exactIdentifierSearchMeta(retrievalMode);
+    } else if (fuseThisRequest) {
+      let fusion;
+      try {
+        fusion = await hybridMemorySearch({
+          requestedMode: retrievalMode,
+          q: q!,
+          limit: limitNum,
+          offset: offsetNum,
+          filterClause: semanticClause,
+          filterParams: semanticParams,
+          runLexical: async ({ limit: wantDepth }) => {
+            await runLexicalPass();
+            const ranked = results.map((r) => r.id);
+            return {
+              rankedIds: ranked.slice(0, wantDepth),
+              // The window COUNT is the true corpus size for this query, so
+              // exhaustion is known exactly rather than inferred from whether
+              // the page happened to come up short — which reported inexact
+              // whenever exactly `wantDepth` rows existed.
+              exhausted: totalCount > 0 ? totalCount <= wantDepth : ranked.length < wantDepth,
+            };
+          },
+          semanticSource: await getMemoriesCollection(),
+        });
+      } catch (err) {
+        if (err instanceof SemanticModeUnavailableError) {
+          // Explicit mode=semantic has no keyword leg to fall back to, so this
+          // is a service failure rather than an empty result.
+          return reply.code(503).send({
+            error: 'Semantic retrieval is unavailable',
+            search_meta: {
+              requested_mode: retrievalMode,
+              executed_mode: retrievalMode,
+              degraded: true,
+              reason: err.reason,
+            },
+          });
+        }
+        throw err;
+      }
+
+      const byId = new Map(results.map((r) => [r.id, r]));
+
+      // Memories the semantic leg found that the lexical pass never loaded.
+      const missingIds = fusion.memoryIds.filter((id) => !byId.has(id));
+      if (missingIds.length > 0) {
+        const extra = await query<any>(
+          `SELECT
+             m.id, m.project_id, m.handle, m.title, m.content, m.memory_type_id, m.status_id,
+             m.status_updated_at, m.created_at, m.updated_at,
+             mt.name as type, mt_parent.name as parent_type, mt_parent.id as parent_type_id,
+             mts.status_value as status,
+             p.handle as project_handle, p.display_name as project_name,
+             0 AS identifier_tier,
+             (SELECT mm_p.value FROM memory_metadata mm_p JOIN metadata md_p ON mm_p.metadata_id = md_p.id WHERE mm_p.memory_id = m.id AND md_p.field = 'is-pinned') AS is_pinned_raw,
+             EXISTS(SELECT 1 FROM memory_metadata mm_s JOIN metadata md_s ON mm_s.metadata_id = md_s.id WHERE mm_s.memory_id = m.id AND md_s.field = 'seed-path') AS is_seeded_raw,
+             ${SYNC_FLAGS_SELECT}
+           FROM memories m
+           INNER JOIN memory_types mt ON m.memory_type_id = mt.id
+           LEFT JOIN memory_types mt_parent ON mt.parent_id = mt_parent.id
+           INNER JOIN projects p ON m.project_id = p.id
+           LEFT JOIN memory_type_statuses mts ON m.status_id = mts.id
+           WHERE m.id = ANY($1::uuid[])`,
+          [missingIds],
+        );
+        // search_rank is deliberately absent on these rows: they were never
+        // lexically ranked, and emitting 0 would present a fabricated lexical
+        // score as the value that ordered them.
+        for (const row of extra) byId.set(row.id, row);
+      }
+
+      results = fusion.memoryIds
+        .map((id) => byId.get(id))
+        .filter(Boolean) as typeof results;
+      totalCount = fusion.totalCount;
+      fusedCountIsExact = fusion.totalCountIsExact;
+      fusedHasMore = fusion.hasMore;
+      searchMeta = fusion.searchMeta;
+      fusedScoreById = new Map(fusion.results.map((r) => [r.memoryId, r.score]));
     }
 
     const isCompact = compact === 'true';
@@ -909,7 +1134,7 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
         }
       }
 
-      const compactMemories: CompactMemory[] = results.map(({ total_count, project_handle, project_name, search_rank, is_pinned_raw, is_seeded_raw, ...memory }) => ({
+      const compactMemories: CompactMemory[] = results.map(({ total_count, project_handle, project_name, search_rank, is_pinned_raw, is_seeded_raw, synced_claude_raw, synced_codex_raw, content_length_raw, ...memory }) => ({
         id: memory.id,
         project_id: memory.project_id,
         project_handle,
@@ -924,18 +1149,32 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
         tags: tagsMap.get(memory.id) || [],
         is_pinned: is_pinned_raw === 'true',
         is_seeded: is_seeded_raw === true,
+        synced_claude: synced_claude_raw === true,
+        synced_codex: synced_codex_raw === true,
+        content_length: content_length_raw ?? 0,
         updated_at: memory.updated_at,
         content_excerpt: generateExcerpt(memory.content),
-        ...(isSearching && search_rank !== undefined ? { score: search_rank } : {})
+        // In fused modes the ordering value is the RRF score, not the lexical
+        // rank — a semantic-only row has no lexical rank at all. Reporting
+        // search_rank there would present a fabricated 0 as the score that
+        // ordered the row.
+        ...(fusedScoreById
+          ? { score: fusedScoreById.get(memory.id) ?? 0 }
+          : isSearching && search_rank !== undefined ? { score: search_rank } : {})
       }));
 
       return {
         memories: compactMemories,
+        ...(searchMeta ? { search_meta: searchMeta } : {}),
         pagination: {
           total_count: totalCount,
+          // Keyword mode keeps its exact count. Fused modes count the
+          // deduplicated union inside the candidate window, which equals the
+          // corpus only when both sources were exhausted.
+          ...(fusedScoreById ? { total_count_is_exact: fusedCountIsExact } : {}),
           limit: limitNum,
           offset: offsetNum,
-          has_more: offsetNum + limitNum < totalCount
+          has_more: fusedScoreById ? fusedHasMore : offsetNum + limitNum < totalCount
         }
       };
     }
@@ -956,7 +1195,7 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
       }
     }
 
-    const memories = results.map(({ total_count, project_handle, project_name, parent_type, parent_type_id, is_pinned_raw, is_seeded_raw, ...memory }) => {
+    const memories = results.map(({ total_count, project_handle, project_name, parent_type, parent_type_id, is_pinned_raw, is_seeded_raw, synced_claude_raw, synced_codex_raw, content_length_raw, identifier_tier, search_rank, ...memory }) => {
       const meta = metadataMap.get(memory.id);
       return {
         ...memory,
@@ -964,22 +1203,35 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
         ...(parent_type_id ? { parent_type_id } : {}),
         is_pinned: is_pinned_raw === 'true',
         is_seeded: is_seeded_raw === true,
+        synced_claude: synced_claude_raw === true,
+        synced_codex: synced_codex_raw === true,
+        content_length: content_length_raw ?? 0,
         project: {
           id: memory.project_id,
           handle: project_handle,
           name: project_name
         },
+        // Same rule as the compact path: in fused modes the ordering value is
+        // the RRF score. Leaking search_rank here reported 0 for semantic-only
+        // rows that RRF had in fact ranked.
+        ...(fusedScoreById
+          ? { search_rank: fusedScoreById.get(memory.id) ?? 0 }
+          : search_rank !== undefined ? { search_rank } : {}),
         ...(meta && Object.keys(meta).length > 0 ? { metadata: meta } : {}),
       };
     });
 
     return {
       memories,
+      ...(searchMeta ? { search_meta: searchMeta } : {}),
       pagination: {
         total_count: totalCount,
+        // Keyed on fusion, not on search_meta: an exact-identifier request
+        // carries search_meta but keeps the keyword count contract.
+        ...(fusedScoreById ? { total_count_is_exact: fusedCountIsExact } : {}),
         limit: limitNum,
         offset: offsetNum,
-        has_more: offsetNum + limitNum < totalCount
+        has_more: fusedScoreById ? fusedHasMore : offsetNum + limitNum < totalCount
       }
     };
   });

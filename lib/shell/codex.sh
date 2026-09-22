@@ -38,7 +38,7 @@ codexresume() {
                 | ($all | map(select(.project.handle == $project))) as $scoped
                 | (if ($scoped | length) > 0 then $scoped else $all end)
                 | (first // {})
-                | .session_id // empty' 2>/dev/null)
+                | .id // empty' 2>/dev/null)
 
         if [ -n "$nick_match" ]; then
             echo "Resuming: $prefix ($nick_match)"
@@ -49,7 +49,7 @@ codexresume() {
         if [[ "$prefix" =~ ^[0-9a-fA-F-]{4,}$ ]]; then
             local prefix_match=""
             prefix_match=$(curl -sf "$api/sessions?project=$project&assistant=codex-cli&session_id=$prefix&limit=1&sort=updated_at&order=desc" 2>/dev/null \
-                | jq -r '.sessions[0].session_id // empty' 2>/dev/null)
+                | jq -r '.sessions[0].id // empty' 2>/dev/null)
 
             if [ -z "$prefix_match" ] && [ -d "$codex_sessions_root" ]; then
                 prefix_match=$(python3 - "$(pwd)" "$codex_sessions_root" "$prefix" <<'PY' 2>/dev/null
@@ -101,7 +101,7 @@ PY
         echo "Recent Codex sessions for $project:"
         echo ""
         for i in $(seq 0 $((count - 1))); do
-            local sid=$(echo "$api_sessions" | jq -r ".sessions[$i].session_id")
+            local sid=$(echo "$api_sessions" | jq -r ".sessions[$i].id")
             local nick=$(echo "$api_sessions" | jq -r ".sessions[$i].nickname // empty")
             local updated=$(echo "$api_sessions" | jq -r ".sessions[$i].updated_at // .sessions[$i].started_at // empty")
             local mod=""
@@ -120,7 +120,7 @@ PY
 
         local idx=$((choice - 1))
         if [ $idx -ge 0 ] && [ $idx -lt $count ]; then
-            local session_id=$(echo "$api_sessions" | jq -r ".sessions[$idx].session_id")
+            local session_id=$(echo "$api_sessions" | jq -r ".sessions[$idx].id")
             local nick=$(echo "$api_sessions" | jq -r ".sessions[$idx].nickname // empty")
             echo "Resuming: ${nick:+$nick }($session_id)"
             "$codeks_bin" resume "$session_id"

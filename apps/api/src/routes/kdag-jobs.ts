@@ -13,6 +13,7 @@ import {
   KdagJobRequestError,
   createKdagJobFromRequest,
   resolveSummaryModelFallback,
+  planKdagJobFromRequest,
 } from '../services/task-runner/job-request';
 
 const log = logger.child({ component: 'kdag-jobs' });
@@ -33,16 +34,16 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
    * POST /api/prompt/job - Create a new job with inputs
    */
   fastify.post('/job', async (
-    request: FastifyRequest<{ Body: KdagJobRequestBody & { notify_live_session_id?: string | null; notify_os_banner?: boolean } }>,
+    request: FastifyRequest<{ Body: KdagJobRequestBody & { notify_session_id?: string | null; notify_os_banner?: boolean } }>,
     reply: FastifyReply
   ) => {
     try {
       // notify_* fields are delivery metadata — extract and strip so they don't
       // end up in the persisted request_payload / job_inputs.
-      const { notify_live_session_id, notify_os_banner, ...body } = request.body;
-      const notifyTarget = (notify_live_session_id || notify_os_banner !== undefined)
+      const { notify_session_id, notify_os_banner, ...body } = request.body;
+      const notifyTarget = (notify_session_id || notify_os_banner !== undefined)
         ? {
-            liveSessionId: notify_live_session_id ?? null,
+            liveSessionId: notify_session_id ?? null,
             osBanner: notify_os_banner === true,
           }
         : undefined;
@@ -64,10 +65,31 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
   });
 
   /**
+   * POST /api/kdag/job/plan - Dry run. Validates the same body as POST /job and
+   * reports what the job would process (session chunks, transcript size,
+   * map_reduce batch count) without creating a job. Same 400/409 surface.
+   */
+  fastify.post('/job/plan', async (
+    request: FastifyRequest<{ Body: KdagJobRequestBody & { notify_session_id?: string | null; notify_os_banner?: boolean } }>,
+    reply: FastifyReply
+  ) => {
+    try {
+      const { notify_session_id: _n, notify_os_banner: _b, ...body } = request.body;
+      const plan = await planKdagJobFromRequest(body);
+      return reply.status(200).send({ plan });
+    } catch (err) {
+      if (err instanceof KdagJobRequestError) {
+        return reply.status(err.statusCode).send({ error: err.message, ...(err.extra || {}) });
+      }
+      throw err;
+    }
+  });
+
+  /**
    * POST /api/prompt/job/:id/run - Start or queue a job
    */
   fastify.post('/job/:id/run', async (
-    request: FastifyRequest<{ Params: { id: string }; Body?: { model?: string; cli_flags?: Record<string, unknown>; step_timeout_ms?: number; batch_delay_ms?: number; assistant_handle?: string; queue?: boolean; notify_live_session_id?: string | null; notify_os_banner?: boolean } }>,
+    request: FastifyRequest<{ Params: { id: string }; Body?: { model?: string; cli_flags?: Record<string, unknown>; step_timeout_ms?: number; batch_delay_ms?: number; assistant_handle?: string; queue?: boolean; notify_session_id?: string | null; notify_os_banner?: boolean } }>,
     reply: FastifyReply
   ) => {
     const { id } = request.params;
@@ -87,7 +109,7 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
     // do it BEFORE we start/queue a run so the notifier sees the right value
     // when the run completes. Reject if the job has already completed — at
     // that point there's nothing to notify on and the request is ambiguous.
-    if (body.notify_live_session_id !== undefined || body.notify_os_banner !== undefined) {
+    if (body.notify_session_id !== undefined || body.notify_os_banner !== undefined) {
       const latestRun = await querySingle<{ status: string }>(
         `SELECT status FROM kdag.job_runs WHERE job_id = $1 ORDER BY created_at DESC LIMIT 1`,
         [id]
@@ -98,10 +120,10 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
         });
       }
     }
-    if (body.notify_live_session_id !== undefined) {
+    if (body.notify_session_id !== undefined) {
       await query(
-        'UPDATE kdag.jobs SET notify_live_session_id = $1 WHERE id = $2',
-        [body.notify_live_session_id, id]
+        'UPDATE kdag.jobs SET notify_session_id = $1 WHERE id = $2',
+        [body.notify_session_id, id]
       );
     }
     if (body.notify_os_banner !== undefined) {
@@ -239,7 +261,7 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
     const sql = `
       SELECT
         j.id, jt.key as job_type, j.requested_by, j.created_at,
-        j.notify_live_session_id, j.notify_os_banner,
+        j.notify_session_id, j.notify_os_banner,
         a.handle as assistant_handle,
         p.id::text as project_id,
         p.handle as project_handle,
@@ -322,7 +344,7 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
         definition_key: j.definition_key || null,
         definition_name: j.definition_name || null,
         requested_by: j.requested_by,
-        notify_live_session_id: j.notify_live_session_id || null,
+        notify_session_id: j.notify_session_id || null,
         notify_os_banner: j.notify_os_banner,
         assistant_handle: j.assistant_handle,
         project_id: j.project_id || null,
@@ -374,16 +396,15 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
 
     const job = await querySingle<any>(
       `SELECT j.id, j.definition_id, jt.key as job_type, j.requested_by, j.created_at,
-              j.notify_live_session_id, j.notify_os_banner,
+              j.notify_session_id, j.notify_os_banner,
               a.handle as assistant_handle,
               p.id::text as project_id, p.handle as project_handle, p.name as project_name,
               jd.key as definition_key, jd.name as definition_name,
               -- For session-scoped jobs (e.g. session_summary), surface the
-              -- session this job covers: its DB row id (sess.id, for linking to
-              -- the session page), file UUID, and nickname. Sourced from the
-              -- job's transcript input pointing at a session.
-              sess.id::text as session_db_id,
-              sess.session_id as session_file_uuid,
+              -- session this job covers. One identifier now: the file UUID is
+              -- both the sessions primary key and the value MCP tools speak.
+              -- Sourced from the job's transcript input pointing at a session.
+              sess.id as session_id,
               sess.nickname as session_nickname
        FROM kdag.jobs j
        JOIN kdag.job_types jt ON jt.id = j.job_type_id
@@ -391,10 +412,10 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
        LEFT JOIN projects p ON p.id = j.project_id
        LEFT JOIN kdag.job_definitions jd ON jd.id = j.definition_id
        LEFT JOIN LATERAL (
-         SELECT s.id, s.session_id, s.nickname
+         SELECT s.id, s.nickname
            FROM kdag.job_inputs ji
            JOIN kdag.input_types it ON it.id = ji.input_type_id
-           JOIN sessions s ON s.id = ji.ref_id::uuid
+           JOIN sessions s ON s.id = ji.ref_id
           WHERE ji.job_id = j.id
             AND ji.ref_type = 'session'
             AND it.key = 'transcript'
@@ -510,15 +531,14 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
         definition_key: job.definition_key || null,
         definition_name: job.definition_name || null,
         requested_by: job.requested_by,
-        notify_live_session_id: job.notify_live_session_id || null,
+        notify_session_id: job.notify_session_id || null,
         notify_os_banner: job.notify_os_banner,
         assistant_handle: job.assistant_handle,
         project_id: job.project_id || null,
         project_handle: job.project_handle,
         project_name: job.project_name,
         // Session this job summarizes, when applicable (null for non-session jobs).
-        session_db_id: job.session_db_id || null,
-        session_file_uuid: job.session_file_uuid || null,
+        session_id: job.session_id || null,
         session_nickname: job.session_nickname || null,
         created_at: job.created_at,
       },
@@ -704,7 +724,7 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
    * POST /api/prompt/job/:id/rerun - Rerun a completed job from a specific step (queues if busy)
    */
   fastify.post('/job/:id/rerun', async (
-    request: FastifyRequest<{ Params: { id: string }; Body?: { from_step?: string; from_batch?: number; model?: string; step_timeout_ms?: number; batch_delay_ms?: number; queue?: boolean; notify_live_session_id?: string | null; notify_os_banner?: boolean } }>,
+    request: FastifyRequest<{ Params: { id: string }; Body?: { from_step?: string; from_batch?: number; model?: string; step_timeout_ms?: number; batch_delay_ms?: number; queue?: boolean; notify_session_id?: string | null; notify_os_banner?: boolean } }>,
     reply: FastifyReply
   ) => {
     const { id } = request.params;
@@ -750,10 +770,10 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
       return reply.status(400).send({ error: 'No completed run to rerun from' });
     }
 
-    if (body.notify_live_session_id !== undefined) {
+    if (body.notify_session_id !== undefined) {
       await query(
-        'UPDATE kdag.jobs SET notify_live_session_id = $1 WHERE id = $2',
-        [body.notify_live_session_id, id],
+        'UPDATE kdag.jobs SET notify_session_id = $1 WHERE id = $2',
+        [body.notify_session_id, id],
       );
     }
     if (body.notify_os_banner !== undefined) {

@@ -66,7 +66,7 @@ export interface GrepResult {
 async function resolveFiles(opts: GrepOptions): Promise<{ files: string[]; scope: string }> {
   if (opts.session_id) {
     const row = await querySingle<{ file_path: string }>(
-      'SELECT file_path FROM sessions WHERE session_id = $1 AND file_path IS NOT NULL LIMIT 1',
+      'SELECT file_path FROM sessions WHERE id = $1 AND file_path IS NOT NULL LIMIT 1',
       [opts.session_id]
     );
     if (!row) throw new Error(`Session not found: ${opts.session_id}`);

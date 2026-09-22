@@ -215,11 +215,42 @@ register_session_file() {
   heartbeat_loop "$session_id" "$match" "$HEARTBEAT_INTERVAL_S" &
   local heartbeat_pid=$!
 
+  # Voice-reply capability lease. Deliberately a SEPARATE loop from the
+  # heartbeat above: that one runs unconditionally to keep the session marked
+  # active, while this one renews only while the Khef voice hooks are verified
+  # present and trusted. Merging them would make an ordinary heartbeat renew a
+  # capability the hooks can no longer honour.
+  #
+  # Launching it here — after session discovery, off the live hooks/list
+  # preflight the reporter performs — is what avoids the bootstrap deadlock:
+  # the capability does not wait on a first marked prompt that the Voice app
+  # would refuse to send without a capability.
+  # Resolved from THIS file rather than $KHEF_DIR: codeks.sh is also sourced
+  # standalone, where that variable is not set and would abort under `set -u`.
+  local voice_reporter_pid=""
+  local reporter
+  reporter="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/voice-capability-reporter.sh"
+  if [ -x "$reporter" ]; then
+    # $$ and $API are passed EXPLICITLY, and both matter:
+    #
+    #  - $$ is the top-level codeks shell even when this function runs inside
+    #    the backgrounded `discover_session`. The reporter cannot use $PPID: on
+    #    the discovery path its parent is that subshell, which exits as soon as
+    #    registration finishes, so the reporter would quit on its first tick.
+    #    Resume runs on the main shell and would have masked the bug.
+    #  - $API comes from KHEF_API_URL here, while the reporter's own fallback
+    #    reads KHEF_API. Leaving it implicit meant a non-default API registered
+    #    the session on one server and renewed capability against another.
+    "$reporter" "$session_id" "$match" codex-cli "$$" "$API" &
+    voice_reporter_pid=$!
+  fi
+
   {
     echo "KHEF_SESSION_ID=$session_id"
     echo "KHEF_NICKNAME=$nickname"
     echo "KHEF_SESSION_FILE=$match"
     echo "KHEF_HEARTBEAT_PID=$heartbeat_pid"
+    [ -n "$voice_reporter_pid" ] && echo "KHEF_VOICE_REPORTER_PID=$voice_reporter_pid"
   } > "$STATUS_FILE"
 
   export KHEF_SESSION_ID="$session_id"
@@ -228,6 +259,18 @@ register_session_file() {
 
   update_iterm_session_vars "$session_id" "$nickname"
   return 0
+}
+
+# Keep trying a known transcript until the API accepts it. The API is often
+# still starting when a terminal session is resumed; a one-shot attempt leaves
+# the Codex process alive but permanently absent from Khef UI and Voice.
+register_session_with_retry() {
+  set +e
+  local match="$1"
+
+  while ! register_session_file "$match"; do
+    sleep 5
+  done
 }
 
 # --- Background heartbeat: keep the session marked active in khef ---
@@ -258,11 +301,12 @@ heartbeat_loop() {
 discover_session() {
   set +e  # don't let pipefail/errexit kill the watcher
   local cwd="$1"
-  local timeout_s=180
   local elapsed=0
   local poll=1
 
-  while [ "$elapsed" -lt "$timeout_s" ]; do
+  # Run for the wrapper's lifetime. A transcript can appear while the API is
+  # offline, and registration must resume once the API comes back.
+  while true; do
     sleep "$poll"
     elapsed=$((elapsed + poll))
     # Gentle backoff so we don't hammer the filesystem
@@ -283,8 +327,9 @@ discover_session() {
 
     [ -z "$match" ] && continue
 
-    register_session_file "$match"
-    return 0
+    if register_session_file "$match"; then
+      return 0
+    fi
   done
 }
 
@@ -294,12 +339,18 @@ cleanup() {
     kill "$DISCOVERY_PID" 2>/dev/null || true
   fi
   if [ -f "$STATUS_FILE" ]; then
-    local sid nick heartbeat_pid
+    local sid nick heartbeat_pid voice_reporter_pid
     sid=$(grep '^KHEF_SESSION_ID=' "$STATUS_FILE" | cut -d= -f2- || true)
     nick=$(grep '^KHEF_NICKNAME=' "$STATUS_FILE" | cut -d= -f2- || true)
     heartbeat_pid=$(grep '^KHEF_HEARTBEAT_PID=' "$STATUS_FILE" | cut -d= -f2- || true)
+    voice_reporter_pid=$(grep '^KHEF_VOICE_REPORTER_PID=' "$STATUS_FILE" | cut -d= -f2- || true)
     if [ -n "${heartbeat_pid:-}" ]; then
       kill "$heartbeat_pid" 2>/dev/null || true
+    fi
+    # The reporter also self-exits when its parent dies, so this is belt and
+    # braces for a clean shutdown rather than the only stop condition.
+    if [ -n "${voice_reporter_pid:-}" ]; then
+      kill "$voice_reporter_pid" 2>/dev/null || true
     fi
     if [ -n "${sid:-}" ]; then
       curl -sf -X POST "$API/api/active-sessions/$sid/deactivate" \
@@ -320,21 +371,22 @@ trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
 
 # --- Main ---
-if curl -sf "$API/health" > /dev/null 2>&1; then
-  if [ -n "$RESUME_SESSION_ID" ]; then
-    resume_file=$(find_codex_session_file_by_id "$RESUME_SESSION_ID")
-    if [ -n "$resume_file" ]; then
-      register_session_file "$resume_file" || true
-    else
-      discover_session "$CWD" &
-      DISCOVERY_PID=$!
-    fi
+if ! curl -sf "$API/health" > /dev/null 2>&1; then
+  printf "\033[1;33mWarning: khef API not reachable at %s — Codex registration will retry in the background.\033[0m\n" "$API"
+fi
+
+if [ -n "$RESUME_SESSION_ID" ]; then
+  resume_file=$(find_codex_session_file_by_id "$RESUME_SESSION_ID")
+  if [ -n "$resume_file" ]; then
+    register_session_with_retry "$resume_file" &
+    DISCOVERY_PID=$!
   else
     discover_session "$CWD" &
     DISCOVERY_PID=$!
   fi
 else
-  printf "\033[1;33mWarning: khef API not reachable at %s — Codex session won't be registered.\033[0m\n" "$API"
+  discover_session "$CWD" &
+  DISCOVERY_PID=$!
 fi
 
 # Hand the TTY to Codex. Discovery, registration, and deactivation all run

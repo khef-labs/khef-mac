@@ -2,6 +2,7 @@ import { X } from 'lucide-preact'
 import type { MemoryType, MemoryTypeStatusInfo } from '../../types'
 import { getProjectMemoryTypeStatuses } from '../../lib/api'
 import { useEffect, useMemo, useState } from 'preact/hooks'
+import { SIZE_FILTER_OPTIONS } from '../../lib/memorySize'
 import styles from '../search/FiltersPanel.module.css'
 import { KNOWLEDGE_CHILDREN, TYPE_HIERARCHY, typeDropdownLabel, getTypeLabel } from '../../lib/memoryTypes'
 import { SortBar } from '../ui'
@@ -12,6 +13,10 @@ const PROJECT_SORT_FIELDS: SortField[] = [
   { key: 'updated_at', label: 'Updated' },
   { key: 'slide_order', label: 'Slide' },
   { key: 'title', label: 'Title' },
+]
+const SEARCH_SORT_FIELDS: SortField[] = [
+  { key: 'relevance', label: 'Relevance' },
+  ...PROJECT_SORT_FIELDS,
 ]
 
 function labelize(status: string): string {
@@ -110,11 +115,13 @@ export interface ProjectFilterValues {
   pinned: string // '' | 'true'
   syncedClaude: string // '' | 'true'
   syncedCodex: string // '' | 'true'
+  minLength: string // '' | a positive integer, as a string
   search_mode: string // '' | 'semantic'
 }
 
 interface ProjectFiltersPanelProps {
   projectId: string
+  isSearching: boolean
   filters: ProjectFilterValues
   onChange: (filters: ProjectFilterValues) => void
   typeOptions: string[] | null
@@ -123,6 +130,7 @@ interface ProjectFiltersPanelProps {
 
 export function ProjectFiltersPanel({
   projectId,
+  isSearching,
   filters,
   onChange,
   typeOptions,
@@ -215,6 +223,7 @@ export function ProjectFiltersPanel({
       pinned: '',
       syncedClaude: '',
       syncedCodex: '',
+      minLength: '',
       search_mode: '',
     })
   }
@@ -228,6 +237,7 @@ export function ProjectFiltersPanel({
   if (filters.pinned) activeFilters.push(['pinned', filters.pinned])
   if (filters.syncedClaude) activeFilters.push(['syncedClaude', filters.syncedClaude])
   if (filters.syncedCodex) activeFilters.push(['syncedCodex', filters.syncedCodex])
+  if (filters.minLength) activeFilters.push(['minLength', filters.minLength])
   if (filters.date_range_mode) {
     if (filters.date_from) activeFilters.push(['date_from', filters.date_from])
     if (filters.date_to) activeFilters.push(['date_to', filters.date_to])
@@ -362,8 +372,27 @@ export function ProjectFiltersPanel({
           onInput={(e) => updateFilter('handle', (e.target as HTMLInputElement).value)}
         />
 
+        {/*
+          Minimum content size. Fixed cutoffs rather than a number box because
+          the question being asked is "which memories are big enough to be worth
+          condensing", not "which are exactly N characters". 8k matches the
+          condense-knowledge job's default threshold.
+        */}
+        <select
+          class={styles.selectCompact}
+          value={filters.minLength}
+          onChange={(e) => updateFilter('minLength', (e.target as HTMLSelectElement).value)}
+          title="Filter by content size"
+        >
+          {SIZE_FILTER_OPTIONS.map((o) => (
+            <option key={o.value} value={o.value}>
+              {o.label}
+            </option>
+          ))}
+        </select>
+
         <SortBar
-          fields={PROJECT_SORT_FIELDS}
+          fields={isSearching ? SEARCH_SORT_FIELDS : PROJECT_SORT_FIELDS}
           value={{ field: filters.sort_field, direction: filters.sort_dir }}
           onChange={(state: SortState) => {
             onChange({ ...filters, sort_field: state.field, sort_dir: state.direction })
@@ -431,6 +460,8 @@ export function ProjectFiltersPanel({
               displayValue = 'Claude'
             } else if (key === 'syncedCodex') {
               displayValue = 'Codex'
+            } else if (key === 'minLength') {
+              displayValue = `${SIZE_FILTER_OPTIONS.find((o) => o.value === value)?.label ?? `≥ ${value}`}`
             } else if (key === 'handle') {
               displayValue = `Handle: ${value}`
             } else if (key === 'date') {

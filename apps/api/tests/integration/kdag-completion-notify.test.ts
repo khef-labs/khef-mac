@@ -72,7 +72,7 @@ async function insertJob(
     launchedById?: string | null;
     definitionKey?: string;
     jobTypeKey?: string;
-    notifyLiveSessionId?: string | null;
+    notifySessionId?: string | null;
     notifyOsBanner?: boolean;
   } = {},
 ): Promise<{
@@ -95,7 +95,7 @@ async function insertJob(
   if (assistant.rowCount === 0) throw new Error('Assistant claude-code missing');
 
   const row = await client.query<{ id: string }>(
-    `INSERT INTO kdag.jobs (job_type_id, assistant_id, definition_id, launched_by_kind, launched_by_id, notify_live_session_id, notify_os_banner)
+    `INSERT INTO kdag.jobs (job_type_id, assistant_id, definition_id, launched_by_kind, launched_by_id, notify_session_id, notify_os_banner)
      VALUES ($1, $2, $3, $4, $5, $6, $7)
      RETURNING id`,
     [
@@ -104,7 +104,7 @@ async function insertJob(
       def.rows[0].id,
       opts.launchedByKind ?? 'manual',
       opts.launchedById ?? null,
-      opts.notifyLiveSessionId ?? null,
+      opts.notifySessionId ?? null,
       opts.notifyOsBanner ?? false,
     ],
   );
@@ -117,7 +117,7 @@ async function insertJob(
       definition_key: opts.definitionKey ?? 'custom',
       launched_by_kind: opts.launchedByKind ?? 'manual',
       launched_by_id: opts.launchedById ?? null,
-      notify_live_session_id: opts.notifyLiveSessionId ?? null,
+      notify_session_id: opts.notifySessionId ?? null,
       notify_os_banner: opts.notifyOsBanner ?? false,
     },
   };
@@ -125,7 +125,7 @@ async function insertJob(
 
 async function insertSession(
   client: Client,
-  opts: { sessionFileUuid: string; nickname?: string | null },
+  opts: { sessionId: string; nickname?: string | null },
 ): Promise<string> {
   const assistant = await client.query<{ id: string }>(
     `SELECT id FROM assistants WHERE handle = 'claude-code' LIMIT 1`,
@@ -133,16 +133,16 @@ async function insertSession(
   if (assistant.rowCount === 0) throw new Error('Assistant claude-code missing');
 
   const row = await client.query<{ id: string }>(
-    `INSERT INTO sessions (session_id, assistant_id, file_path, status, nickname)
+    `INSERT INTO sessions (id, assistant_id, file_path, status, nickname)
      VALUES ($1, $2, $3, 'active', $4)
-     ON CONFLICT (assistant_id, session_id) DO UPDATE
+     ON CONFLICT (id) DO UPDATE
        SET nickname = EXCLUDED.nickname,
            updated_at = NOW()
      RETURNING id`,
     [
-      opts.sessionFileUuid,
+      opts.sessionId,
       assistant.rows[0].id,
-      `/tmp/${opts.sessionFileUuid}.jsonl`,
+      `/tmp/${opts.sessionId}.jsonl`,
       opts.nickname ?? null,
     ],
   );
@@ -209,7 +209,7 @@ describe('kdag completion notifier', () => {
     await client.query(`DELETE FROM kdag.triggers WHERE key = $1`, [TRIGGER_KEY]);
     await client.query(`DELETE FROM kdag.jobs WHERE launched_by_kind = 'trigger'`);
     await client.query(`DELETE FROM kdag.jobs WHERE launched_by_kind = 'manual'`);
-    await client.query(`DELETE FROM sessions WHERE session_id LIKE 'completion-notify-%'`);
+    await client.query(`DELETE FROM sessions WHERE id LIKE 'completion-notify-%'`);
     await setBellToggle(client, null);
     await setLiveMessageToggle(client, null);
     await setOsBannerToggle(client, null);
@@ -413,7 +413,7 @@ describe('kdag completion notifier', () => {
   // Live-message channel
   // ──────────────────────────────────────────────────────────────────────
 
-  it('sends a live message when notify_live_session_id is set and global toggle is on', async () => {
+  it('sends a live message when notify_session_id is set and global toggle is on', async () => {
     const fakeFileUuid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
     // Wipe any leftover inbox content for the target session.
     const { getRedis } = await import('../../src/services/redis');
@@ -421,7 +421,7 @@ describe('kdag completion notifier', () => {
 
     const { job } = await insertJob(client, {
       launchedByKind: 'manual',
-      notifyLiveSessionId: fakeFileUuid,
+      notifySessionId: fakeFileUuid,
     });
 
     await notifyKdagJobCompletion({ job, runId: 'r', status: 'completed', durationMs: 4_000 });
@@ -441,7 +441,7 @@ describe('kdag completion notifier', () => {
 
     const { job } = await insertJob(client, {
       launchedByKind: 'manual',
-      notifyLiveSessionId: fakeFileUuid,
+      notifySessionId: fakeFileUuid,
     });
 
     await notifyKdagJobCompletion({ job, runId: 'r', status: 'completed', durationMs: 4_000 });
@@ -460,7 +460,7 @@ describe('kdag completion notifier', () => {
     const { job } = await insertJob(client, {
       launchedByKind: 'trigger',
       launchedById: triggerId,
-      notifyLiveSessionId: fakeFileUuid,
+      notifySessionId: fakeFileUuid,
     });
 
     await notifyKdagJobCompletion({ job, runId: 'r', status: 'completed', durationMs: 4_000 });
@@ -478,7 +478,7 @@ describe('kdag completion notifier', () => {
     const { job } = await insertJob(client, {
       launchedByKind: 'manual',
       jobTypeKey: 'session_summary',
-      notifyLiveSessionId: fakeFileUuid,
+      notifySessionId: fakeFileUuid,
     });
 
     await notifyKdagJobCompletion({ job, runId: 'r', status: 'completed', durationMs: 366_000 });
@@ -498,7 +498,7 @@ describe('kdag completion notifier', () => {
     const longError = 'connection refused while connecting to upstream sidecar — ' + 'x'.repeat(200);
     const { job } = await insertJob(client, {
       launchedByKind: 'manual',
-      notifyLiveSessionId: fakeFileUuid,
+      notifySessionId: fakeFileUuid,
     });
 
     await notifyKdagJobCompletion({
@@ -516,10 +516,10 @@ describe('kdag completion notifier', () => {
     expect(inbox[0].content).toContain('…');
   });
 
-  it('does not send a live message when notify_live_session_id is null', async () => {
+  it('does not send a live message when notify_session_id is null', async () => {
     const { job } = await insertJob(client, {
       launchedByKind: 'manual',
-      notifyLiveSessionId: null,
+      notifySessionId: null,
     });
 
     // No way to assert "nothing was sent globally" without mocking; instead
@@ -550,7 +550,7 @@ describe('kdag completion notifier', () => {
     const fakeFileUuid = 'aaaaaaaa-bbbb-cccc-dddd-5555ffffffff';
     const { job } = await insertJob(client, {
       launchedByKind: 'manual',
-      notifyLiveSessionId: fakeFileUuid,
+      notifySessionId: fakeFileUuid,
       notifyOsBanner: true,
     });
 
@@ -558,7 +558,7 @@ describe('kdag completion notifier', () => {
 
     expect(postOsBannerMock).toHaveBeenCalledTimes(1);
     expect(postOsBannerMock).toHaveBeenCalledWith(expect.objectContaining({
-      sessionFileUuid: fakeFileUuid,
+      sessionId: fakeFileUuid,
       group: `khef.kdag-job.${job.id}`,
       title: 'khef',
       subtitle: 'custom completed',
@@ -567,14 +567,14 @@ describe('kdag completion notifier', () => {
   });
 
   it('falls back to the transcript session file UUID for OS banner targeting', async () => {
-    const sessionFileUuid = 'completion-notify-transcript-target';
+    const sessionId = 'completion-notify-transcript-target';
     const sessionDbId = await insertSession(client, {
-      sessionFileUuid,
+      sessionId,
       nickname: 'Transcript Nick',
     });
     const { job } = await insertJob(client, {
       launchedByKind: 'manual',
-      notifyLiveSessionId: null,
+      notifySessionId: null,
       notifyOsBanner: true,
     });
 
@@ -588,7 +588,7 @@ describe('kdag completion notifier', () => {
 
     expect(postOsBannerMock).toHaveBeenCalledTimes(1);
     expect(postOsBannerMock).toHaveBeenCalledWith(expect.objectContaining({
-      sessionFileUuid,
+      sessionId,
       body: expect.stringContaining('Transcript Nick'),
     }));
   });

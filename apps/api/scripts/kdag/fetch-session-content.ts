@@ -2,7 +2,8 @@
 /**
  * Kdag code step: Fetch session content for summarization.
  *
- * Input (stdin): JSON with session_id field (file UUID or DB row ID)
+ * Input (stdin): JSON with session_id field (the session id — the JSONL filename;
+ *   not always UUID-shaped, subagent transcripts use an `agent-<hex>` form)
  * Output (stdout): Session transcript or existing summaries, depending on size.
  *
  * Strategy:

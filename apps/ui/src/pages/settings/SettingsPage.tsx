@@ -14,6 +14,7 @@ import { DatabaseBackupsSection } from './DatabaseBackupsSection'
 import { SessionFilesSection } from './SessionFilesSection'
 import { RedisSection } from './RedisSection'
 import { RuntimeSection } from './RuntimeSection'
+import { UsageSection } from './UsageSection'
 import { TtsSection } from './TtsSection'
 import { AgentRulesSection } from './AgentRulesSection'
 import { CustomTypesSection } from './CustomTypesSection'
@@ -39,6 +40,7 @@ const SECTION_MAP: Record<string, () => preact.JSX.Element> = {
   'session-files': SessionFilesSection,
   redis: RedisSection,
   runtime: RuntimeSection,
+  usage: UsageSection,
   tts: TtsSection,
   'agent-rules': AgentRulesSection,
   'custom-types': CustomTypesSection,

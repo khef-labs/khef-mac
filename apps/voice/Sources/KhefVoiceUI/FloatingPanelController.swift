@@ -23,7 +23,11 @@ final class FloatingPanelController: NSWindowController {
         // preferred size, which fights external resizers like Magnet. Leave
         // it default so AX-driven resize requests stick.
 
-        let defaultSize = NSSize(width: 440, height: 820)
+        // Wider than the design's 400pt minimum: the panel now carries the
+        // session list, a fixed-height composer with a five-button action row,
+        // and the reply history at once. At 440 the buttons crowded and reply
+        // text wrapped every few words.
+        let defaultSize = NSSize(width: 560, height: 860)
 
         // Plain NSWindow so the app behaves like a regular Mac app:
         // appears in Mission Control + Cmd+Tab, Magnet can snap to any

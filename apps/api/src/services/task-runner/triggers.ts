@@ -82,9 +82,8 @@ const OS_BANNER_TOGGLE_KEY = 'notifications.desktop.os_banner';
  * Recognized values:
  *   'self' — for evaluators that produce a per-match session id
  *     (e.g. archived_snapshot_count_per_session), take
- *     match.override.session_id (DB UUID) and resolve to the file UUID
- *     via sessions.session_id.
- *   '<uuid>' literal — assumed to be the file UUID; persisted as-is.
+ *     match.override.session_id and verify the session still exists.
+ *   literal — a session id, persisted as-is. Not necessarily UUID-shaped.
  */
 type TriggerJobRequestTemplate = KdagJobRequestBody & { notify_session_id?: 'self' | string };
 
@@ -258,7 +257,7 @@ export async function processTriggers(): Promise<ProcessTriggersResult> {
       const { notify_session_id, ...requestBody } = merged;
       const request: KdagJobRequestBody = requestBody;
 
-      const notifyLiveSessionId = await resolveNotifySessionId(
+      const notifySessionId = await resolveNotifySessionId(
         notify_session_id,
         match.override && typeof match.override === 'object' && 'session_id' in match.override
           ? (match.override.session_id as string | undefined)
@@ -271,7 +270,7 @@ export async function processTriggers(): Promise<ProcessTriggersResult> {
           request,
           {},
           { kind: 'trigger', id: trig.id },
-          { liveSessionId: notifyLiveSessionId }
+          { liveSessionId: notifySessionId }
         );
         await query(
           `UPDATE kdag.trigger_fires
@@ -345,8 +344,13 @@ async function fireNotification(
     return;
   }
 
-  const who = payload.sessionNickname || payload.sessionName || payload.sessionFileUuid.slice(0, 8);
-  const tokens = formatTokens(payload.contextWindowTokens);
+  const who = payload.sessionNickname || payload.sessionName || payload.sessionId.slice(0, 8);
+  // A null reading means the stored value predates the latest compaction and
+  // would quote a stale pre-compact high. Say nothing about the fill rather than
+  // state a number that is already wrong.
+  const tokens =
+    payload.contextWindowTokens !== null ? formatTokens(payload.contextWindowTokens) : null;
+  const fillPhrase = tokens !== null ? ` is at ${tokens}` : ' has grown';
 
   try {
     raiseNotification({
@@ -356,12 +360,14 @@ async function fireNotification(
       id: `trigger:${trig.id}:${dedupeKey}`,
       kind: 'session.context.advisory',
       severity: 'warning',
-      title: `Session ${who} is at ${tokens} with no fresh summary`,
+      // The cycle is the alert condition. The title carries a live token count,
+      // which must never drive the re-notify decision.
+      alert_key: `cycle:${dedupeKey}`,
+      title: `Session ${who}${fillPhrase} with no fresh summary`,
       body: `Summarize ${who} before /compact — context window crossed ${formatTokens(payload.thresholdTokens)}.`,
       meta: {
         trigger_id: trig.id,
-        session_db_id: payload.sessionDbId,
-        session_file_uuid: payload.sessionFileUuid,
+        session_id: payload.sessionId,
         session_nickname: payload.sessionNickname,
         context_window_tokens: payload.contextWindowTokens,
         threshold_tokens: payload.thresholdTokens,
@@ -382,9 +388,9 @@ async function fireNotification(
     const osBannerEnabled = await getBooleanSetting(OS_BANNER_TOGGLE_KEY, true);
     if (osBannerEnabled) {
       await postOsBanner({
-        sessionFileUuid: payload.sessionFileUuid,
+        sessionId: payload.sessionId,
         title: 'khef',
-        subtitle: `Session ${who} is at ${tokens}`,
+        subtitle: `Session ${who}${fillPhrase}`,
         body: `No fresh summary — summarize before /compact.`,
       });
     }
@@ -397,7 +403,7 @@ async function fireNotification(
     `UPDATE kdag.trigger_fires SET status = 'notified', resolved_at = NOW() WHERE id = $1`,
     [fireId],
   );
-  log.info({ triggerId: trig.id, fireId, sessionDbId: payload.sessionDbId, tokens }, 'Advisory notification raised');
+  log.info({ triggerId: trig.id, fireId, sessionId: payload.sessionId, tokens }, 'Advisory notification raised');
 }
 
 async function claimFire(triggerId: string, dedupeKey: string, windowStart: Date): Promise<{ id: string } | null> {
@@ -411,18 +417,17 @@ async function claimFire(triggerId: string, dedupeKey: string, windowStart: Date
   return row ?? null;
 }
 
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
- * Resolve a trigger seed's notify_session_id into the file UUID
- * (sessions.session_id) that kdag.jobs.notify_live_session_id stores and the
- * live-message service addresses by.
+ * Resolve a trigger seed's notify_session_id into the session id that
+ * kdag.jobs.notify_session_id stores and the live-message service
+ * addresses by.
  *
- *   'self' — look up via the match override's session_id (a DB UUID,
- *     sessions.id). Resolve to sessions.session_id (file UUID). Return null
- *     and warn if the session row is missing or the override didn't carry
- *     a session_id (evaluator misuse).
- *   '<uuid>' literal — assumed to be the file UUID. Return as-is.
+ *   'self' — take the match override's session_id and confirm the row still
+ *     exists. Return null and warn if it is gone, or if the override carried
+ *     no session_id (evaluator misuse).
+ *   literal — a session id, returned as-is. Session ids are not all
+ *     UUID-shaped, so no shape check is applied.
  *   undefined / null — no target. Return null.
  *
  * Never throws — caller-side resolution failure becomes a NULL persist and a
@@ -443,8 +448,10 @@ async function resolveNotifySessionId(
       );
       return null;
     }
-    const row = await querySingle<{ session_id: string }>(
-      'SELECT session_id FROM sessions WHERE id = $1',
+    // The evaluator override is already the session id, so this is an existence
+    // check — the session may have been deleted between fire and resolve.
+    const row = await querySingle<{ id: string }>(
+      'SELECT id FROM sessions WHERE id = $1',
       [matchSessionId],
     );
     if (!row) {
@@ -454,16 +461,11 @@ async function resolveNotifySessionId(
       );
       return null;
     }
-    return row.session_id;
+    return row.id;
   }
 
-  if (UUID_RE.test(raw)) {
-    return raw;
-  }
-
-  log.warn(
-    { triggerId, raw },
-    'notify_session_id is not "self" and not a valid UUID — skipping live message',
-  );
-  return null;
+  // A literal session id. Session ids are not all UUID-shaped — subagent
+  // transcripts use an `agent-<hex>` form — so this must not gate on uuid shape;
+  // it previously did, and silently dropped the live message for those targets.
+  return raw;
 }

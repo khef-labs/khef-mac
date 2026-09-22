@@ -58,12 +58,12 @@ describe('upsertSession diff-aware chunk write (DBG-002)', () => {
   });
 
   afterAll(async () => {
-    await client.query('DELETE FROM sessions WHERE session_id = $1', [SESSION_UUID]);
+    await client.query('DELETE FROM sessions WHERE id = $1', [SESSION_UUID]);
     await client.end();
   });
 
   beforeEach(async () => {
-    await client.query('DELETE FROM sessions WHERE session_id = $1', [SESSION_UUID]);
+    await client.query('DELETE FROM sessions WHERE id = $1', [SESSION_UUID]);
     reconcileSpy.mockClear();
   });
 
@@ -77,7 +77,7 @@ describe('upsertSession diff-aware chunk write (DBG-002)', () => {
 
   async function sessionDbId(): Promise<string> {
     const r = await client.query<{ id: string }>(
-      'SELECT id FROM sessions WHERE assistant_id = $1 AND session_id = $2',
+      'SELECT id FROM sessions WHERE assistant_id = $1 AND id = $2',
       [assistantId, SESSION_UUID]
     );
     return r.rows[0].id;

@@ -517,7 +517,10 @@ export function ProjectCodeReviewPage({ projectId }: Props) {
                   ) : (
                     <>
                       {(() => {
-                        const hasBody = selectedCommit?.body && selectedCommit.body.trim().length > 0
+                        // The subject truncates with an ellipsis in the header, so the
+                        // toggle is offered whenever a commit is selected - expanding
+                        // reveals the full subject even when there is no body.
+                        const canExpandMessage = !!selectedCommit
                         const initial = selectedCommit?.author?.trim().charAt(0).toUpperCase() || '?'
                         const s = selectedCommit?.stats
                         return (
@@ -531,12 +534,13 @@ export function ProjectCodeReviewPage({ projectId }: Props) {
                             >
                               {copiedSha ? <Check size={14} /> : <Copy size={14} />}
                             </button>
-                            {hasBody && (
+                            {canExpandMessage && (
                               <button
                                 type="button"
                                 class={styles.expandBodyToggle}
                                 onClick={() => setBodyExpanded(!bodyExpanded)}
-                                title={bodyExpanded ? 'Collapse message' : 'Expand message'}
+                                title={bodyExpanded ? 'Collapse message' : 'Show full commit message'}
+                                aria-expanded={bodyExpanded}
                               >
                                 {bodyExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
                               </button>
@@ -580,8 +584,11 @@ export function ProjectCodeReviewPage({ projectId }: Props) {
                     </button>
                   </div>
                 </div>
-                {selectedSha !== 'uncommitted' && bodyExpanded && selectedCommit?.body && (
-                  <div class={styles.commitBody}>{selectedCommit.body}</div>
+                {selectedSha !== 'uncommitted' && bodyExpanded && selectedCommit && (
+                  <div class={styles.commitBody}>
+                    <div class={styles.commitBodySubject}>{selectedCommit.message}</div>
+                    {selectedCommit.body?.trim() ? selectedCommit.body : null}
+                  </div>
                 )}
               </div>
 

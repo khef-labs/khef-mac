@@ -409,7 +409,7 @@ export function ChatPage({ id, isNew }: ChatPageProps) {
   // restart.
   useEffect(() => {
     if (!focusedActiveSession) return
-    const inActive = activeSessions.some(s => s.session_id === focusedActiveSession.session_id)
+    const inActive = activeSessions.some(s => s.id === focusedActiveSession.session_id)
     const inPinned = pinnedSessions.some(p => p.session_id === focusedActiveSession.session_id)
     if (!inActive && !inPinned) setFocusedActiveSession(null)
   }, [activeSessions, focusedActiveSession, pinnedSessions])
@@ -447,12 +447,12 @@ export function ChatPage({ id, isNew }: ChatPageProps) {
         // hidden ones so the user can re-pin a row they previously dismissed.
         const hidden = new Set(hiddenSessionIds)
         const visible = new Set([
-          ...activeSessions.map(s => s.session_id).filter(id => !hidden.has(id)),
+          ...activeSessions.map(s => s.id).filter(id => !hidden.has(id)),
           ...pinnedSessions.map(p => p.session_id).filter(id => !hidden.has(id)),
         ])
-        const fresh = (data.sessions || []).filter(s => !visible.has(s.session_id))
+        const fresh = (data.sessions || []).filter(s => !visible.has(s.id))
         setLookupResults(fresh.map(s => ({
-          session_id: s.session_id,
+          session_id: s.id,
           nickname: s.nickname,
           file_path: s.file_path,
           project_name: s.project?.name ?? null,
@@ -558,7 +558,7 @@ export function ChatPage({ id, isNew }: ChatPageProps) {
       const aT = a.first_seen_at ? Date.parse(a.first_seen_at) : 0
       const bT = b.first_seen_at ? Date.parse(b.first_seen_at) : 0
       if (aT !== bT) return aT - bT
-      return a.session_id.localeCompare(b.session_id)
+      return a.id.localeCompare(b.id)
     })
     const seen = new Set<string>()
     const out: Array<{
@@ -577,9 +577,9 @@ export function ChatPage({ id, isNew }: ChatPageProps) {
       })
     }
     for (const s of sortedActive) {
-      if (hidden.has(s.session_id) || seen.has(s.session_id)) continue
+      if (hidden.has(s.id) || seen.has(s.id)) continue
       out.push({
-        session_id: s.session_id,
+        session_id: s.id,
         nickname: s.nickname,
         file_path: s.file_path,
         project_name: s.project?.name ?? null,

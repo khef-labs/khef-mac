@@ -13,8 +13,8 @@ Named after `/rem` — same hygiene philosophy, applied to session summary conte
 
 `$ARGUMENTS` is one of:
 
-- A **session nickname** (e.g., `daveen`) — the common case. The most-recent session holding that nickname is resolved (live sessions win over ended ones). If you need to curate an older session that shares the nickname, pass that session's file UUID directly instead.
-- A **session file UUID** (from the JSONL filename) or a **database row ID** — targets one session directly.
+- A **session nickname** (e.g., `daveen`) — the common case. The most-recent session holding that nickname is resolved (live sessions win over ended ones). If you need to curate an older session that shares the nickname, pass that session's id directly instead.
+- A **session id** (the JSONL filename) — targets one session directly. Not always UUID-shaped: subagent transcripts use an `agent-<hex>` form.
 
 If omitted, ask which session to revise.
 
@@ -41,7 +41,7 @@ Call the Task tool with `subagent_type: session-historian` and a prompt that inc
 
 - **`STATUS: NO_SUMMARY`** → tell the user there is no summary to curate. Stop.
 - **`STATUS: NO_MCP`** → the agent had no khef MCP tools in this project's context. Tell the user to add `mcp__khef__*` to this project's `.claude/settings.local.json` allow list, then re-run `/rem-summary`. Stop.
-- **`STATUS: OK`** → continue to step 3. Capture from the report: `session_id`, `session_db_id`, `snapshot_id`, `archive_path`, `draft_path`, and `review_markers` (with any marker questions listed beneath the count). The agent does not report char counts — step 3 measures those from disk.
+- **`STATUS: OK`** → continue to step 3. Capture from the report: `session_id`, `snapshot_id`, `archive_path`, `draft_path`, and `review_markers` (with any marker questions listed beneath the count). The agent does not report char counts — step 3 measures those from disk.
 
 ### 3. Present the draft to the user
 
@@ -88,7 +88,7 @@ Only on approval:
      -d @/tmp/rem-summary-apply.json
    ```
 
-   (`<session_id>` — the file UUID or DB row ID both work.)
+   (`<session_id>` — the session id. Not always UUID-shaped: subagent transcripts use an `agent-<hex>` form.)
 5. Verify the response shows an updated `updated_at` timestamp.
 
 ### 5. Report
@@ -96,7 +96,7 @@ Only on approval:
 Tell the user:
 - The archive path (so they can recover the prior version).
 - Bytes saved: original vs final length, and the percentage reduction.
-- The session link: `http://localhost:5174/sessions/<session_db_id>`.
+- The session link: `http://localhost:5174/sessions/<session_id>`.
 
 ## Important Notes
 

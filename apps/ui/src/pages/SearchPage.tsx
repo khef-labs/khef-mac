@@ -55,6 +55,20 @@ const STATUS_FALLBACK: Record<string, string[]> = {
 }
 
 
+// Subagent session transcripts are named `agent-<hex>`, not a UUID. Accepting that
+// shape here is what lets one be pasted into the id box at all — the id lookup is
+// gated on this parser, so a session id it rejects never reaches whatIsIt().
+// Deliberately narrow: a bare hex word would collide with ordinary search terms.
+//
+// This parser also accepts a comma-separated list, but the multi-id path is
+// memory-only by design (no cross-entity fallback), so `agent-a,agent-b` resolves
+// nothing. Single paste is the supported way to reach a session.
+const AGENT_ID_PATTERN = /^agent-[0-9a-f]+$/i
+
+function isPasteableId(token: string): boolean {
+  return UUID_PATTERN.test(token) || AGENT_ID_PATTERN.test(token)
+}
+
 function parseMemoryIdQuery(value: string): string[] | null {
   if (!value) return null
   const tokens = value
@@ -64,7 +78,7 @@ function parseMemoryIdQuery(value: string): string[] | null {
     .filter(Boolean)
 
   if (tokens.length === 0) return null
-  if (!tokens.every((token) => UUID_PATTERN.test(token))) return null
+  if (!tokens.every(isPasteableId)) return null
 
   return tokens
 }
@@ -141,6 +155,7 @@ export function SearchPage() {
     subtype: params.get('subtype') || '',
     tag: params.get('tag') || '',
     handle: params.get('handle') || '',
+    externalUrl: params.get('external_url') || '',
     status: params.get('status') || '',
     // Searching defaults to relevance; otherwise default to newest. The API
     // picks relevance when `q` is present and `sort` is undefined, but the UI
@@ -272,6 +287,7 @@ export function SearchPage() {
       if (newFilters.subtype) params.set('subtype', newFilters.subtype)
       if (newFilters.tag) params.set('tag', newFilters.tag)
       if (newFilters.handle) params.set('handle', newFilters.handle)
+      if (newFilters.externalUrl) params.set('external_url', newFilters.externalUrl)
       if ((newFilters.type || newFilters.subtype) && newFilters.status) params.set('status', newFilters.status)
       // Only include sort in URL when it diverges from the current context's
       // default: relevance while searching, created_at otherwise. Keeps shared
@@ -643,18 +659,28 @@ export function SearchPage() {
   // Handle query change
   const handleQueryChange = useCallback(
     (newQuery: string) => {
+      const wasSearching = query.trim().length > 0
+      const willSearch = newQuery.trim().length > 0
+      let nextFilters = filters
+      if (!wasSearching && willSearch && filters.sort === 'created_at') {
+        nextFilters = { ...filters, sort: 'relevance' }
+      } else if (wasSearching && !willSearch && filters.sort === 'relevance') {
+        nextFilters = { ...filters, sort: 'created_at' }
+      }
+
       setQuery(newQuery)
+      setFilters(nextFilters)
       setMissingMemoryCount(0)
       const ids = parseMemoryIdQuery(newQuery)
       setMemoryIdFilter(ids ?? [])
-      updateUrl(newQuery, filters)
+      updateUrl(newQuery, nextFilters)
     },
-    [filters, updateUrl]
+    [query, filters, updateUrl]
   )
 
   const handleClearAll = useCallback(() => {
     const emptyFilters: FilterValues = {
-      project_ids: '', type: '', subtype: '', tag: '', handle: '',
+      project_ids: '', type: '', subtype: '', tag: '', handle: '', externalUrl: '',
       // handleClearAll also wipes the query, so the non-search default applies.
       status: '', sort: 'created_at', date: '', date_from: '', date_to: '',
       date_range_mode: false, pinned: '', syncedClaude: '', syncedCodex: '',
@@ -1086,13 +1112,23 @@ export function SearchPage() {
       // Memory semantic search
       if (urlMode === 'semantic' && urlQuery) {
         try {
-          const response = await vectorSearch({
-            q: urlQuery,
-            project_id: urlFilters.project_ids || undefined,
-            type: ((urlFilters.subtype || urlFilters.type) as MemoryType) || undefined,
-            limit: 20,
-            compact: true,
-          })
+          const response = urlFilters.externalUrl
+            ? await searchMemories({
+                q: urlQuery,
+                mode: 'semantic',
+                project_id: urlFilters.project_ids || undefined,
+                type: ((urlFilters.subtype || urlFilters.type) as MemoryType) || undefined,
+                externalUrl: urlFilters.externalUrl,
+                limit: 20,
+                compact: true,
+              })
+            : await vectorSearch({
+                q: urlQuery,
+                project_id: urlFilters.project_ids || undefined,
+                type: ((urlFilters.subtype || urlFilters.type) as MemoryType) || undefined,
+                limit: 20,
+                compact: true,
+              })
           if (cancelled) return
           clearAllResults()
           setMemories(response.memories)
@@ -1123,6 +1159,7 @@ export function SearchPage() {
           type: ((urlFilters.subtype || urlFilters.type) as MemoryType) || undefined,
           tag: urlFilters.tag || undefined,
           handle: urlFilters.handle || undefined,
+          externalUrl: urlFilters.externalUrl || undefined,
           status: (urlFilters.type || urlFilters.subtype) ? urlFilters.status || undefined : undefined,
           sort: urlFilters.sort as 'relevance' | 'updated_at' | 'created_at' | 'title',
           compact: true,
@@ -1147,7 +1184,7 @@ export function SearchPage() {
     }
 
     const hasFilters =
-      urlQuery || urlFilters.project_ids || urlFilters.type || urlFilters.subtype || urlFilters.tag || urlFilters.handle ||
+      urlQuery || urlFilters.project_ids || urlFilters.type || urlFilters.subtype || urlFilters.tag || urlFilters.handle || urlFilters.externalUrl ||
       urlFilters.status || urlFilters.pinned || urlFilters.syncedClaude || urlFilters.syncedCodex || urlFilters.date || urlFilters.date_from || urlFilters.date_to
 
     if (!hasFilters && memoryIdFilter.length === 0) {
@@ -1184,7 +1221,7 @@ export function SearchPage() {
   }, [searchString, memoryIdFilter, refreshKey, setLocation])
 
   const hasQuery = !!(
-    urlQuery || urlFilters.project_ids || urlFilters.type || urlFilters.subtype || urlFilters.tag || urlFilters.handle ||
+    urlQuery || urlFilters.project_ids || urlFilters.type || urlFilters.subtype || urlFilters.tag || urlFilters.handle || urlFilters.externalUrl ||
     urlFilters.status || urlFilters.pinned || urlFilters.syncedClaude || urlFilters.syncedCodex || urlFilters.date || urlFilters.date_from || urlFilters.date_to
   )
   // A UUID query resolves to an entity card (or memory results) regardless of
@@ -1506,7 +1543,7 @@ export function SearchPage() {
 
       {searchMode === 'semantic' && !isIdQuery && searchCollection === 'memories' && (
         <div class={styles.searchHint}>
-          Using semantic search. Only query, project, and type filters are supported. Press Enter to search.
+          Using semantic search. Query, project, type, and external URL filters are supported. Press Enter to search.
         </div>
       )}
 

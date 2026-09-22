@@ -1,5 +1,6 @@
 import { FastifyPluginAsync } from 'fastify';
-import { query } from '../db/client';
+import { getClient, query } from '../db/client';
+import { computeContextBudget, resolveBudgetMemories } from '../services/context-budget';
 import { CreateProjectInput, UpdateProjectInput, FullProjectInput, Project, SessionContext, MemorySummary, MemoryTypeRecord, MemoryTypeStatus } from '../types';
 import { slugify, isValidHandle } from '../utils/slugify';
 import { generateExcerpt } from '../utils/excerpt';
@@ -11,6 +12,18 @@ import { getHiddenProjectHandles } from '../utils/hidden-projects';
  * Tries handle first, then falls back to UUID
  * Lookups are case-insensitive (handles are stored lowercase)
  */
+/**
+ * Median of an ascending-sorted array. Even counts average the two middle
+ * values rather than reporting the lower one, which understated the figure for
+ * every project with an even number of measured sessions.
+ */
+export function medianOf(sorted: number[]): number | null {
+  if (sorted.length === 0) return null;
+  const mid = sorted.length >> 1;
+  if (sorted.length % 2 === 1) return sorted[mid];
+  return Math.round((sorted[mid - 1] + sorted[mid]) / 2);
+}
+
 export async function resolveProject(identifier: string): Promise<Project | null> {
   // Try to find by handle first (lowercase for case-insensitive match)
   let projects = await query<Project>(
@@ -258,9 +271,36 @@ const projectRoutes: FastifyPluginAsync = async (fastify) => {
   // PATCH - Partial update (all fields optional)
   fastify.patch('/:projectId', async (request, reply) => {
     const { projectId } = request.params as { projectId: string };
-    const { name, display_name, description, path, is_favorite } = request.body as UpdateProjectInput & { is_favorite?: boolean };
+    const { name, handle, display_name, description, path, is_favorite } = request.body as UpdateProjectInput & { is_favorite?: boolean };
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(projectId)) {
       return reply.code(400).send({ error: 'projectId must be a UUID' });
+    }
+
+    if (handle !== undefined) {
+      if (!isValidHandle(handle)) {
+        return reply.code(400).send({
+          error: 'Invalid handle format. Handle must be lowercase alphanumeric with hyphens only (e.g., "my-project")'
+        });
+      }
+
+      const current = await query<Project>('SELECT handle FROM projects WHERE id = $1', [projectId]);
+      if (current.length === 0) {
+        return reply.code(404).send({ error: 'Project not found' });
+      }
+
+      // Protect the reserved "user" project handle - seeds and cross-project
+      // relations resolve it by handle
+      if (current[0].handle === 'user' && handle !== 'user') {
+        return reply.code(400).send({ error: 'Cannot rename the reserved "user" project handle' });
+      }
+
+      const taken = await query<Project>(
+        'SELECT id FROM projects WHERE handle = $1 AND id != $2',
+        [handle, projectId]
+      );
+      if (taken.length > 0) {
+        return reply.code(409).send({ error: 'Project with this handle already exists' });
+      }
     }
 
     // Build SET clause dynamically to handle boolean fields properly
@@ -270,6 +310,10 @@ const projectRoutes: FastifyPluginAsync = async (fastify) => {
     if (name !== undefined) {
       params.push(name);
       sets.push(`name = $${params.length}`);
+    }
+    if (handle !== undefined) {
+      params.push(handle);
+      sets.push(`handle = $${params.length}`);
     }
     if (display_name !== undefined) {
       params.push(display_name);
@@ -314,21 +358,38 @@ const projectRoutes: FastifyPluginAsync = async (fastify) => {
       return reply.code(400).send({ error: 'projectId must be a UUID' });
     }
 
-    // Protect reserved "user" project from deletion
-    const existing = await query<Project>('SELECT * FROM projects WHERE id = $1', [projectId]);
-    if (existing.length === 0) {
-      return reply.code(404).send({ error: 'Project not found' });
-    }
-    if (existing[0].handle === 'user') {
-      return reply.code(403).send({
-        error: 'Cannot delete the reserved "user" project. This project holds general/user memories.'
-      });
-    }
+    const client = await getClient();
+    try {
+      await client.query('BEGIN');
+      // Lock the parent so new memories cannot be inserted via its FK while we
+      // capture the IDs that the project delete will cascade away.
+      const existing = await client.query<Project>(
+        'SELECT * FROM projects WHERE id = $1 FOR UPDATE', [projectId]
+      );
+      if (existing.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return reply.code(404).send({ error: 'Project not found' });
+      }
+      if (existing.rows[0].handle === 'user') {
+        await client.query('ROLLBACK');
+        return reply.code(403).send({
+          error: 'Cannot delete the reserved "user" project. This project holds general/user memories.'
+        });
+      }
 
-    await query(
-      'DELETE FROM projects WHERE id = $1',
-      [projectId]
-    );
+      await client.query(
+        `INSERT INTO vector_delete_queue (memory_id)
+         SELECT id FROM memories WHERE project_id = $1`,
+        [projectId]
+      );
+      await client.query('DELETE FROM projects WHERE id = $1', [projectId]);
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
 
     return reply.code(204).send();
   });
@@ -715,6 +776,54 @@ const projectRoutes: FastifyPluginAsync = async (fastify) => {
   });
 
   // GET /api/projects/:projectId/graph - Project-level graph visualization
+  /**
+   * GET /api/projects/:projectId/context-budget - The project's context budget:
+   * every session of a project starts with the same instruction set, so the
+   * per-input estimates are computed once from the project path, and the
+   * baseline comes from the project's most recently measured session with
+   * min/median/max over all measured sessions.
+   */
+  fastify.get('/:projectId/context-budget', async (request, reply) => {
+    const { projectId } = request.params as { projectId: string };
+    const project = await resolveProject(projectId);
+    if (!project) {
+      return reply.code(404).send({ error: 'Project not found' });
+    }
+    const measured = await query<{
+      id: string;
+      context_baseline_tokens: string;
+      context_baseline_at: Date | null;
+      context_baseline_shared_tokens: string | null;
+    }>(
+      `SELECT id, context_baseline_tokens, context_baseline_at, context_baseline_shared_tokens
+         FROM sessions
+        WHERE project_id = $1 AND context_baseline_tokens IS NOT NULL
+        ORDER BY context_baseline_at DESC NULLS LAST, started_at DESC`,
+      [project.id]
+    );
+    const values = measured.map((r) => parseInt(r.context_baseline_tokens, 10)).filter((n) => Number.isFinite(n));
+    const sorted = [...values].sort((a, b) => a - b);
+    const latest = measured[0] ?? null;
+    const budget = await computeContextBudget({
+      projectPath: project.path ?? null,
+      baselineTokens: latest ? parseInt(latest.context_baseline_tokens, 10) : null,
+      baselineAt: latest?.context_baseline_at ?? null,
+      baselineSharedTokens: latest?.context_baseline_shared_tokens != null ? parseInt(latest.context_baseline_shared_tokens, 10) : null,
+    });
+    await resolveBudgetMemories(budget, project.id);
+    return {
+      project_id: project.id,
+      budget,
+      baseline_stats: {
+        sessions_measured: sorted.length,
+        latest_session_id: latest?.id ?? null,
+        min: sorted.length ? sorted[0] : null,
+        median: medianOf(sorted),
+        max: sorted.length ? sorted[sorted.length - 1] : null,
+      },
+    };
+  });
+
   fastify.get('/:projectId/graph', async (request, reply) => {
     const { projectId } = request.params as { projectId: string };
     const { max_nodes = '100', max_edges = '200', compact = 'true', format = 'json', type, tag } = request.query as {

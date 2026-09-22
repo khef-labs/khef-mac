@@ -52,8 +52,8 @@ function formatRelativeTime(iso: string): string {
 
 function hrefFor(n: Notification): string | null {
   if (n.kind === 'session.context') {
-    const dbId = n.meta?.session_db_id as string | undefined
-    if (dbId) return `/sessions/${dbId}`
+    const sessionId = n.meta?.session_id as string | undefined
+    if (sessionId) return `/sessions/${sessionId}`
   }
   return null
 }

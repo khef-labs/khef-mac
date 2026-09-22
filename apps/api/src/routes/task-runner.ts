@@ -852,40 +852,42 @@ export default async function taskRunnerRoutes(fastify: FastifyInstance) {
 
       // Resolve a human-readable label per match so the dry-run can name the
       // matched sessions, not just count them. Dedupe keys begin with
-      // "session:<uuid>" but may carry more segments (the advisory key is
-      // "session:<uuid>:summary:...:compaction:...:threshold:...:step:..."), so
-      // extract ONLY the uuid segment between "session:" and the next ":".
-      // (Taking the whole tail as the id sent a non-UUID into the ANY($1::uuid[])
-      // query — a 500 for any multi-segment key.)
-      const sessionDbIdOf = (dedupeKey: string): string | null => {
+      // "session:<id>" but may carry more segments (the advisory key is
+      // "session:<id>:summary:...:compaction:...:threshold:...:step:..."), so
+      // extract ONLY the id segment between "session:" and the next ":".
+      // (Taking the whole tail as the id sent a malformed value into the lookup —
+      // a 500 for any multi-segment key.) Session ids are not all UUID-shaped:
+      // subagent transcripts use an agent-<hex> form, which is why the query
+      // casts to text[] rather than uuid[].
+      const sessionIdOf = (dedupeKey: string): string | null => {
         if (!dedupeKey.startsWith('session:')) return null;
         const rest = dedupeKey.slice('session:'.length);
         const colon = rest.indexOf(':');
         return colon === -1 ? rest : rest.slice(0, colon);
       };
 
-      const sessionDbIds = matches
-        .map(m => sessionDbIdOf(m.dedupeKey))
+      const sessionIds = matches
+        .map(m => sessionIdOf(m.dedupeKey))
         .filter((v): v is string => v !== null);
 
-      const labelByDbId = new Map<string, string>();
-      if (sessionDbIds.length > 0) {
-        const rows = await query<{ id: string; nickname: string | null; session_id: string }>(
-          `SELECT id, nickname, session_id FROM sessions WHERE id = ANY($1::uuid[])`,
-          [sessionDbIds]
+      const labelBySessionId = new Map<string, string>();
+      if (sessionIds.length > 0) {
+        const rows = await query<{ nickname: string | null; id: string }>(
+          `SELECT id, nickname FROM sessions WHERE id = ANY($1::text[])`,
+          [sessionIds]
         );
         for (const r of rows) {
-          labelByDbId.set(
+          labelBySessionId.set(
             r.id,
-            r.nickname ?? `session ${r.session_id.slice(0, 8)}`
+            r.nickname ?? `session ${r.id.slice(0, 8)}`
           );
         }
       }
 
       const labelFor = (dedupeKey: string): string | null => {
-        const dbId = sessionDbIdOf(dedupeKey)
-        if (dbId === null) return null;
-        return labelByDbId.get(dbId) ?? `session ${dbId.slice(0, 8)}`;
+        const sessionId = sessionIdOf(dedupeKey)
+        if (sessionId === null) return null;
+        return labelBySessionId.get(sessionId) ?? `session ${sessionId.slice(0, 8)}`;
       };
 
       return reply.send({

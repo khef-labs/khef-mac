@@ -1,7 +1,11 @@
 import path from 'path';
 import { Chunker, ChunkResult, ChunkerOptions } from '../types';
 import { estimateTokenCount } from './token-aware';
-import { TokenAwareChunker } from './token-aware';
+import {
+  TokenAwareChunker,
+  assertChunkWindow,
+  TOKEN_AWARE_DEFAULTS,
+} from './token-aware';
 
 const LANGUAGE_MAP: Record<string, string> = {
   // Primary languages
@@ -90,9 +94,32 @@ export class ASTSidecarChunker implements Chunker {
   }
 
   chunk(text: string, options?: ChunkerOptions): ChunkResult[] {
-    // Detect language from file path
+    // Clear the one-shot file path FIRST. Validation below can throw, and if it
+    // threw while currentFilePath was still set, a caller who caught the error
+    // and retried would silently inherit the stale path from the failed call.
     const filePath = this.currentFilePath;
-    this.currentFilePath = null; // reset after use
+    this.currentFilePath = null;
+
+    // Validate before any sidecar work, including both fallback paths below.
+    //
+    // An invalid size here is not merely wrong, it is expensive: maxChunkSize is
+    // floor(chunkSizeTokens * 3.2 * 0.50), so zero or a negative reaches the
+    // Python sidecar as a non-advancing max_chars and can burn the full 30s
+    // curl timeout before falling back, while NaN serializes to null and the
+    // sidecar may answer with malformed chunks.
+    //
+    // The window validated is the EFFECTIVE fallback window, with
+    // TokenAwareChunker's own defaults filled in for anything the caller left
+    // unnamed. Validating only the named fields would let a size like 10 pass
+    // here, succeed whenever the sidecar answers, and throw from the fallback
+    // whenever it does not — identical options whose validity depends on
+    // sidecar health. Guarding at the entry also keeps the RangeError
+    // attributed to the chunker the caller selected.
+    assertChunkWindow(
+      options?.chunkSizeTokens ?? TOKEN_AWARE_DEFAULTS.chunkSizeTokens,
+      options?.overlapTokens ?? TOKEN_AWARE_DEFAULTS.overlapTokens,
+      options?.modelName ?? 'default'
+    );
 
     if (!filePath) {
       return this.fallback.chunk(text, options);

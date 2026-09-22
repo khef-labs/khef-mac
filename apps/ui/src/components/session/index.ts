@@ -1,6 +1,7 @@
 export { ActiveSessionsBanner } from './ActiveSessionsBanner'
 export { ArchiveBadge } from './ArchiveBadge'
 export { ChatInput } from './ChatInput'
+export { ContextBudgetPanel } from './ContextBudgetPanel'
 export { SessionFiltersPanel } from './SessionFiltersPanel'
 export type { SessionFilterValues } from './SessionFiltersPanel'
 export { SessionTerminal } from './SessionTerminal'

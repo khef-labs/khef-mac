@@ -42,12 +42,12 @@ describe('session identities', () => {
 
   async function cleanupRows() {
     await client.query(`DELETE FROM session_identities WHERE normalized_name IN ('hana', 'daveen')`);
-    await client.query(`DELETE FROM sessions WHERE session_id = ANY($1::text[])`, [[S1, S2, S3, S4]]);
+    await client.query(`DELETE FROM sessions WHERE id = ANY($1::text[])`, [[S1, S2, S3, S4]]);
   }
 
   async function insertSession(sessionId: string, nickname: string | null, status: string) {
     const result = await client.query<{ id: string }>(
-      `INSERT INTO sessions (session_id, assistant_id, file_path, nickname, status, last_seen_at, first_seen_at)
+      `INSERT INTO sessions (id, assistant_id, file_path, nickname, status, last_seen_at, first_seen_at)
        VALUES ($1, $2, $3, $4, $5, NOW(), NOW())
        RETURNING id`,
       [sessionId, assistantId, `/tmp/${sessionId}.jsonl`, nickname, status]
@@ -96,13 +96,13 @@ describe('session identities', () => {
     const body = JSON.parse(response.payload);
     expect(body.identity.normalized_name).toBe('hana');
     expect(body.identity.current_session_id).toBe(s2DbId);
-    expect(body.previous_holder.session_db_id).toBe(s1DbId);
-    expect(body.current_holder.session_db_id).toBe(s2DbId);
-    expect(body.members.map((m: any) => m.session_db_id).sort()).toEqual([s1DbId, s2DbId].sort());
+    expect(body.previous_holder.session_id).toBe(s1DbId);
+    expect(body.current_holder.session_id).toBe(s2DbId);
+    expect(body.members.map((m: any) => m.session_id).sort()).toEqual([s1DbId, s2DbId].sort());
     expect(body.artifact_counts).toEqual({ summaries: 1, compactions: 1 });
 
     const sessions = await client.query<{ session_id: string; nickname: string | null }>(
-      `SELECT session_id, nickname FROM sessions WHERE session_id = ANY($1::text[]) ORDER BY session_id`,
+      `SELECT id AS session_id, nickname FROM sessions WHERE id = ANY($1::text[]) ORDER BY id`,
       [[S1, S2]]
     );
     expect(sessions.rows).toEqual([
@@ -174,7 +174,7 @@ describe('session identities', () => {
     expect(second.statusCode).toBe(200);
     const body = JSON.parse(second.payload);
     expect(body.previous_holder).toBeNull();
-    expect(body.current_holder.session_db_id).toBe(s2DbId);
+    expect(body.current_holder.session_id).toBe(s2DbId);
     expect(body.members).toHaveLength(1);
 
     const events = await client.query<{ count: string }>(
@@ -198,7 +198,7 @@ describe('session identities', () => {
     });
     expect(first.statusCode).toBe(200);
 
-    await client.query(`UPDATE sessions SET status = 'inactive' WHERE session_id = $1`, [S2]);
+    await client.query(`UPDATE sessions SET status = 'inactive' WHERE id = $1`, [S2]);
 
     const second = await app.inject({
       method: 'POST',
@@ -208,10 +208,10 @@ describe('session identities', () => {
     expect(second.statusCode).toBe(200);
 
     const sessions = await client.query<{ session_id: string; nickname: string | null }>(
-      `SELECT session_id, nickname
+      `SELECT id AS session_id, nickname
          FROM sessions
-        WHERE session_id = ANY($1::text[])
-        ORDER BY session_id`,
+        WHERE id = ANY($1::text[])
+        ORDER BY id`,
       [[S1, S2, S4]]
     );
     expect(sessions.rows).toEqual([

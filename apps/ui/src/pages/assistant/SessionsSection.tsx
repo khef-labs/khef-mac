@@ -1,89 +1,43 @@
-import { useState, useEffect, useCallback, useMemo } from 'preact/hooks'
+import { useState, useEffect, useCallback, useMemo, useRef } from 'preact/hooks'
 import { Link, useLocation } from 'wouter-preact'
-import { RefreshCw, Search, X, ArrowUp, ArrowDown, Trash2 } from 'lucide-preact'
+import { Search, X, Trash2, AlignLeft, EyeOff } from 'lucide-preact'
 import clsx from 'clsx'
-import { getSessionProjects, getSessionSyncStatus, getSyncedSessions, getActiveSessions, scanActiveSessions, bulkDeleteSessions, createKdagJob, runKdagJob } from '../../lib/api'
+import { getSessionProjects, getSessionSyncStatus, getSyncedSessions, getActiveSessions, bulkDeleteSessions, createKdagJob, runKdagJob, getSessionSummary } from '../../lib/api'
 import { formatBytes, formatRelativeTime } from '../../lib/format'
 import { setSessionNavContext } from '../../lib/sessionNavContext'
-import type { SessionProject, SessionSyncStatus, ActiveSession, SyncedSession } from '../../types'
+import type { SessionProject, SessionSyncStatus, ActiveSession, SyncedSession, SessionSummary } from '../../types'
 import { cardStyles, ConfirmModal, useToast } from '../../components/ui'
 import { SessionContextMenu } from '../../components/shared/SessionContextMenu'
 import { useDebounce } from '../../hooks'
 import styles from './SessionsSection.module.css'
+
+// Room the peek needs below a marker before it opens downward. The panel is
+// bounded: its body clamps to ~6 lines (115px measured) and a long description
+// adds ~96px, so ~270px is the worst case. Below this it opens upward instead.
+const PEEK_CLEARANCE_PX = 280
 
 interface Props {
   handle: string
   initialProjectFilter?: string
 }
 
-function cleanProjectDir(dir: string): string {
-  const cleaned = dir.replace(/^-Users-[^-]+-?/, '').replace(/-/g, '/')
-  return (cleaned || dir).toLowerCase()
-}
 
-function formatDurationDays(firstSeen: string | null): string {
-  if (!firstSeen) return ''
-  const ms = Date.now() - new Date(firstSeen).getTime()
-  const days = Math.floor(ms / 86400000)
-  if (days === 0) return 'today'
-  return `${days}d`
-}
 
 /** Map model ID to max context window size in tokens */
-function getContextWindowSize(model: string | null): number | null {
-  if (!model) return null
-  if (model.startsWith('claude-opus-4')) return 1_000_000
-  if (model.startsWith('claude-sonnet-4')) return 200_000
-  if (model.startsWith('claude-haiku-4')) return 200_000
-  if (model.startsWith('claude-3')) return 200_000
-  if (model.includes('gpt-4o') || model.includes('gpt-4')) return 128_000
-  if (model.includes('o3') || model.includes('o4')) return 200_000
-  return null
-}
 
-function formatTokenCount(tokens: number): string {
-  if (tokens >= 1_000_000) {
-    const m = tokens / 1_000_000
-    return m === Math.floor(m) ? `${m}M` : `${m.toFixed(1)}M`
-  }
-  if (tokens >= 1_000) return `${Math.round(tokens / 1_000)}k`
-  return String(tokens)
-}
 
 const GROUP_PAGE_SIZE = 10
 
 type SortField = 'name' | 'updated'
 type SortDir = 'asc' | 'desc'
 
-type ActiveSortField = 'context' | 'name' | 'duration'
+function isLowSignalSession(session: { id: string; nickname?: string | null }): boolean {
+  return !session.nickname || /^agent-/i.test(session.nickname) || /^agent-/i.test(session.id)
+}
+
 
 /** Context tokens used by an active session, 0 when unknown (sorts last on desc) */
-function activeContextTokens(s: ActiveSession): number {
-  return s.transcript?.context_window_tokens ?? 0
-}
 
-function sortActiveSessions(
-  sessions: ActiveSession[],
-  field: ActiveSortField,
-  dir: SortDir
-): ActiveSession[] {
-  return [...sessions].sort((a, b) => {
-    let cmp: number
-    if (field === 'name') {
-      const aN = (a.nickname || a.session_id).toLowerCase()
-      const bN = (b.nickname || b.session_id).toLowerCase()
-      cmp = aN.localeCompare(bN)
-    } else if (field === 'duration') {
-      const aT = a.first_seen_at ? new Date(a.first_seen_at).getTime() : Date.now()
-      const bT = b.first_seen_at ? new Date(b.first_seen_at).getTime() : Date.now()
-      // older first_seen_at = longer duration; invert so larger duration is "bigger"
-      cmp = bT - aT
-    } else {
-      cmp = activeContextTokens(a) - activeContextTokens(b)
-    }
-    return dir === 'desc' ? -cmp : cmp
-  })
-}
 
 interface ProjectGroup {
   name: string
@@ -117,8 +71,8 @@ function sortGroups(
 ): ProjectGroup[] {
   return [...groups].sort((a, b) => {
     // Groups containing any active session float to top
-    const aHasActive = a.sessions.some(s => activeIds.has(s.session_id))
-    const bHasActive = b.sessions.some(s => activeIds.has(s.session_id))
+    const aHasActive = a.sessions.some(s => activeIds.has(s.id))
+    const bHasActive = b.sessions.some(s => activeIds.has(s.id))
     if (aHasActive !== bHasActive) return aHasActive ? -1 : 1
 
     const cmp = field === 'name'
@@ -136,8 +90,8 @@ function sortSessions(
 ): SyncedSession[] {
   return [...sessions].sort((a, b) => {
     // Active sessions always come first regardless of sort
-    const aActive = activeIds.has(a.session_id)
-    const bActive = activeIds.has(b.session_id)
+    const aActive = activeIds.has(a.id)
+    const bActive = activeIds.has(b.id)
     if (aActive !== bActive) return aActive ? -1 : 1
 
     let cmp: number
@@ -162,15 +116,13 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
   // Search
   const [searchQuery, setSearchQuery] = useState('')
   const debouncedQuery = useDebounce(searchQuery, 300)
-  const [searchMode, setSearchMode] = useState<'summary' | 'content'>('summary')
 
   // Filters
   const [projectFilter, setProjectFilter] = useState<string>(initialProjectFilter)
-  const [nicknameFilter, setNicknameFilter] = useState<string>('')
+  const [hideAgentSessions, setHideAgentSessions] = useState(true)
 
   // Active sessions
   const [activeSessions, setActiveSessions] = useState<ActiveSession[]>([])
-  const [isScanning, setIsScanning] = useState(false)
   const [contextMenu, setContextMenu] = useState<{ sessionId: string; nickname?: string; position: { x: number; y: number } } | null>(null)
 
   // Recent sessions
@@ -179,12 +131,20 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
   const [recentLoading, setRecentLoading] = useState(true)
 
   // Sort state
-  const [projectSort, setProjectSort] = useState<{ field: SortField; dir: SortDir }>({ field: 'updated', dir: 'desc' })
+  // Project group ordering is fixed; the single sort select drives sessions.
+  const [projectSort] = useState<{ field: SortField; dir: SortDir }>({ field: 'updated', dir: 'desc' })
   const [sessionSort, setSessionSort] = useState<{ field: SortField; dir: SortDir }>({ field: 'updated', dir: 'desc' })
-  const [activeSort, setActiveSort] = useState<{ field: ActiveSortField; dir: SortDir }>({ field: 'context', dir: 'desc' })
 
   // Per-project pagination (keyed by project handle/name)
   const [groupPages, setGroupPages] = useState<Record<string, number>>({})
+
+  // Summary marker + peek. `peek` is the row whose panel is open; `pinned` marks
+  // a click-opened panel that survives mouseleave. Snapshots are cached per
+  // session id for the page's lifetime so re-hovering never refetches; the short
+  // description needs no fetch because it already rides on the list row.
+  const [hasSummaryOnly, setHasSummaryOnly] = useState(false)
+  const [peek, setPeek] = useState<{ sessionId: string; pinned: boolean; up: boolean } | null>(null)
+  const [summaries, setSummaries] = useState<Map<string, SessionSummary | 'loading' | null>>(new Map())
 
   // Load active sessions
   useEffect(() => {
@@ -214,11 +174,12 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
       params.project = projectFilter
     }
     if (debouncedQuery.length >= 2) {
-      if (searchMode === 'content') {
-        params.q = debouncedQuery
-      } else {
-        params.meta_q = debouncedQuery
-      }
+      // One field, one scope: meta_q already spans name, nickname, summary label
+      // and project, which is what the redesign's single search box promises.
+      params.meta_q = debouncedQuery
+    }
+    if (hasSummaryOnly) {
+      params.has_summary = true
     }
     getSyncedSessions(params)
       .then((data) => {
@@ -229,22 +190,26 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
       .catch(() => {})
       .finally(() => { if (mounted) setRecentLoading(false) })
     return () => { mounted = false }
-  }, [handle, projectFilter, searchMode, debouncedQuery])
-
-  // Both search modes are server-side now; the nickname input still filters
-  // the loaded set client-side.
-  const filteredRecent = useMemo(() => {
-    let result = recentSessions
-    if (nicknameFilter) {
-      const nf = nicknameFilter.toLowerCase()
-      result = result.filter(s => (s.nickname || '').toLowerCase().includes(nf))
-    }
-    return result
-  }, [recentSessions, nicknameFilter])
+  }, [handle, projectFilter, debouncedQuery, hasSummaryOnly])
 
   const activeSessionIds = useMemo(
-    () => new Set(activeSessions.map(s => s.session_id)),
+    () => new Set(activeSessions.flatMap(s => [s.id, s.transcript?.synced_session_id].filter(Boolean) as string[])),
     [activeSessions]
+  )
+
+  const visibleActiveSessions = useMemo(
+    () => activeSessions.filter(session => !hideAgentSessions || !isLowSignalSession(session)),
+    [activeSessions, hideAgentSessions]
+  )
+
+  // Search modes and the name filter are server-side. The two local filters
+  // remove live rows (shown together above) and background-agent transcripts.
+  const filteredRecent = useMemo(
+    () => recentSessions.filter(session =>
+      !activeSessionIds.has(session.id) &&
+      (!hideAgentSessions || !isLowSignalSession(session))
+    ),
+    [recentSessions, activeSessionIds, hideAgentSessions]
   )
 
   const allProjectNames = useMemo(() => {
@@ -271,28 +236,103 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
     return sortedGroups.flatMap(g => g.sessions.map(s => String(s.id)))
   }, [sortedGroups])
 
-  // Filter active sessions by search query, then sort by the chosen field
-  const filteredActive = useMemo(() => {
-    let result = activeSessions
-    if (debouncedQuery) {
-      const q = debouncedQuery.toLowerCase()
-      result = activeSessions.filter(s => {
-        const nick = (s.nickname || '').toLowerCase()
-        const proj = (s.project?.handle || s.project?.name || '').toLowerCase()
-        const sid = s.session_id.toLowerCase()
-        return nick.includes(q) || proj.includes(q) || sid.includes(q)
-      })
-    }
-    return sortActiveSessions(result, activeSort.field, activeSort.dir)
-  }, [activeSessions, debouncedQuery, activeSort])
+  const visibleActiveSessionIds = useMemo(
+    () => visibleActiveSessions.map(session => session.transcript?.synced_session_id || session.id),
+    [visibleActiveSessions]
+  )
 
-  const handleScan = useCallback(() => {
-    setIsScanning(true)
-    scanActiveSessions()
-      .then((data) => setActiveSessions(data.sessions || []))
-      .catch(() => {})
-      .finally(() => setIsScanning(false))
+
+
+  // Fetch a snapshot once per session and cache it. 'loading' marks a request in
+  // flight; null is a completed fetch that found nothing. Both are cache hits,
+  // so neither retriggers on the next hover.
+  const loadSummary = useCallback((sessionId: string) => {
+    setSummaries(prev => {
+      if (prev.has(sessionId)) return prev
+      const next = new Map(prev)
+      next.set(sessionId, 'loading')
+      getSessionSummary(sessionId)
+        .then(res => setSummaries(m => new Map(m).set(sessionId, res.summary ?? null)))
+        .catch(() => setSummaries(m => new Map(m).set(sessionId, null)))
+      return next
+    })
   }, [])
+
+  // Hover intent: open after 200ms, close 400ms after leaving. A pinned panel
+  // (opened by click) ignores both.
+  const enterTimer = useRef<number | null>(null)
+  const leaveTimer = useRef<number | null>(null)
+
+  const clearPeekTimers = useCallback(() => {
+    if (enterTimer.current) { clearTimeout(enterTimer.current); enterTimer.current = null }
+    if (leaveTimer.current) { clearTimeout(leaveTimer.current); leaveTimer.current = null }
+  }, [])
+
+  // Open upward when the panel would not fit below. Opening downward off the
+  // bottom of the scroll container grows its scrollHeight, which shifts the
+  // content under the cursor, drops the hover, and closes the panel — the page
+  // then springs back and the whole cycle repeats as a flicker.
+  const shouldOpenUp = (el: HTMLElement | null): boolean => {
+    if (!el) return false
+    // Walk to the nearest scrollable ancestor rather than matching a CSS-module
+    // class from AppShell, which would break silently if that class is renamed.
+    let scroller: HTMLElement | null = el.parentElement
+    while (scroller) {
+      const overflowY = getComputedStyle(scroller).overflowY
+      if ((overflowY === 'auto' || overflowY === 'scroll') && scroller.scrollHeight > scroller.clientHeight) break
+      scroller = scroller.parentElement
+    }
+    const limit = scroller ? scroller.getBoundingClientRect().bottom : window.innerHeight
+    return el.getBoundingClientRect().bottom + PEEK_CLEARANCE_PX > limit
+  }
+
+  const handleMarkerEnter = useCallback((e: MouseEvent, sessionId: string, hasSnapshot: boolean) => {
+    clearPeekTimers()
+    const up = shouldOpenUp(e.currentTarget as HTMLElement)
+    enterTimer.current = window.setTimeout(() => {
+      if (hasSnapshot) loadSummary(sessionId)
+      setPeek(prev => (prev?.pinned ? prev : { sessionId, pinned: false, up }))
+    }, 200)
+  }, [clearPeekTimers, loadSummary])
+
+  const handleMarkerLeave = useCallback(() => {
+    if (enterTimer.current) { clearTimeout(enterTimer.current); enterTimer.current = null }
+    leaveTimer.current = window.setTimeout(() => {
+      setPeek(prev => (prev?.pinned ? prev : null))
+    }, 400)
+  }, [])
+
+  const handleMarkerClick = useCallback((e: MouseEvent, sessionId: string, hasSnapshot: boolean) => {
+    // The marker sits inside the row anchor — never navigate from it.
+    e.preventDefault()
+    e.stopPropagation()
+    clearPeekTimers()
+    if (hasSnapshot) loadSummary(sessionId)
+    const up = shouldOpenUp(e.currentTarget as HTMLElement)
+    setPeek(prev => (prev?.sessionId === sessionId && prev.pinned ? null : { sessionId, pinned: true, up }))
+  }, [clearPeekTimers, loadSummary])
+
+  // Escape closes the peek; a click outside closes a pinned one.
+  useEffect(() => {
+    if (!peek) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') { clearPeekTimers(); setPeek(null) }
+    }
+    const onDown = (e: MouseEvent) => {
+      const el = e.target as HTMLElement | null
+      if (el?.closest(`.${styles.summaryPeek}`) || el?.closest(`.${styles.summaryMarker}`)) return
+      clearPeekTimers()
+      setPeek(null)
+    }
+    document.addEventListener('keydown', onKey)
+    document.addEventListener('mousedown', onDown)
+    return () => {
+      document.removeEventListener('keydown', onKey)
+      document.removeEventListener('mousedown', onDown)
+    }
+  }, [peek, clearPeekTimers])
+
+  useEffect(() => clearPeekTimers, [clearPeekTimers])
 
   const handleContextMenu = useCallback((e: MouseEvent, sessionId: string, nickname?: string) => {
     e.preventDefault()
@@ -305,7 +345,7 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
   const handleDeleteSession = useCallback(async () => {
     if (!deleteTarget) return
     try {
-      await bulkDeleteSessions(handle, { sessionIds: [deleteTarget.session_id] })
+      await bulkDeleteSessions(handle, { sessionIds: [deleteTarget.id] })
       setDeleteTarget(null)
       // Remove from local state
       setRecentSessions(prev => prev.filter(s => s.id !== deleteTarget.id))
@@ -330,23 +370,8 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
     }
   }, [showToast])
 
-  const toggleProjectSort = useCallback((field: SortField) => {
-    setProjectSort(prev =>
-      prev.field === field ? { field, dir: prev.dir === 'asc' ? 'desc' : 'asc' } : { field, dir: field === 'name' ? 'asc' : 'desc' }
-    )
-  }, [])
 
-  const toggleSessionSort = useCallback((field: SortField) => {
-    setSessionSort(prev =>
-      prev.field === field ? { field, dir: prev.dir === 'asc' ? 'desc' : 'asc' } : { field, dir: field === 'name' ? 'asc' : 'desc' }
-    )
-  }, [])
 
-  const toggleActiveSort = useCallback((field: ActiveSortField) => {
-    setActiveSort(prev =>
-      prev.field === field ? { field, dir: prev.dir === 'asc' ? 'desc' : 'asc' } : { field, dir: field === 'name' ? 'asc' : 'desc' }
-    )
-  }, [])
 
   // Left/right arrow keys for per-group pagination on hovered project
   const [hoveredGroup, setHoveredGroup] = useState<string | null>(null)
@@ -381,7 +406,6 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
     recentTotal > 0 ||
     activeSessions.length > 0 ||
     !!projectFilter ||
-    !!nicknameFilter ||
     !!searchQuery
 
   if (!hasAnyData) {
@@ -394,218 +418,169 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
 
   return (
     <div class={styles.root}>
-      {/* Search bar */}
-      <div class={styles.searchContainer}>
-        <div class={styles.searchInputWrapper}>
-          <Search size={16} class={styles.searchIcon} />
-          <input
-            type="text"
-            class={styles.searchInput}
-            placeholder={searchMode === 'content' ? 'Search session content...' : 'Search summaries, nicknames, projects...'}
-            value={searchQuery}
-            onInput={(e) => setSearchQuery((e.target as HTMLInputElement).value)}
-          />
-          {searchQuery && (
-            <button class={styles.searchClear} onClick={() => setSearchQuery('')}>
-              <X size={14} />
+      {/* Session controls and compact row layout */}
+      <div class={styles.recentSection}>
+        {/* One control row replaces the former search bar, project select,
+            name input and two sort button groups. */}
+        <div class={styles.recentToolbar}>
+          <div class={styles.searchInputWrapper}>
+            <Search size={14} class={styles.searchIcon} />
+            <input
+              type="text"
+              data-testid="sessions-section--name-filter"
+              class={styles.searchInput}
+              placeholder="Search sessions and summaries..."
+              value={searchQuery}
+              onInput={(e) => setSearchQuery((e.target as HTMLInputElement).value)}
+            />
+            {searchQuery && (
+              <button class={styles.searchClear} onClick={() => setSearchQuery('')} title="Clear search">
+                <X size={13} />
+              </button>
+            )}
+          </div>
+
+          <button
+            type="button"
+            data-testid="sessions-section--summarized-filter"
+            class={clsx(styles.summarizedPill, hasSummaryOnly && styles.summarizedPillActive)}
+            aria-pressed={hasSummaryOnly}
+            title={hasSummaryOnly ? 'Show all sessions' : 'Only sessions with a summary'}
+            onClick={() => setHasSummaryOnly(v => !v)}
+          >
+            <AlignLeft size={12} />
+            Summarized
+            {hasSummaryOnly && <span class={styles.summarizedCount}>{recentTotal}</span>}
+          </button>
+
+          <button
+            type="button"
+            data-testid="sessions-section--hide-agents-filter"
+            class={clsx(styles.summarizedPill, hideAgentSessions && styles.summarizedPillActive)}
+            aria-pressed={hideAgentSessions}
+            title={hideAgentSessions ? 'Show background agent and unnamed sessions' : 'Hide background agent and unnamed sessions'}
+            onClick={() => setHideAgentSessions(value => !value)}
+          >
+            <EyeOff size={12} />
+            {hideAgentSessions ? 'Agents/unnamed hidden' : 'Agents/unnamed shown'}
+          </button>
+
+          <select
+            class={styles.controlSelect}
+            value={projectFilter}
+            title="Filter by project"
+            onChange={(e) => setProjectFilter((e.target as HTMLSelectElement).value)}
+          >
+            <option value="">All projects</option>
+            {allProjectNames.map(name => (
+              <option key={name} value={name}>{name}</option>
+            ))}
+          </select>
+
+          <select
+            class={styles.controlSelect}
+            title="Sort sessions"
+            value={`${sessionSort.field}:${sessionSort.dir}`}
+            onChange={(e) => {
+              const [field, dir] = (e.target as HTMLSelectElement).value.split(':')
+              setSessionSort({ field: field as SortField, dir: dir as SortDir })
+            }}
+          >
+            <option value="updated:desc">Updated &darr;</option>
+            <option value="updated:asc">Updated &uarr;</option>
+            <option value="name:asc">Name A&ndash;Z</option>
+            <option value="name:desc">Name Z&ndash;A</option>
+          </select>
+
+          {(projectFilter || searchQuery || hasSummaryOnly || !hideAgentSessions) && (
+            <button
+              class={styles.clearFiltersBtn}
+              onClick={() => {
+                setProjectFilter('')
+                setSearchQuery('')
+                setHasSummaryOnly(false)
+                setHideAgentSessions(true)
+              }}
+            >
+              <X size={12} /> Clear
             </button>
           )}
         </div>
-        <div class={styles.searchModeToggle}>
-          <button
-            class={clsx(styles.searchModeBtn, searchMode === 'summary' && styles.searchModeBtnActive)}
-            onClick={() => setSearchMode('summary')}
-          >
-            Summary
-          </button>
-          <button
-            class={clsx(styles.searchModeBtn, searchMode === 'content' && styles.searchModeBtnActive)}
-            onClick={() => setSearchMode('content')}
-          >
-            Content
-          </button>
-        </div>
-      </div>
 
-      {/* Active sessions banner */}
-      {filteredActive.length > 0 && (() => {
-        // filteredActive is already sorted; build groups preserving that order so
-        // each group's chips stay sorted and groups are ordered by their best session.
-        const grouped = new Map<string, ActiveSession[]>()
-        for (const s of filteredActive) {
-          const key = s.project?.handle || s.project?.name || (s.project_dir ? cleanProjectDir(s.project_dir) : 'unknown')
-          const list = grouped.get(key) || []
-          list.push(s)
-          grouped.set(key, list)
-        }
-        const sortArrow = activeSort.dir === 'asc' ? <ArrowUp size={10} /> : <ArrowDown size={10} />
-        return (
-          <div class={styles.activeBanner}>
-            <div class={styles.activeHeader}>
-              <div class={styles.activeLabel}>
+        {activeSessions.length > 0 && (
+          <section class={styles.activeSessionsSection} data-testid="sessions-section--active">
+            <div class={styles.activeSessionsHeader}>
+              <span class={styles.activeSessionsTitle}>
                 <span class={styles.activeDot} />
-                {activeSessions.length} Active
-              </div>
-              <div class={styles.activeSortGroup}>
-                <button
-                  class={clsx(styles.sortBtn, activeSort.field === 'context' && styles.sortBtnActive)}
-                  onClick={() => toggleActiveSort('context')}
-                  title="Sort by context window usage"
-                >
-                  Context {activeSort.field === 'context' && sortArrow}
-                </button>
-                <button
-                  class={clsx(styles.sortBtn, activeSort.field === 'name' && styles.sortBtnActive)}
-                  onClick={() => toggleActiveSort('name')}
-                  title="Sort by name"
-                >
-                  Name {activeSort.field === 'name' && sortArrow}
-                </button>
-                <button
-                  class={clsx(styles.sortBtn, activeSort.field === 'duration' && styles.sortBtnActive)}
-                  onClick={() => toggleActiveSort('duration')}
-                  title="Sort by session age"
-                >
-                  Age {activeSort.field === 'duration' && sortArrow}
-                </button>
-              </div>
-              <button
-                class={styles.scanButton}
-                onClick={handleScan}
-                disabled={isScanning}
-                title="Rescan for active sessions"
-              >
-                <RefreshCw size={12} class={isScanning ? styles.spinning : undefined} />
-              </button>
+                Active sessions
+              </span>
+              <span class={styles.activeSessionsCount}>
+                {visibleActiveSessions.length}
+                {visibleActiveSessions.length !== activeSessions.length && ` of ${activeSessions.length}`}
+              </span>
             </div>
-            {[...grouped.entries()].map(([projectName, sessions]) => (
-              <div key={projectName} class={styles.activeGroup}>
-                <span class={styles.groupName}>{projectName}</span>
-                <div class={styles.groupChips}>
-                  {sessions.map((session) => {
-                    const fromParam = `?from=${encodeURIComponent(`/assistants/${handle}/sessions`)}`
-                    const href = session.transcript?.synced_session_id
-                      ? session.project
-                        ? `/projects/${session.project.id}/sessions/${session.transcript.synced_session_id}${fromParam}`
-                        : `/sessions/${session.transcript.synced_session_id}${fromParam}`
-                      : null
-                    const chipLabel = session.nickname || session.session_id.slice(0, 8)
+            {visibleActiveSessions.length > 0 ? (
+              <>
+                <div class={styles.recentHeaderRow}>
+                  <span />
+                  <span>Session</span>
+                  <span>Project</span>
+                  <span class={styles.numCell}>Msgs</span>
+                  <span class={styles.numCell}>Context</span>
+                  <span class={styles.numCell}>Baseline</span>
+                  <span class={styles.numCell}>Updated</span>
+                </div>
+                <div class={styles.recentList}>
+                  {visibleActiveSessions.map((session) => {
+                    const sessionId = session.transcript?.synced_session_id || session.id
+                    const handleClick = (event: MouseEvent) => {
+                      event.preventDefault()
+                      setSessionNavContext(
+                        visibleActiveSessionIds,
+                        sessionId,
+                        `/assistants/${handle}/sessions`,
+                        session.project?.id || ''
+                      )
+                      setLocation(`/sessions/${sessionId}`)
+                    }
+                    const contextTokens = session.transcript?.context_window_tokens
                     return (
-                      <Link
-                        key={session.session_id}
-                        href={href || `/assistants/${handle}/sessions`}
-                        class={styles.activeChip}
-                        onContextMenu={(e: MouseEvent) => handleContextMenu(e, session.session_id, session.nickname || undefined)}
+                      <a
+                        key={session.id}
+                        href={`/sessions/${sessionId}`}
+                        class={clsx(styles.recentRow, styles.recentRowActive)}
+                        data-testid={`active-session--${session.id}`}
+                        onClick={handleClick}
+                        onContextMenu={(event: MouseEvent) => handleContextMenu(event, session.id, session.nickname || undefined)}
                       >
-                        <span class={styles.chipDot} />
-                        <span class={styles.chipMeta}>{chipLabel}</span>
-                        <span class={styles.chipMeta}>{formatDurationDays(session.first_seen_at)}</span>
-                        {session.transcript?.context_window_tokens != null && session.transcript.context_window_tokens > 0 && (() => {
-                          const ctx = session.transcript!.context_window_tokens!
-                          const max = getContextWindowSize(session.transcript!.model)
-                          const pct = max ? Math.round((ctx / max) * 100) : null
-                          return (
-                            <span class={styles.chipContext} title={`Context: ${formatTokenCount(ctx)}${max ? ` / ${formatTokenCount(max)}` : ''} tokens`}>
-                              {max && (
-                                <span class={styles.chipContextBar}>
-                                  <span class={styles.chipContextFill} style={{ width: `${Math.min(pct!, 100)}%` }} />
-                                </span>
-                              )}
-                              <span>{formatTokenCount(ctx)}{max ? `/${formatTokenCount(max)}` : ''}</span>
-                            </span>
-                          )
-                        })()}
-                      </Link>
+                        <span class={styles.markerCell} />
+                        <span class={clsx(styles.recentNick, !session.nickname && styles.recentNickAnon)}>
+                          <span class={styles.recentActiveDot} title="Active session" />
+                          {session.nickname || session.id.slice(0, 8)}
+                        </span>
+                        <span class={styles.recentProject}>
+                          {session.project?.name || session.project?.handle || ''}
+                        </span>
+                        <span class={clsx(styles.recentMsgs, styles.numCell)}>
+                          {session.transcript?.message_count ?? ''}
+                        </span>
+                        <span class={clsx(styles.recentContext, styles.numCell, !contextTokens && styles.numCellEmpty)}>
+                          {contextTokens ? `${Math.round(contextTokens / 1000)}k` : '\u2014'}
+                        </span>
+                        <span class={clsx(styles.recentContext, styles.numCell, styles.numCellEmpty)}>—</span>
+                        <span class={clsx(styles.recentTime, styles.numCell, styles.recentTimeActive)}>
+                          {session.last_seen_at ? formatRelativeTime(session.last_seen_at) : 'now'}
+                        </span>
+                      </a>
                     )
                   })}
                 </div>
-              </div>
-            ))}
-          </div>
-        )
-      })()}
-
-      {filteredActive.length === 0 && !debouncedQuery && (
-        <div class={styles.empty}>
-          No active sessions detected.
-          <button class={styles.scanButton} onClick={handleScan} disabled={isScanning} style={{ marginLeft: '8px' }}>
-            <RefreshCw size={12} class={isScanning ? styles.spinning : undefined} />
-          </button>
-        </div>
-      )}
-
-      {/* Recent sessions — compact row layout */}
-      <div class={styles.recentSection}>
-        <div class={styles.recentToolbar}>
-          <div class={styles.sortRow}>
-            <span class={styles.sortLabel}>Project</span>
-            <select
-              class={styles.projectSelect}
-              value={projectFilter}
-              onChange={(e) => setProjectFilter((e.target as HTMLSelectElement).value)}
-            >
-              <option value="">All projects</option>
-              {allProjectNames.map(name => (
-                <option key={name} value={name}>{name}</option>
-              ))}
-            </select>
-          </div>
-          <div class={styles.sortRow}>
-            <span class={styles.sortLabel}>Name</span>
-            <input
-              type="text"
-              class={styles.nicknameInput}
-              placeholder="Filter by name..."
-              value={nicknameFilter}
-              onInput={(e) => setNicknameFilter((e.target as HTMLInputElement).value)}
-            />
-          </div>
-          {!projectFilter && (
-            <div class={styles.sortRow}>
-              <span class={styles.sortLabel}>Projects</span>
-              <div class={styles.sortGroup}>
-                <button
-                  class={clsx(styles.sortBtn, projectSort.field === 'name' && styles.sortBtnActive)}
-                  onClick={() => toggleProjectSort('name')}
-                >
-                  Name {projectSort.field === 'name' && (projectSort.dir === 'asc' ? <ArrowUp size={10} /> : <ArrowDown size={10} />)}
-                </button>
-                <button
-                  class={clsx(styles.sortBtn, projectSort.field === 'updated' && styles.sortBtnActive)}
-                  onClick={() => toggleProjectSort('updated')}
-                >
-                  Updated {projectSort.field === 'updated' && (projectSort.dir === 'asc' ? <ArrowUp size={10} /> : <ArrowDown size={10} />)}
-                </button>
-              </div>
-            </div>
-          )}
-          <div class={styles.sortRow}>
-            <span class={styles.sortLabel}>Sessions</span>
-            <div class={styles.sortGroup}>
-              <button
-                class={clsx(styles.sortBtn, sessionSort.field === 'name' && styles.sortBtnActive)}
-                onClick={() => toggleSessionSort('name')}
-              >
-                Name {sessionSort.field === 'name' && (sessionSort.dir === 'asc' ? <ArrowUp size={10} /> : <ArrowDown size={10} />)}
-              </button>
-              <button
-                class={clsx(styles.sortBtn, sessionSort.field === 'updated' && styles.sortBtnActive)}
-                onClick={() => toggleSessionSort('updated')}
-              >
-                Updated {sessionSort.field === 'updated' && (sessionSort.dir === 'asc' ? <ArrowUp size={10} /> : <ArrowDown size={10} />)}
-              </button>
-            </div>
-          </div>
-          <span class={styles.resultCount}>{recentTotal} sessions</span>
-          {(projectFilter || nicknameFilter || searchQuery) && (
-            <button
-              class={styles.clearFiltersBtn}
-              onClick={() => { setProjectFilter(''); setNicknameFilter(''); setSearchQuery('') }}
-            >
-              <X size={12} /> Clear filters
-            </button>
-          )}
-        </div>
+              </>
+            ) : (
+              <div class={styles.activeSessionsEmpty}>All active sessions are background agents or unnamed.</div>
+            )}
+          </section>
+        )}
 
         {recentLoading && recentSessions.length === 0 && (
           <div class={styles.loading}>Summoning sessions...</div>
@@ -656,9 +631,20 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
                   </>
                 )}
                 {totalGroupPages <= 1 && (
-                  <span class={styles.recentGroupCount}>{totalInGroup} sessions</span>
+                  <span class={styles.recentGroupCount}>{totalInGroup}</span>
                 )}
               </div>
+            </div>
+            {/* Column header — new. It is what lets the summary column go away
+                without the numeric columns becoming unreadable. */}
+            <div class={styles.recentHeaderRow}>
+              <span />
+              <span>Session</span>
+              <span>Project</span>
+              <span class={styles.numCell}>Msgs</span>
+              <span class={styles.numCell}>Context</span>
+              <span class={styles.numCell} title="Baseline: the window before any work in the current cycle (system prompt, rules, knowledge, tool schemas)">Baseline</span>
+              <span class={styles.numCell}>Updated</span>
             </div>
             <div class={styles.recentList}>
               {pagedSessions.map((session) => {
@@ -667,7 +653,13 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
                   setSessionNavContext(visibleSessionIds, String(session.id), `/assistants/${handle}/sessions`, session.project?.id || '')
                   setLocation(`/sessions/${session.id}`)
                 }
-                const isActive = activeSessionIds.has(session.session_id)
+                const isActive = activeSessionIds.has(session.id)
+                const isPeeking = peek?.sessionId === String(session.id)
+                const cached = summaries.get(String(session.id))
+                const isLoadingSummary = cached === 'loading'
+                const snapshot = cached && cached !== 'loading' ? cached : null
+                const contextTokens = session.context_window_tokens
+                const baselineTokens = session.context_baseline_tokens
                 return (
                   <a
                     key={session.id}
@@ -675,32 +667,97 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
                     class={clsx(styles.recentRow, isActive && styles.recentRowActive)}
                     data-testid={`session-card--${session.id}`}
                     onClick={handleClick}
-                    onContextMenu={(e: MouseEvent) => handleContextMenu(e, session.session_id, session.nickname || undefined)}
+                    onContextMenu={(e: MouseEvent) => handleContextMenu(e, session.id, session.nickname || undefined)}
                   >
+                    <span class={styles.markerCell}>
+                      {session.has_summary && (
+                        <button
+                          type="button"
+                          data-testid="session-row--summary-marker"
+                          class={styles.summaryMarker}
+                          title={session.summary_updated_at ? 'Has a summary' : 'Has a description'}
+                          aria-label="Peek at this session's summary"
+                          aria-expanded={isPeeking}
+                          onClick={(e: MouseEvent) => handleMarkerClick(e, String(session.id), !!session.summary_updated_at)}
+                          onMouseEnter={(e: MouseEvent) => handleMarkerEnter(e, String(session.id), !!session.summary_updated_at)}
+                          onMouseLeave={handleMarkerLeave}
+                        >
+                          <AlignLeft size={13} />
+                        </button>
+                      )}
+                    </span>
                     <span class={clsx(styles.recentNick, !session.nickname && styles.recentNickAnon)}>
                       {isActive && <span class={styles.recentActiveDot} title="Active session" />}
-                      {session.nickname || session.session_id.slice(0, 8)}
+                      {session.nickname || session.id.slice(0, 8)}
                     </span>
-                    <span class={clsx(styles.recentSummary, !session.summary && styles.recentSummaryEmpty)}>
-                      {session.summary || 'No summary yet'}
+                    <span class={styles.recentProject}>
+                      {session.project?.display_name || session.project?.name || ''}
                     </span>
-                    <span class={styles.recentMsgs}>
-                      {session.message_count ? `${session.message_count} msgs` : ''}
+                    <span class={clsx(styles.recentMsgs, styles.numCell)}>
+                      {session.message_count ?? ''}
                     </span>
-                    <span class={styles.recentTime}>
-                      {session.started_at ? formatRelativeTime(session.started_at) : ''}
+                    <span class={clsx(styles.recentContext, styles.numCell, !contextTokens && styles.numCellEmpty)}>
+                      {contextTokens ? `${Math.round(contextTokens / 1000)}k` : '\u2014'}
                     </span>
-                    <button
-                      class={styles.recentDeleteBtn}
-                      title="Delete session"
-                      onClick={(e) => {
-                        e.preventDefault()
-                        e.stopPropagation()
-                        setDeleteTarget(session)
-                      }}
+                    <span
+                      class={clsx(styles.recentContext, styles.numCell, !baselineTokens && styles.numCellEmpty)}
+                      data-testid="session-row--baseline"
+                      title={baselineTokens ? 'Baseline: first turn after the last compaction' : 'Baseline not measured yet'}
                     >
-                      <Trash2 size={12} />
-                    </button>
+                      {baselineTokens ? `${Math.round(baselineTokens / 1000)}k` : '\u2014'}
+                    </span>
+                    <span class={clsx(styles.recentTime, styles.numCell, isActive && styles.recentTimeActive)}>
+                      {session.started_at ? formatRelativeTime(session.started_at) : ''}
+                      <button
+                        class={styles.recentDeleteBtn}
+                        title="Delete session"
+                        aria-label="Delete session"
+                        onClick={(e: MouseEvent) => {
+                          e.preventDefault()
+                          e.stopPropagation()
+                          setDeleteTarget(session)
+                        }}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </span>
+
+                    {isPeeking && (
+                      <div
+                        class={clsx(styles.summaryPeek, peek?.up && styles.summaryPeekUp)}
+                        data-testid="session-row--summary-peek"
+                        onMouseEnter={clearPeekTimers}
+                        onMouseLeave={handleMarkerLeave}
+                        onClick={(e: MouseEvent) => e.stopPropagation()}
+                      >
+                        <div class={styles.summaryPeekHeader}>
+                          <AlignLeft size={12} class={styles.summaryPeekGlyph} />
+                          <span class={styles.summaryPeekLabel}>Summary</span>
+                          <span class={styles.summaryPeekMeta}>
+                            {snapshot
+                              ? `${snapshot.assistant_handle} \u00b7 ${formatRelativeTime(snapshot.updated_at)}`
+                              : isLoadingSummary
+                                ? 'loading\u2026'
+                                : ''}
+                          </span>
+                          <span class={styles.summaryPeekSpacer} />
+                          <span class={styles.summaryPeekOpen}>Open &#8599;</span>
+                        </div>
+                        {/* The short description leads — it exists on far more
+                            sessions than a snapshot does. The snapshot, when
+                            there is one, follows in muted text. */}
+                        {session.summary && (
+                          <p class={styles.summaryPeekLead}>{session.summary}</p>
+                        )}
+                        {snapshot ? (
+                          <div class={styles.summaryPeekBody}>{snapshot.content}</div>
+                        ) : isLoadingSummary ? (
+                          <div class={styles.summaryPeekMuted}>Fetching summary&#8230;</div>
+                        ) : !session.summary ? (
+                          <div class={styles.summaryPeekMuted}>No summary yet.</div>
+                        ) : null}
+                      </div>
+                    )}
                   </a>
                 )
               })}

@@ -68,6 +68,62 @@ Initialize_session:
               $ref: ../components/schemas.yaml#/Error
       '404':
         $ref: ../components/responses.yaml#/NotFound
+StatsProcessKill:
+  post:
+    operationId: killStatsProcess
+    tags:
+      - stats
+    summary: Signal a process shown on the Stats page
+    description: >-
+      Sends SIGTERM or SIGKILL to an arbitrary system process. The PID comes from the client, so the server
+      re-verifies it: the process must be alive, must not be init, this API process, one of its ancestors, or
+      part of the khef stack (UI proxy, Vite, MCP server). When `name` is supplied it must still match the live
+      command line, which prevents a kill issued against a stale Stats row from landing on a recycled PID.
+    parameters:
+      - name: pid
+        in: path
+        required: true
+        schema:
+          type: integer
+        description: Process ID to signal
+    requestBody:
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              signal:
+                type: string
+                enum: [SIGTERM, SIGKILL]
+                default: SIGTERM
+              name:
+                type: string
+                description: Process name the client displayed, used for the recycled-PID check
+    responses:
+      '200':
+        description: Signal delivered
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                killed:
+                  type: boolean
+                pid:
+                  type: integer
+                signal:
+                  type: string
+                matched_name:
+                  type: string
+      '400':
+        description: Invalid pid or signal
+      '404':
+        description: Process is not running
+      '409':
+        description: Refused — protected process or recycled PID
+      '500':
+        description: Signal failed
+
 Stats:
   get:
     operationId: getStats
@@ -184,3 +240,76 @@ Stats:
 
       '400':
         $ref: ../components/responses.yaml#/BadRequest
+
+StatsUsage:
+  get:
+    operationId: getStatsUsage
+    tags:
+      - stats
+    summary: Get assistant usage history
+    parameters:
+      - name: assistant
+        in: query
+        required: false
+        description: Assistant population to return. Defaults to claude-code.
+        schema:
+          type: string
+          enum: [claude-code, codex-cli]
+          default: claude-code
+      - name: project
+        in: query
+        required: false
+        schema: { type: string }
+      - name: since
+        in: query
+        required: false
+        schema: { type: string, format: date-time }
+      - name: until
+        in: query
+        required: false
+        schema: { type: string, format: date-time }
+    responses:
+      '200':
+        description: Filtered usage history for one assistant
+        content:
+          application/json:
+            schema:
+              type: object
+      '400':
+        $ref: ../components/responses.yaml#/BadRequest
+
+StatsUsageToday:
+  get:
+    operationId: getStatsUsageToday
+    tags:
+      - stats
+    summary: Get today's assistant usage and API-equivalent spend
+    description: >-
+      Returns token usage for one assistant bucketed by per-turn timestamps in the configured local timezone,
+      including daily-limit progress, a trailing-hour burn rate, end-of-day projection, model totals, hourly spend,
+      and top sessions. Codex responses also include the newest provider quota snapshot. This endpoint always covers
+      the current local day and ignores the general Stats project/range filters.
+    parameters:
+      - name: assistant
+        in: query
+        required: false
+        description: Assistant population to return. Defaults to claude-code.
+        schema:
+          type: string
+          enum: [claude-code, codex-cli]
+          default: claude-code
+    responses:
+      '200':
+        description: Today's selected-assistant usage
+        content:
+          application/json:
+            schema:
+              $ref: ../components/schemas.yaml#/StatsUsageToday
+      '400':
+        $ref: ../components/responses.yaml#/BadRequest
+      '500':
+        description: Internal server error
+        content:
+          application/json:
+            schema:
+              $ref: ../components/schemas.yaml#/Error

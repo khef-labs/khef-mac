@@ -54,6 +54,66 @@ const PROJECTS_DIR = path.join(os.homedir(), '.claude', 'projects');
 const DEFAULT_STALE_DAYS = 7;
 
 /**
+ * How long a reported voice-reply capability stays live without being renewed.
+ *
+ * Three missed reports against a 30s renewal cadence. Changing either without
+ * the other breaks the relationship: a TTL below 2x the cadence would lapse on
+ * a single dropped report, and one far above it would keep advertising long
+ * after the hooks stopped working.
+ *
+ * NOTHING RENEWS THIS YET. The reporter that does is a separate change; until
+ * it lands, no session ever advertises the capability and every read is null —
+ * the fail-closed default. This constant authorises nothing on its own.
+ *
+ * The lease is renewed by that reporter and nothing else — deliberately
+ * independent of user activity. Two earlier justifications for a 15-minute
+ * value were WRONG, and are recorded so they are not re-derived:
+ *
+ *  - "Matches exchange expiry, so a capability cannot outlive the wait it
+ *    authorises." It cannot hold: one advertised at T+14:59 authorises a
+ *    15-minute exchange that outlives the lease by nearly its full duration.
+ *  - "Hooks renew on every prompt." That is a usage pattern, not a cadence. A
+ *    healthy but idle session would expire, and because the Voice client
+ *    refuses to send when the capability is absent, there would be no way to
+ *    produce the prompt that renews it — a deadlock.
+ */
+export const VOICE_REPLY_CAPABILITY_TTL_MS = 90 * 1000;
+
+/**
+ * The capability as the API reports it, or null when absent or lapsed.
+ *
+ * Centralised so the freshness rule is stated once. Every reader must go
+ * through this rather than testing the columns directly — a caller that checks
+ * `voice_reply_version IS NOT NULL` alone would resurrect an expired capability.
+ */
+export function voiceReplyCapability(
+  version: number | null | undefined,
+  seenAt: Date | string | null | undefined,
+  now: number = Date.now(),
+  /**
+   * Lease length. Injectable so the lease ARITHMETIC can be tested against the
+   * intended cadence while the module constant is still a placeholder —
+   * otherwise those tests would have to be rewritten when it changes, which is
+   * how a test ends up asserting whatever the code currently does.
+   */
+  ttlMs: number = VOICE_REPLY_CAPABILITY_TTL_MS,
+): { version: number; signal: string } | null {
+  if (version == null || seenAt == null) return null;
+  // Validated HERE, not only at the route: this is the single read path, so a
+  // nonsense version stored by any other caller still fails closed. Version 0
+  // previously round-tripped and reported as capable.
+  if (!Number.isInteger(version) || version < 1) return null;
+  const seen = seenAt instanceof Date ? seenAt.getTime() : new Date(seenAt).getTime();
+  if (!Number.isFinite(seen)) return null;
+  // `>=`, not `>`: a lease of exactly TTL milliseconds is EXPIRED. With `>` the
+  // boundary instant stayed live, which makes "three missed reports" mean three
+  // missed reports plus one millisecond and leaves the exact boundary untested
+  // in both directions.
+  if (now - seen >= ttlMs) return null;
+  return { version, signal: 'prompt-stop-hooks' };
+}
+
+/**
  * Pick a random nickname not currently used by any active session.
  * Reads preferred names and stale threshold from settings.
  *
@@ -126,7 +186,6 @@ export interface ActiveSession {
 
 export interface ActiveSessionRow {
   id: string;
-  session_id: string;
   assistant_id: string;
   assistant_handle: string;
   assistant_name: string;
@@ -151,6 +210,10 @@ export interface ActiveSessionRow {
   context_window_tokens: string | null;
   nickname: string | null;
   terminal_session_id: string | null;
+  // Voice-reply capability as last advertised by this session's hooks. Both
+  // are needed: the version alone does not establish that it is still live.
+  voice_reply_version?: number | null;
+  voice_reply_seen_at?: Date | null;
   // Runtime augmentation by getCachedActiveSessionsWithLiveness — true when
   // the row's pid matches a process currently owned by the local PTY daemon
   // (i.e. an in-browser session, not an external iTerm/Codex instance).
@@ -292,7 +355,7 @@ export async function scanActiveSessions(opts?: { forceFuser?: boolean }): Promi
       await client.query('SET LOCAL statement_timeout = 5000');
       const result = await client.query(
         `SELECT DISTINCT ON (s.pid)
-           s.session_id,
+           s.id AS session_id,
            s.pid,
            s.file_path,
            s.project_dir,
@@ -373,7 +436,7 @@ export async function scanActiveSessions(opts?: { forceFuser?: boolean }): Promi
 export async function isSessionAlive(sessionId: string): Promise<{ alive: boolean; pid?: number }> {
   // Check DB for known PID first
   const row = await querySingle<{ pid: number | null }>(
-    `SELECT pid FROM sessions WHERE session_id = $1 AND status = 'active'`,
+    `SELECT pid FROM sessions WHERE id = $1 AND status = 'active'`,
     [sessionId]
   );
 
@@ -467,14 +530,14 @@ export async function refreshActiveSessionsCache(scanned: ActiveSession[]): Prom
       foundAssistantIds.push(assistantId);
       foundSessionIds.push(session.session_id);
 
-      // Upsert: uses the UNIQUE(assistant_id, session_id) constraint.
+      // Upsert: uses the UNIQUE(assistant_id, id) constraint.
       // pid is authoritative from the scan result — Tier 1 only emits live PIDs,
       // Tier 3 emits null (mtime-only). Direct assignment clears stale PIDs that
       // were set by a heartbeat for a process that has since died.
       await client.query(
-        `INSERT INTO sessions (session_id, assistant_id, project_id, file_path, project_dir, pid, status, last_seen_at, first_seen_at)
+        `INSERT INTO sessions (id, assistant_id, project_id, file_path, project_dir, pid, status, last_seen_at, first_seen_at)
          VALUES ($1, $2, $3, $4, $5, $6, 'active', NOW(), NOW())
-         ON CONFLICT (assistant_id, session_id) DO UPDATE SET
+         ON CONFLICT (id) DO UPDATE SET
            project_id = COALESCE(EXCLUDED.project_id, sessions.project_id),
            file_path = EXCLUDED.file_path,
            project_dir = COALESCE(EXCLUDED.project_dir, sessions.project_dir),
@@ -501,7 +564,7 @@ export async function refreshActiveSessionsCache(scanned: ActiveSession[]): Prom
              SELECT 1
              FROM unnest($1::uuid[], $2::text[]) AS found(assistant_id, session_id)
              WHERE found.assistant_id = sessions.assistant_id
-               AND found.session_id = sessions.session_id
+               AND found.session_id = sessions.id
            )`,
         [foundAssistantIds, foundSessionIds]
       );
@@ -522,7 +585,7 @@ export async function refreshActiveSessionsCache(scanned: ActiveSession[]): Prom
       await client.query(
         `UPDATE sessions
          SET status = 'inactive', updated_at = NOW()
-         WHERE id = ANY($1::uuid[])`,
+         WHERE id = ANY($1::text[])`,
         [toDeactivate]
       );
     }
@@ -568,7 +631,6 @@ export async function getCachedActiveSessions(filters?: {
   return query<ActiveSessionRow>(
     `SELECT
       s.id,
-      s.session_id,
       s.assistant_id,
       a.handle as assistant_handle,
       a.name as assistant_name,
@@ -591,7 +653,9 @@ export async function getCachedActiveSessions(filters?: {
       s.model,
       s.context_window_tokens,
       s.nickname,
-      s.terminal_session_id
+      s.terminal_session_id,
+      s.voice_reply_version,
+      s.voice_reply_seen_at
     FROM sessions s
     JOIN assistants a ON a.id = s.assistant_id
     LEFT JOIN projects p ON p.id = s.project_id
@@ -632,32 +696,32 @@ export async function getCachedActiveSessionsWithLiveness(filters?: {
     await query(
       `UPDATE sessions
        SET status = 'inactive', pid = NULL, updated_at = NOW()
-       WHERE id = ANY($1::uuid[]) AND status = 'active'`,
+       WHERE id = ANY($1::text[]) AND status = 'active'`,
       [stale]
     );
-    log.info({ count: stale.length, sessionDbIds: stale }, 'deactivated sessions with dead PIDs on read');
+    log.info({ count: stale.length, sessionIds: stale }, 'deactivated sessions with dead PIDs on read');
   }
   return live;
 }
 
 /**
- * Get a single active session by its session_id (file UUID).
+ * Get a single active session by its id (file UUID).
  *
- * The same session UUID can appear on more than one row (e.g. a phantom
- * claude-code row plus the real codex-cli row, or an old inactive row that was
- * never cleaned up). Callers that target delivery read terminal_session_id/pid
- * off this row, so we order:
- *   1. ACTIVE rows first
- *   2. among those, DELIVERY-CAPABLE rows first (terminal_session_id or pid set)
- *      — a newer phantom row with no delivery target must not shadow an older
- *      row that actually has one
- *   3. then most recently seen
+ * `sessions` has a single-column primary key on `id`, so this returns at most
+ * one row by construction. It previously carried a three-tier ORDER BY to pick
+ * between duplicate rows for one session UUID (a phantom claude-code row beside
+ * the real codex-cli row, say); the consolidation made that state a constraint
+ * violation rather than a possible one, and the ordering was removed with the
+ * rest of the grace-period scaffolding.
+ *
+ * What replaced it is the write-path guard in `heartbeatSession`: a collision on
+ * the same id resolves by PID liveness, so a live incumbent refuses the
+ * heartbeat and a dead-or-absent one is taken over in place.
  */
 export async function getActiveSessionBySessionId(sessionId: string): Promise<ActiveSessionRow | null> {
   return querySingle<ActiveSessionRow>(
     `SELECT
       s.id,
-      s.session_id,
       s.assistant_id,
       a.handle as assistant_handle,
       a.name as assistant_name,
@@ -680,16 +744,13 @@ export async function getActiveSessionBySessionId(sessionId: string): Promise<Ac
       s.model,
       s.context_window_tokens,
       s.nickname,
-      s.terminal_session_id
+      s.terminal_session_id,
+      s.voice_reply_version,
+      s.voice_reply_seen_at
     FROM sessions s
     JOIN assistants a ON a.id = s.assistant_id
     LEFT JOIN projects p ON p.id = s.project_id
-    WHERE s.session_id = $1
-    ORDER BY
-      (s.status = 'active') DESC,
-      (s.terminal_session_id IS NOT NULL OR s.pid IS NOT NULL) DESC,
-      s.last_seen_at DESC
-    LIMIT 1`,
+    WHERE s.id = $1`,
     [sessionId]
   );
 }
@@ -710,7 +771,6 @@ export async function getActiveSessionByPid(pid: number): Promise<ActiveSessionR
   return querySingle<ActiveSessionRow>(
     `SELECT
       s.id,
-      s.session_id,
       s.assistant_id,
       a.handle as assistant_handle,
       a.name as assistant_name,
@@ -733,7 +793,9 @@ export async function getActiveSessionByPid(pid: number): Promise<ActiveSessionR
       s.model,
       s.context_window_tokens,
       s.nickname,
-      s.terminal_session_id
+      s.terminal_session_id,
+      s.voice_reply_version,
+      s.voice_reply_seen_at
     FROM sessions s
     JOIN assistants a ON a.id = s.assistant_id
     LEFT JOIN projects p ON p.id = s.project_id
@@ -756,6 +818,18 @@ export interface HeartbeatOptions {
    * deriving project_dir from the ~/.claude/projects/ file path.
    */
   projectPath?: string;
+  /**
+   * Voice-reply contract version, sent ONLY by a Khef voice hook that actually
+   * ran. Its presence is the capability: a provider name cannot tell us whether
+   * a hook is installed, trusted, and executing, but a hook reporting this
+   * proves all three at once.
+   *
+   * Omitted by every other heartbeat caller, which leaves any previously
+   * reported capability alone rather than clearing it — an ordinary heartbeat
+   * says nothing about the voice hooks either way. Expiry is by timestamp, not
+   * by absence from one heartbeat.
+   */
+  voiceReplyVersion?: number;
 }
 
 function normalizeTerminalSessionId(value?: string | null): string | null {
@@ -780,7 +854,7 @@ export async function heartbeatSession(
   filePath: string,
   opts: HeartbeatOptions = {}
 ): Promise<void> {
-  const { pid, terminalSessionId, assistantHandle, projectPath } = opts;
+  const { pid, terminalSessionId, assistantHandle, projectPath, voiceReplyVersion } = opts;
 
   // Reject a heartbeat whose supplied PID is already dead. An orphaned wrapper
   // (e.g. a stale codeks process) can keep posting heartbeats for a session
@@ -854,7 +928,7 @@ export async function heartbeatSession(
       await client.query(
         `UPDATE sessions
          SET pid = NULL, status = 'inactive', updated_at = NOW()
-         WHERE pid = $1 AND session_id != $2 AND status = 'active'`,
+         WHERE pid = $1 AND id != $2 AND status = 'active'`,
         [effectivePid, sessionId]
       );
     }
@@ -866,12 +940,85 @@ export async function heartbeatSession(
     // established owner's terminal_session_id — otherwise live-message delivery
     // would target the wrong iTerm pane. We still refresh last_seen_at so the
     // session stays active, but the pid/terminal fields belong to the incumbent.
-    const existing = await client.query<{ pid: number | null; terminal_session_id: string | null }>(
-      `SELECT pid, terminal_session_id FROM sessions
-       WHERE assistant_id = $1 AND session_id = $2`,
-      [assistantId, sessionId]
+    // Scoped to the session UUID alone, not (assistant, UUID). The UUID is the
+    // primary key now, so at most one row can exist for it — and a heartbeat
+    // arriving under a DIFFERENT assistant for the same UUID (the old "phantom
+    // row" case) has to be seen here. Scoping this by assistant would find no
+    // incumbent, take over, and then fail the INSERT on the primary key,
+    // 500ing the hook on the identity-critical path.
+    const existing = await client.query<{ pid: number | null; terminal_session_id: string | null; assistant_id: string }>(
+      `SELECT pid, terminal_session_id, assistant_id FROM sessions
+       WHERE id = $1`,
+      [sessionId]
     );
     const existingRow = existing.rows[0];
+
+    // Cross-assistant collision: a heartbeat arrived for a session UUID that already
+    // belongs to a DIFFERENT assistant. Before consolidation both rows could coexist
+    // (UNIQUE was on (assistant_id, id)) and getActiveSessionBySessionId had to
+    // disambiguate them at read time — the "phantom row" case, which caused live-message
+    // misrouting. The UUID is the primary key now, so the state is unreachable and an
+    // unguarded heartbeat here would violate the PK and 500 the hook on every prompt.
+    //
+    // LIVENESS decides, mirroring the same-assistant takeover guard below: a live row is
+    // never displaced, a dead one yields to a live writer. Arrival order must NOT decide —
+    // the known producer of these collisions is the assistant fallback at the top of this
+    // function defaulting to 'claude-code', so the mis-registration frequently arrives
+    // FIRST, and refusing on arrival order would lock the real session out of its own row
+    // and kill its live-message delivery.
+    //
+    // A collision here can only be two writers describing the SAME underlying session (the
+    // migration's pre-flight assertion guarantees no legacy duplicates), so correcting
+    // assistant_id in place is fixing the record, not stealing a row — and updating in
+    // place preserves the nickname and every other identity field keyed by this UUID.
+    if (existingRow && existingRow.assistant_id !== assistantId) {
+      const incumbentLive = existingRow.pid != null && isPidAlive(existingRow.pid);
+      const incomingLive = effectivePid != null && isPidAlive(effectivePid);
+
+      if (incumbentLive || !incomingLive) {
+        // Branch 1 (live incumbent) and branch 3 (neither live): keep the incumbent.
+        // With no liveness evidence favouring the incomer, do not guess.
+        log.warn(
+          {
+            sessionId,
+            incumbentAssistantId: existingRow.assistant_id,
+            incomingAssistantId: assistantId,
+            incumbentLive,
+            incomingLive,
+          },
+          'Refusing heartbeat — session UUID already registered to a different assistant',
+        );
+        await client.query('COMMIT');
+        return;
+      }
+
+      // Branch 2: incumbent is dead/absent and the incomer is live — correct the record.
+      // Everything else on the row (nickname, identity links, counters) is untouched.
+      log.warn(
+        {
+          sessionId,
+          incumbentAssistantId: existingRow.assistant_id,
+          incomingAssistantId: assistantId,
+          incomingPid: effectivePid,
+        },
+        'Cross-assistant takeover — correcting mis-registration',
+      );
+      await client.query(
+        `UPDATE sessions
+            SET assistant_id = $2,
+                pid = $3,
+                terminal_session_id = $4,
+                file_path = $5,
+                status = 'active',
+                last_seen_at = NOW(),
+                updated_at = NOW()
+          WHERE id = $1`,
+        [sessionId, assistantId, effectivePid ?? null, normalizedTerminalSessionId ?? null, filePath]
+      );
+      await client.query('COMMIT');
+      return;
+    }
+
     const incumbentHasLivePid =
       existingRow?.pid != null &&
       existingRow.pid !== effectivePid &&
@@ -904,9 +1051,9 @@ export async function heartbeatSession(
     //     terminal); on a non-takeover heartbeat ($8 = false) the incumbent's
     //     terminal is preserved.
     await client.query(
-      `INSERT INTO sessions (session_id, assistant_id, project_id, file_path, project_dir, pid, terminal_session_id, status, last_seen_at, first_seen_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', NOW(), NOW())
-       ON CONFLICT (assistant_id, session_id) DO UPDATE SET
+      `INSERT INTO sessions (id, assistant_id, project_id, file_path, project_dir, pid, terminal_session_id, status, last_seen_at, first_seen_at, voice_reply_version, voice_reply_seen_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', NOW(), NOW(), $9, CASE WHEN $9::int IS NULL THEN NULL ELSE NOW() END)
+       ON CONFLICT (id) DO UPDATE SET
          project_id = COALESCE(EXCLUDED.project_id, sessions.project_id),
          file_path = EXCLUDED.file_path,
          project_dir = COALESCE(EXCLUDED.project_dir, sessions.project_dir),
@@ -914,8 +1061,18 @@ export async function heartbeatSession(
          terminal_session_id = CASE WHEN $8 THEN EXCLUDED.terminal_session_id ELSE sessions.terminal_session_id END,
          status = 'active',
          last_seen_at = NOW(),
+         -- COALESCE, not assignment: a heartbeat WITHOUT a version (every
+         -- non-voice caller) must leave an existing capability alone rather
+         -- than clear it. Only a reporting hook moves these, and only forward.
+         -- Expiry is judged by voice_reply_seen_at at read time, so a stale
+         -- capability lapses on its own without any heartbeat having to erase it.
+         voice_reply_version = COALESCE(EXCLUDED.voice_reply_version, sessions.voice_reply_version),
+         voice_reply_seen_at = CASE
+           WHEN EXCLUDED.voice_reply_version IS NOT NULL THEN NOW()
+           ELSE sessions.voice_reply_seen_at
+         END,
          updated_at = NOW()`,
-      [sessionId, assistantId, projectId, filePath, projectDir, upsertPid ?? null, upsertTerminal, takeOver]
+      [sessionId, assistantId, projectId, filePath, projectDir, upsertPid ?? null, upsertTerminal, takeOver, voiceReplyVersion ?? null]
     );
 
     await client.query('COMMIT');
@@ -952,7 +1109,7 @@ export async function heartbeatSession(
  */
 export async function assignNickname(sessionId: string, requestedNickname?: string): Promise<string | null> {
   const existing = await querySingle<{ nickname: string | null; file_path: string | null }>(
-    'SELECT nickname, file_path FROM sessions WHERE session_id = $1',
+    'SELECT nickname, file_path FROM sessions WHERE id = $1',
     [sessionId]
   );
 
@@ -964,7 +1121,7 @@ export async function assignNickname(sessionId: string, requestedNickname?: stri
     const normalized = requestedNickname.toLowerCase().trim();
 
     await query(
-      `UPDATE sessions SET nickname = $1, updated_at = NOW() WHERE session_id = $2`,
+      `UPDATE sessions SET nickname = $1, updated_at = NOW() WHERE id = $2`,
       [normalized, sessionId]
     );
     log.info({ sessionId, nickname: normalized, explicit: true }, 'Nickname claimed');
@@ -985,7 +1142,7 @@ export async function assignNickname(sessionId: string, requestedNickname?: stri
 
   const nickname = await generateNickname();
   await query(
-    `UPDATE sessions SET nickname = $1, updated_at = NOW() WHERE session_id = $2 AND nickname IS NULL`,
+    `UPDATE sessions SET nickname = $1, updated_at = NOW() WHERE id = $2 AND nickname IS NULL`,
     [nickname, sessionId]
   );
 
@@ -1059,7 +1216,7 @@ export async function registerCodexSessionFile(
     nickname = await assignNickname(meta.sessionId);
   } else {
     const row = await querySingle<{ nickname: string | null }>(
-      'SELECT nickname FROM sessions WHERE session_id = $1',
+      'SELECT nickname FROM sessions WHERE id = $1',
       [meta.sessionId]
     );
     nickname = row?.nickname ?? null;
@@ -1069,7 +1226,7 @@ export async function registerCodexSessionFile(
   const projectRow = await querySingle<{ project_id: string | null; project_handle: string | null }>(
     `SELECT s.project_id, p.handle as project_handle
      FROM sessions s LEFT JOIN projects p ON p.id = s.project_id
-     WHERE s.session_id = $1`,
+     WHERE s.id = $1`,
     [meta.sessionId]
   );
 
@@ -1097,11 +1254,11 @@ export async function resolveSessionIds(identifier: string): Promise<string[]> {
 
   // If it looks like a partial UUID (hex with optional dashes, 8+ chars), try prefix match
   if (/^[0-9a-f-]{8,}$/i.test(identifier)) {
-    const rows = await query<{ session_id: string }>(
-      `SELECT session_id FROM sessions WHERE session_id LIKE $1 AND status = 'active' ORDER BY last_seen_at DESC LIMIT 2`,
+    const rows = await query<{ id: string }>(
+      `SELECT id FROM sessions WHERE id LIKE $1 AND status = 'active' ORDER BY last_seen_at DESC LIMIT 2`,
       [identifier.toLowerCase() + '%']
     );
-    if (rows.length === 1) return [rows[0].session_id];
+    if (rows.length === 1) return [rows[0].id];
     // 0 matches or ambiguous (2+) — fall through
   }
 
@@ -1114,8 +1271,8 @@ export async function resolveSessionIds(identifier: string): Promise<string[]> {
   // Nickname lookup — may return multiple active sessions sharing the same name.
   // Filter out stale active sessions: if the most recent session with this nickname
   // is inactive, any older "active" sessions are stale (never properly deactivated).
-  const rows = await query<{ session_id: string; status: string }>(
-    `SELECT session_id, status FROM sessions WHERE nickname = $1 ORDER BY last_seen_at DESC`,
+  const rows = await query<{ id: string; status: string }>(
+    `SELECT id, status FROM sessions WHERE nickname = $1 ORDER BY last_seen_at DESC`,
     [identifier.toLowerCase()]
   );
 
@@ -1124,7 +1281,7 @@ export async function resolveSessionIds(identifier: string): Promise<string[]> {
   // If the most recent session is inactive, don't fall back to older stale "active" ones
   if (rows[0].status === 'inactive') return [];
 
-  return rows.filter(r => r.status === 'active').map(r => r.session_id);
+  return rows.filter(r => r.status === 'active').map(r => r.id);
 }
 
 /**
@@ -1139,11 +1296,11 @@ export async function findInactiveSession(nickname: string): Promise<string | nu
     return null;
   }
 
-  const row = await querySingle<{ session_id: string }>(
-    `SELECT session_id FROM sessions WHERE nickname = $1 AND status = 'inactive' ORDER BY last_seen_at DESC LIMIT 1`,
+  const row = await querySingle<{ id: string }>(
+    `SELECT id FROM sessions WHERE nickname = $1 AND status = 'inactive' ORDER BY last_seen_at DESC LIMIT 1`,
     [nickname.toLowerCase()]
   );
-  return row?.session_id ?? null;
+  return row?.id ?? null;
 }
 
 async function maybeGetSessionIdentityScopeByName(name: string) {
@@ -1156,7 +1313,7 @@ async function maybeGetSessionIdentityScopeByName(name: string) {
 }
 
 /**
- * Resolve a session identifier (UUID or nickname) to a single session_id.
+ * Resolve a session identifier (UUID or nickname) to a single id.
  * When a nickname matches multiple active sessions, returns the most recently seen.
  */
 export async function resolveSessionId(identifier: string): Promise<string | null> {
@@ -1172,7 +1329,7 @@ export async function resolveSessionId(identifier: string): Promise<string | nul
  */
 export async function terminateSession(sessionId: string): Promise<{ terminated: boolean; pid: number | null }> {
   const row = await querySingle<{ pid: number | null }>(
-    `SELECT pid FROM sessions WHERE session_id = $1 AND status = 'active'`,
+    `SELECT pid FROM sessions WHERE id = $1 AND status = 'active'`,
     [sessionId]
   );
 
@@ -1207,7 +1364,7 @@ export async function terminateSession(sessionId: string): Promise<{ terminated:
  */
 export async function deactivateSession(sessionId: string): Promise<boolean> {
   const result = await query(
-    `UPDATE sessions SET status = 'inactive', updated_at = NOW() WHERE session_id = $1 AND status = 'active'`,
+    `UPDATE sessions SET status = 'inactive', updated_at = NOW() WHERE id = $1 AND status = 'active'`,
     [sessionId]
   );
   return (result as any).rowCount > 0;
@@ -1258,7 +1415,6 @@ export function stopBackgroundScanner(): void {
 export function formatActiveSession(row: ActiveSessionRow) {
   return {
     id: row.id,
-    session_id: row.session_id,
     nickname: row.nickname,
     assistant: {
       id: row.assistant_id,
@@ -1275,6 +1431,13 @@ export function formatActiveSession(row: ActiveSessionRow) {
     pid: row.pid,
     pid_is_self: row.pid_is_self ?? false,
     terminal_session_id: row.terminal_session_id,
+    // Absent (null) unless a hook reported recently. The Voice client reads
+    // ONLY this to decide whether a target can speak a reply back — never the
+    // assistant handle, which cannot know whether a hook is installed and
+    // trusted on this particular machine.
+    capabilities: {
+      voice_reply: voiceReplyCapability(row.voice_reply_version, row.voice_reply_seen_at),
+    },
     status: row.status,
     last_seen_at: row.last_seen_at?.toISOString() ?? null,
     first_seen_at: row.first_seen_at?.toISOString() ?? null,

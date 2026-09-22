@@ -77,6 +77,8 @@ tags:
     description: Database seeding (memory types, statuses, definitions, memories)
   - name: dbx
     description: Database Explorer — connections, schema browsing, ad-hoc queries, saved queries with parameters and snapshots
+  - name: artifacts
+    description: Claude Artifact classification and import
 paths:
   /health:
     $ref: paths/health.yaml#/Health
@@ -90,6 +92,8 @@ paths:
     $ref: paths/projects.yaml#/ProjectsByIdSessionContext
   /api/projects/{projectId}/graph:
     $ref: paths/projects.yaml#/ProjectsByIdGraph
+  /api/projects/{projectId}/context-budget:
+    $ref: paths/projects.yaml#/ProjectsByIdContextBudget
   /api/projects/{projectId}/graph-health:
     $ref: paths/projects.yaml#/ProjectsByIdGraphHealth
   /api/projects/{projectId}/configs:
@@ -214,6 +218,12 @@ paths:
     $ref: paths/settings.yaml#/SettingsRuntime
   /api/stats:
     $ref: paths/health.yaml#/Stats
+  /api/stats/usage:
+    $ref: paths/health.yaml#/StatsUsage
+  /api/stats/usage/today:
+    $ref: paths/health.yaml#/StatsUsageToday
+  /api/stats/processes/{pid}/kill:
+    $ref: paths/health.yaml#/StatsProcessKill
   /api/projects/{projectId}/knowledge:
     $ref: paths/knowledge.yaml#/ProjectsByIdKnowledge
   /api/projects/{projectId}/knowledge/commands:
@@ -352,10 +362,12 @@ paths:
     $ref: paths/synced-sessions.yaml#/SyncedSessions
   /api/sessions/search:
     $ref: paths/synced-sessions.yaml#/SyncedSessionsSearch
+  /api/sessions/chunks/{chunkId}:
+    $ref: paths/synced-sessions.yaml#/SyncedSessionChunkById
   /api/sessions/{id}:
     $ref: paths/synced-sessions.yaml#/SyncedSessionsById
-  /api/sessions/by-session-id/{sessionId}:
-    $ref: paths/synced-sessions.yaml#/SyncedSessionsBySessionId
+  /api/sessions/{id}/context-budget:
+    $ref: paths/synced-sessions.yaml#/SyncedSessionContextBudget
   /api/sessions/{id}/summary:
     $ref: paths/synced-sessions.yaml#/SyncedSessionsByIdSummary
   /api/sessions/{id}/summary/export:
@@ -394,6 +406,8 @@ paths:
     $ref: paths/kdag-definitions.yaml#/JobDefinitionsByKey
   /api/kdag/job:
     $ref: paths/kdag-jobs.yaml#/KdagJob
+  /api/kdag/job/plan:
+    $ref: paths/kdag-jobs.yaml#/KdagJobPlan
   /api/kdag/job/{id}:
     $ref: paths/kdag-jobs.yaml#/KdagJobById
   /api/kdag/job/{id}/run:
@@ -504,6 +518,8 @@ paths:
     $ref: paths/dbx.yaml#/DbxSavedQueriesByIdSnapshotsByNumRestore
   /api/dbx/erd/save:
     $ref: paths/dbx.yaml#/DbxErdSave
+  /api/artifacts/import:
+    $ref: paths/artifacts.yaml#/ArtifactsImport
 components:
   parameters:
     ProjectId:

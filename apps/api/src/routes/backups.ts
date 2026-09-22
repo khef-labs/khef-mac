@@ -337,7 +337,6 @@ const backupRoutes: FastifyPluginAsync = async (fastify) => {
     const candidateSessionIds = Array.from(new Set(candidateByEntry.filter(Boolean)));
 
     type SessionLookupRow = {
-      id: string;
       session_id: string;
       nickname: string | null;
       project_handle: string | null;
@@ -346,11 +345,11 @@ const backupRoutes: FastifyPluginAsync = async (fastify) => {
     let sessionLookup: Map<string, SessionLookupRow> = new Map();
     if (candidateSessionIds.length > 0) {
       const lookup = await query<SessionLookupRow>(
-        `SELECT s.id, s.session_id, s.nickname,
+        `SELECT s.id AS session_id, s.nickname,
                 p.handle AS project_handle, p.name AS project_name
          FROM sessions s
          LEFT JOIN projects p ON p.id = s.project_id
-         WHERE s.session_id = ANY($1::varchar[])`,
+         WHERE s.id = ANY($1::varchar[])`,
         [candidateSessionIds]
       );
       sessionLookup = new Map(lookup.map((r) => [r.session_id, r]));
@@ -367,7 +366,6 @@ const backupRoutes: FastifyPluginAsync = async (fastify) => {
         size: entry.size,
         size_human: formatBytes(entry.size),
         modified_at: new Date(entry.mtime_ms).toISOString(),
-        session_db_id: match?.id ?? null,
         session_id: match?.session_id ?? null,
         nickname: match?.nickname ?? null,
         project_handle: match?.project_handle ?? null,
@@ -377,7 +375,6 @@ const backupRoutes: FastifyPluginAsync = async (fastify) => {
 
     const rows = await query<{
       id: string;
-      session_id: string;
       nickname: string | null;
       project_dir: string | null;
       file_path: string;
@@ -387,7 +384,7 @@ const backupRoutes: FastifyPluginAsync = async (fastify) => {
       project_handle: string | null;
       project_name: string | null;
     }>(
-      `SELECT s.id, s.session_id, s.nickname, s.project_dir, s.file_path,
+      `SELECT s.id, s.nickname, s.project_dir, s.file_path,
               s.file_size::text AS file_size, s.updated_at::text AS updated_at,
               a.handle AS assistant_handle,
               p.handle AS project_handle,
@@ -400,7 +397,6 @@ const backupRoutes: FastifyPluginAsync = async (fastify) => {
 
     const results: Array<{
       id: string;
-      session_id: string;
       nickname: string | null;
       project_dir: string | null;
       project_handle: string | null;
@@ -421,7 +417,7 @@ const backupRoutes: FastifyPluginAsync = async (fastify) => {
         archiveRoot,
         row.assistant_handle,
         row.project_dir,
-        `${row.session_id}.jsonl`
+        `${row.id}.jsonl`
       );
       if (!existsSync(archivePath)) continue;
 
@@ -434,7 +430,6 @@ const backupRoutes: FastifyPluginAsync = async (fastify) => {
 
       results.push({
         id: row.id,
-        session_id: row.session_id,
         nickname: row.nickname,
         project_dir: row.project_dir,
         project_handle: row.project_handle,

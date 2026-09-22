@@ -16,11 +16,13 @@ import type { KdagJobRequestBody } from '../job-request';
  * is 'notification'; kdag_job triggers ignore it.
  */
 export interface ConditionNotification {
-  sessionDbId: string;
-  sessionFileUuid: string;
+  sessionId: string;
   sessionNickname: string | null;
   sessionName: string | null;
-  contextWindowTokens: number;
+  /** Live context fill, or null when the stored reading predates the latest
+   *  compaction and would quote a stale pre-compact high. Consumers must omit
+   *  the figure rather than substitute 0. */
+  contextWindowTokens: number | null;
   thresholdTokens: number;
 }
 

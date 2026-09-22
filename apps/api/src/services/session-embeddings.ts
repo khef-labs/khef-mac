@@ -287,19 +287,23 @@ export async function getSessionEmbeddingStatus(
 }
 
 /**
- * Enrich search results with nickname and db_id from the session_search_details view.
+ * Enrich search results with the session nickname from the session_search_details view.
+ *
+ * This used to also attach db_id, back when a result's session_id (file UUID) and the
+ * sessions primary key were different values and callers needed both to build a link.
+ * They are the same value now, so the result already carries everything a link needs.
  */
 async function enrichWithSessionDetails<T extends { session_id: string }>(
   results: T[]
-): Promise<(T & { nickname?: string; db_id?: string })[]> {
+): Promise<(T & { nickname?: string })[]> {
   if (results.length === 0) return results;
 
   const sessionIds = [...new Set(results.map(r => r.session_id).filter(Boolean))];
   if (sessionIds.length === 0) return results;
 
   const placeholders = sessionIds.map((_, i) => `$${i + 1}`).join(', ');
-  const rows = await pool.query<{ session_id: string; nickname: string | null; db_id: string }>(
-    `SELECT session_id, nickname, db_id FROM session_search_details WHERE session_id IN (${placeholders})`,
+  const rows = await pool.query<{ session_id: string; nickname: string | null }>(
+    `SELECT session_id, nickname FROM session_search_details WHERE session_id IN (${placeholders})`,
     sessionIds
   );
 
@@ -310,7 +314,6 @@ async function enrichWithSessionDetails<T extends { session_id: string }>(
     return {
       ...r,
       nickname: detail?.nickname || undefined,
-      db_id: detail?.db_id || undefined,
     };
   });
 }
@@ -357,30 +360,30 @@ async function applyRecencyAndSummaryBoost<T extends { session_id: string; score
 
   const placeholders = sessionIds.map((_, i) => `$${i + 1}`).join(', ');
   const rows = await pool.query<{
-    session_id: string;
+    id: string;
     ref_date: string | null;
     summary: string | null;
     name: string | null;
   }>(
-    `SELECT session_id,
+    `SELECT id,
             COALESCE(started_at, ended_at, updated_at, created_at)::text as ref_date,
             summary,
             name
        FROM sessions
-      WHERE session_id IN (${placeholders})`,
+      WHERE id IN (${placeholders})`,
     sessionIds
   );
 
-  // Same session_id can appear under multiple assistants — keep the most recent row.
+  // Same id can appear under multiple assistants — keep the most recent row.
   type SessionMeta = { ts: number; haystack: string };
   const metaMap = new Map<string, SessionMeta>();
   for (const row of rows.rows) {
     if (!row.ref_date) continue;
     const ts = new Date(row.ref_date).getTime();
-    const existing = metaMap.get(row.session_id);
+    const existing = metaMap.get(row.id);
     if (existing === undefined || ts > existing.ts) {
       const haystack = `${row.summary || ''} ${row.name || ''}`.toLowerCase();
-      metaMap.set(row.session_id, { ts, haystack });
+      metaMap.set(row.id, { ts, haystack });
     }
   }
 
@@ -442,7 +445,6 @@ type SessionSearchRow = {
   score: number;
   content?: string;
   nickname?: string;
-  db_id?: string;
   doc_type?: string;
   snapshot_id?: string;
   compaction_id?: string;
@@ -507,8 +509,8 @@ export async function buildSessionSearchFilters(
       return memberFilters;
     }
 
-    const legacy = await pool.query<{ session_id: string }>(
-      `SELECT session_id
+    const legacy = await pool.query<{ id: string }>(
+      `SELECT id
          FROM sessions
         WHERE LOWER(nickname) = $1
         ORDER BY
@@ -519,7 +521,7 @@ export async function buildSessionSearchFilters(
     if (legacy.rows.length > 0) {
       return legacy.rows.map((row) => ({
         ...baseFilter,
-        session_id: row.session_id,
+        session_id: row.id,
       }));
     }
 
@@ -659,7 +661,6 @@ async function searchSessionsKeyword(
   score: number;
   content?: string;
   nickname?: string;
-  db_id?: string;
   doc_type?: string;
   snapshot_id?: string;
   compaction_id?: string;

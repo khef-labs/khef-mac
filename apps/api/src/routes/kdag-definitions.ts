@@ -143,7 +143,10 @@ export default async function jobDefinitionRoutes(fastify: FastifyInstance) {
     const sortDir = order === 'asc' ? 'ASC' : 'DESC';
     const nullsClause = sort === 'last_used' ? ` NULLS LAST` : '';
 
-    const limit = Math.min(Math.max(parseInt(limitStr || '20', 10) || 20, 1), 100);
+    // Ceiling is 500, not 100: pickers that need every definition (the Jobs
+    // filter dropdown, the kdag landing list) ask for the max rather than
+    // paginating, and a low ceiling silently truncates them.
+    const limit = Math.min(Math.max(parseInt(limitStr || '20', 10) || 20, 1), 500);
     const offset = Math.max(parseInt(offsetStr || '0', 10) || 0, 0);
 
     // Exclude hidden definitions unless includeHidden=true

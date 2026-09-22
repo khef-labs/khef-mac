@@ -80,7 +80,7 @@ interface SessionResultCardProps {
 export function SessionResultCard({ session, onClick }: SessionResultCardProps) {
   const projectLabel =
     session.project?.handle || session.project?.display_name || session.project?.name || null
-  const title = session.nickname || session.name || session.session_id.slice(0, 8)
+  const title = session.nickname || session.name || session.id.slice(0, 8)
 
   return (
     <button
@@ -101,7 +101,7 @@ export function SessionResultCard({ session, onClick }: SessionResultCardProps) 
       {session.summary && <p class={styles.excerpt}>{session.summary}</p>}
 
       <div class={styles.footer}>
-        <span class={styles.metaText}>{session.session_id.slice(0, 8)}</span>
+        <span class={styles.metaText}>{session.id.slice(0, 8)}</span>
         {projectLabel && <span class={styles.metaText}>{projectLabel}</span>}
         {session.message_count != null && (
           <span class={styles.metaText}>

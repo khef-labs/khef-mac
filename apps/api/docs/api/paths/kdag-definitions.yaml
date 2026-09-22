@@ -81,10 +81,47 @@ JobDefinitions:
     operationId: listJobDefinitions
     tags:
       - job-definitions
-    summary: List all job definitions
+    summary: List job definitions
     description: >
-      Returns all pipeline definitions with step counts and job counts.
-      System definitions appear first, then sorted by name.
+      Returns a page of pipeline definitions with step counts and job counts.
+      This endpoint is paginated: without an explicit `limit` it returns only
+      the first 20 rows. Callers that need every definition (filter dropdowns,
+      pickers) must pass a `limit` up to the 500 ceiling and check
+      `pagination.total_count`. Hidden definitions are excluded unless
+      `includeHidden=true`.
+    parameters:
+      - name: sort
+        in: query
+        description: Sort column. Defaults to `updated_at`.
+        schema:
+          type: string
+          enum: [name, updated_at, created_at, last_used]
+      - name: order
+        in: query
+        description: Sort direction. Defaults to `desc`.
+        schema:
+          type: string
+          enum: [asc, desc]
+      - name: limit
+        in: query
+        description: Rows per page. Values above the maximum are clamped, not rejected.
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 500
+          default: 20
+      - name: offset
+        in: query
+        schema:
+          type: integer
+          minimum: 0
+          default: 0
+      - name: includeHidden
+        in: query
+        description: Include definitions hidden via the `kdag.definitions.hidden` setting.
+        schema:
+          type: boolean
+          default: false
     responses:
       '200':
         description: Definition list
@@ -97,6 +134,8 @@ JobDefinitions:
                   type: array
                   items:
                     $ref: ../components/schemas.yaml#/JobDefinitionSummary
+                pagination:
+                  $ref: ../components/schemas.yaml#/PaginationMetadata
       '400':
         $ref: ../components/responses.yaml#/BadRequest
   post:

@@ -36,12 +36,14 @@ import statsRoutes from './routes/stats';
 import notificationRoutes from './routes/notifications';
 import { startMemoryWatcher, stopMemoryWatcher } from './services/memory-watcher';
 import { startSessionContextWatcher, stopSessionContextWatcher } from './services/session-context-watcher';
+import { startUsageWatcher, stopUsageWatcher } from './services/usage-watcher';
 import memorySectionsRoutes from './routes/memory-sections';
 import vectorSearchRoutes from './routes/vector-search';
 import gitRoutes from './routes/git';
 import { projectDiffRoutes, globalDiffRoutes, diffCommentRoutes } from './routes/diffs';
 import googleRoutes from './routes/google';
 import gcloudRoutes from './routes/gcloud';
+import artifactRoutes from './routes/artifacts';
 import memorySnapshotRoutes from './routes/memory-snapshots';
 import { runStartupDiscovery } from './services/startup';
 import { startVectorSyncWorker, stopVectorSyncWorker } from './services/vector-sync';
@@ -70,6 +72,7 @@ import slackRoutes from './routes/slack';
 import seedRoutes from './routes/seed';
 import collectionRoutes, { globalCollectionsRoute, memoryCollectionsRoute } from './routes/collections';
 import liveMessageRoutes from './routes/live-messages';
+import voiceRoutes from './routes/voice';
 import agentQuestionRoutes from './routes/agent-questions';
 import filesystemRoutes from './routes/filesystem';
 import imageBrowserRoutes from './routes/image-browser';
@@ -155,6 +158,7 @@ fastify.register(globalDiffRoutes, { prefix: '/api/diffs/:diffId' });
 fastify.register(diffCommentRoutes, { prefix: '/api/diffs/:diffId/comments' });
 fastify.register(googleRoutes, { prefix: '/api/google' });
 fastify.register(gcloudRoutes, { prefix: '/api/gcloud' });
+fastify.register(artifactRoutes, { prefix: '/api/artifacts' });
 fastify.register(memorySnapshotRoutes, { prefix: '/api/memories/:memoryId/snapshots' });
 fastify.register(geminiRoutes, { prefix: '/api/gemini' });
 fastify.register(sessionSearchRoutes, { prefix: '/api/sessions' });
@@ -178,6 +182,7 @@ fastify.register(memoryCollectionsRoute, { prefix: '/api/projects/:projectId/mem
 fastify.register(filesystemRoutes, { prefix: '/api/fs' });
 fastify.register(imageBrowserRoutes, { prefix: '/api/image-browser' });
 fastify.register(liveMessageRoutes, { prefix: '/api/live-messages' });
+fastify.register(voiceRoutes, { prefix: '/api/voice' });
 fastify.register(agentQuestionRoutes, { prefix: '/api/agent-questions' });
 fastify.register(metricsProxyRoutes, { prefix: '/api/metrics' });
 fastify.register(dbxRoutes, { prefix: '/api/dbx' });
@@ -277,6 +282,9 @@ const start = async () => {
     // Start session context watcher (raises notifications at 50%/75%/90% of context window)
     startSessionContextWatcher();
 
+    // Start daily Claude spend watcher (warns at configured daily thresholds)
+    startUsageWatcher();
+
     // Start the PTY daemon so browser terminals survive websocket refreshes
     startPtyDaemon().catch((err) => {
       logger.warn({ err }, 'PTY daemon failed to start');
@@ -301,6 +309,7 @@ const shutdown = async () => {
   stopAutoEmbedScheduler();
   stopMemoryWatcher();
   stopSessionContextWatcher();
+  stopUsageWatcher();
   await closeRedis();
   await stopPtyDaemon();
   await fastify.close();

@@ -1,5 +1,5 @@
 import type { RefObject } from 'preact'
-import { Pencil, Search, X, ImagePlus, ListTree, MessageSquareText, Send, Save, Volume2, Pause, Play, Square } from 'lucide-preact'
+import { Copy, Pencil, Search, X, ImagePlus, ListTree, MessageSquareText, Send, Save, Volume2, Pause, Play, Square } from 'lucide-preact'
 import { ContentStyleMenu } from './ContentStyleMenu'
 import clsx from 'clsx'
 import { CodeEditor } from '../../components/editor'
@@ -31,6 +31,8 @@ interface Props {
   snapshotsData: { current_snapshot: number; total: number; snapshots: any[] } | null
   handleCreateSnapshot: () => void
   isCreatingSnapshot: boolean
+  onCloneMemory: () => void | Promise<void>
+  isCloningMemory: boolean
   // Hook objects
   editor: ReturnType<typeof useMemoryContentEditor>
   renderer: ReturnType<typeof useMemoryContentRenderer>
@@ -69,6 +71,8 @@ export function MemoryContentSection({
   snapshotsData,
   handleCreateSnapshot,
   isCreatingSnapshot,
+  onCloneMemory,
+  isCloningMemory,
   editor,
   renderer,
   contentSearch,
@@ -270,6 +274,16 @@ export function MemoryContentSection({
                 </div>
               </div>
             )}
+            <button
+              class={styles.editButton}
+              onClick={onCloneMemory}
+              disabled={isCloningMemory}
+              title={isCloningMemory ? 'Cloning memory...' : 'Clone memory'}
+              aria-label="Clone memory"
+              type="button"
+            >
+              <Copy size={14} />
+            </button>
             {!memory?.metadata?.['seed-path'] && (
               <button
                 class={styles.editButton}

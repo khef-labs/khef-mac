@@ -19,14 +19,18 @@ test.describe('Search by ID (memory / project / collection)', () => {
   let collectionId = ''
   const memoryIds: string[] = []
   const suffix = Date.now().toString(36)
+  const externalUrl = `https://example.com/search/${suffix}`
   const BOGUS_UUID = '00000000-0000-7000-8000-000000000000'
 
   // A real synced session to exercise session-by-id / nickname lookup. Sessions
   // can't be created via the API (they come from synced JSONL), so we discover
   // one in beforeAll and skip the session tests if the DB has none.
   let sessionDbId = ''
-  let sessionFileUuid = ''
   let sessionNickname = ''
+  // Subagent transcripts are named `agent-<hex>` rather than a UUID. The id box
+  // must accept that shape; it is discovered rather than created for the same
+  // reason as above (sessions come from synced JSONL, not the API).
+  let agentSessionId = ''
 
   test.beforeAll(async ({ request }) => {
     apiBase = await resolveApiBase(request)
@@ -45,10 +49,14 @@ test.describe('Search by ID (memory / project / collection)', () => {
       { handle: `first-mem-${suffix}`, title: 'First search-id memory', type: 'user-note' },
       { handle: `second-mem-${suffix}`, title: 'Second search-id memory', type: 'decision' },
     ]
-    for (const mem of memories) {
+    for (const [index, mem] of memories.entries()) {
       const res = await retryOn429(() =>
         request.post(`${apiBase}/projects/${projectId}/memories`, {
-          data: { ...mem, content: `Content for ${mem.title}` },
+          data: {
+            ...mem,
+            content: `Content for ${mem.title}`,
+            ...(index === 0 ? { metadata: { 'external-source-url': externalUrl } } : {}),
+          },
         })
       )
       const data = await res.json()
@@ -74,9 +82,19 @@ test.describe('Search by ID (memory / project / collection)', () => {
       const withNick = (sessData.sessions || []).find((s: any) => s.nickname)
       if (withNick) {
         sessionDbId = withNick.id
-        sessionFileUuid = withNick.session_id
         sessionNickname = withNick.nickname
       }
+    }
+
+    const agentRes = await retryOn429(() =>
+      request.get(`${apiBase}/sessions?session_id=agent-&limit=1`)
+    )
+    if (agentRes.ok()) {
+      const agentData = await agentRes.json()
+      const agentRow = (agentData.sessions || []).find((s: any) =>
+        /^agent-[0-9a-f]+$/i.test(s.id)
+      )
+      if (agentRow) agentSessionId = agentRow.id
     }
   })
 
@@ -176,6 +194,45 @@ test.describe('Search by ID (memory / project / collection)', () => {
     await expectNoVisibleErrors(page)
   })
 
+  test('External URL filter finds the linked memory', async ({ page }) => {
+    await page.goto(`/search?external_url=${encodeURIComponent(externalUrl)}`)
+
+    await expect(page.getByLabel('External URL')).toHaveValue(externalUrl)
+    await expect(page.locator(`[data-testid="memory-card--${memoryIds[0]}"]`)).toBeVisible()
+    await expect(page.locator(`[data-testid="memory-card--${memoryIds[1]}"]`)).toHaveCount(0)
+    await expect(page.locator('[data-testid="filter-chip--externalUrl"]')).toContainText(externalUrl)
+    await expectNoVisibleErrors(page)
+  })
+
+  // A session id is not always UUID-shaped. The id box gates on shape before any
+  // lookup runs, so a rejected shape never reaches the resolver — the session is
+  // simply reported as not found even though the API serves it.
+  test('An agent-shaped session id resolves to a session card', async ({ page }) => {
+    test.skip(!agentSessionId, 'No agent-shaped session in the database')
+
+    await page.goto(`/search?q=${agentSessionId}`)
+    await expect(page.getByRole('textbox', { name: 'Search' })).toHaveValue(agentSessionId)
+
+    await expect(page.locator('[data-testid^="session-result-card--"]')).toHaveCount(1)
+    await expectNoVisibleErrors(page)
+  })
+
+  // The shape gate exists to stop ordinary search terms being treated as ids.
+  // Widening it for `agent-<hex>` must not widen it to the bare word.
+  //
+  // Asserted on the id-mode banner, NOT on an absence of session cards: an
+  // over-broad pattern makes "agent" an id that resolves to nothing, which also
+  // renders zero cards. Only the banner separates "searched normally" from
+  // "id lookup ran and missed".
+  test('The word "agent" still runs a normal search rather than an id lookup', async ({ page }) => {
+    await page.goto('/search?q=agent')
+
+    await expect(page.getByRole('textbox', { name: 'Search' })).toHaveValue('agent')
+    await expect(page.getByText(/Looking up \d+ ID/)).toHaveCount(0)
+    await expect(page.locator('[data-testid^="session-result-card--"]')).toHaveCount(0)
+    await expectNoVisibleErrors(page)
+  })
+
   // ---------- PROJECT PAGE ----------
   // ProjectPage search is driven by the search input (not a URL query param),
   // so these scenarios type the UUID into the box.
@@ -206,8 +263,8 @@ test.describe('Search by ID (memory / project / collection)', () => {
   // cards; clicking a card opens /sessions/:dbId.
 
   test('Session file UUID surfaces a session card and click navigates', async ({ page }) => {
-    test.skip(!sessionFileUuid, 'no synced session available in this DB')
-    await page.goto(`/search?q=${sessionFileUuid}&collection=sessions`)
+    test.skip(!sessionDbId, 'no synced session available in this DB')
+    await page.goto(`/search?q=${sessionDbId}&collection=sessions`)
 
     const card = page.locator(`[data-testid="session-result-card--${sessionDbId}"]`)
     await expect(card).toBeVisible()
@@ -217,9 +274,9 @@ test.describe('Search by ID (memory / project / collection)', () => {
     await expectNoVisibleErrors(page)
   })
 
-  test('Session DB row id surfaces a session card', async ({ page }) => {
-    // The id shown in the UI / session URL is the db row id, not the file UUID.
-    // Searching by it must also resolve (GET /sessions/:id dual lookup).
+  test('A session id from the list surfaces a session card', async ({ page }) => {
+    // One identifier now: the id in the UI, the session URL and the JSONL
+    // filename are the same value, so this and the lookup above are the same id.
     test.skip(!sessionDbId, 'no synced session available in this DB')
     await page.goto(`/search?q=${sessionDbId}&collection=sessions`)
 
@@ -240,9 +297,9 @@ test.describe('Search by ID (memory / project / collection)', () => {
   // A UUID resolves to its entity regardless of the active collection tab.
 
   test('Session UUID resolves on the Memories tab (tab-independent)', async ({ page }) => {
-    test.skip(!sessionFileUuid, 'no synced session available in this DB')
+    test.skip(!sessionDbId, 'no synced session available in this DB')
     // collection=memories (default) but the id is a session.
-    await page.goto(`/search?q=${sessionFileUuid}&collection=memories`)
+    await page.goto(`/search?q=${sessionDbId}&collection=memories`)
 
     await expect(page.locator(`[data-testid="session-result-card--${sessionDbId}"]`)).toBeVisible()
     await expectNoVisibleErrors(page)

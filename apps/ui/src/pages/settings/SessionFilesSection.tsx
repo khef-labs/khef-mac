@@ -380,9 +380,9 @@ export function SessionFilesSection() {
                     </span>
                   </div>
                   <div class={shared.rowActions}>
-                    {f.session_db_id ? (
+                    {f.session_id ? (
                       <a
-                        href={`/sessions/${f.session_db_id}`}
+                        href={`/sessions/${f.session_id}`}
                         target="_blank"
                         rel="noopener"
                         class={shared.iconBtn}

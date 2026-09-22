@@ -10,7 +10,7 @@ import type { EmbeddingProvider, Chunker, ChunkResult, TrackedFile } from '@khef
 // Test helpers
 // ---------------------------------------------------------------------------
 
-const TEST_DB_URL = process.env.TEST_DATABASE_URL || 'postgresql://postgres@localhost:5433/khef_test';
+const TEST_DB_URL = process.env.TEST_DATABASE_URL || 'postgresql://postgres@localhost:5435/khef_test';
 
 /** Deterministic fake embedder — produces 4-dim vectors based on content hash */
 const fakeEmbedder: EmbeddingProvider = {

@@ -1,17 +1,18 @@
 import { useState, useMemo, useEffect, useCallback, useRef } from 'preact/hooks'
 import { Link } from 'wouter-preact'
-import { RefreshCw, BarChart3, Brain, Cpu, Zap, AlertTriangle, Unlink, Network, HelpCircle, LayoutGrid, List, ChevronRight, Copy } from 'lucide-preact'
+import { RefreshCw, BarChart3, Brain, Cpu, Zap, Gauge, AlertTriangle, Unlink, Network, HelpCircle, LayoutGrid, List, ChevronRight, Copy, CircleStop, Skull } from 'lucide-preact'
 import { useToast } from '../components/ui'
 import { useFetch, useDocumentTitle } from '../hooks'
-import { getStatsOverview, getStatsMemory, getStatsUsage, getStatsSystem, getProjects } from '../lib/api'
+import { getStatsOverview, getStatsMemory, getStatsUsage, getStatsUsageToday, getStatsSystem, getProjects, killStatsProcess, type UsageAssistant } from '../lib/api'
 import { loadSession, saveSession } from '../lib/store'
-import { TabBar, SortBar, LoadingMessage } from '../components/ui'
+import { TabBar, SortBar, LoadingMessage, ConfirmModal } from '../components/ui'
 import type { Tab, SortState } from '../components/ui'
 import type { Project } from '../types/api'
 import styles from './StatsPage.module.css'
+import { TodayUsageCard } from './stats-page/TodayUsageCard'
 
-type TabKey = 'overview' | 'memory' | 'usage' | 'system'
-type TimeRange = '7d' | '30d' | '90d' | 'all'
+type TabKey = 'overview' | 'memory' | 'today' | 'usage' | 'system'
+type TimeRange = 'today' | '7d' | '30d' | '90d' | 'all'
 
 const TYPE_COLORS: Record<string, string> = {
   decision: 'var(--node-decision)',
@@ -40,16 +41,46 @@ const TYPE_COLORS: Record<string, string> = {
 const TABS: Tab[] = [
   { key: 'overview', label: 'Overview', icon: BarChart3 },
   { key: 'memory', label: 'Memory Analysis', icon: Brain },
-  { key: 'usage', label: 'Claude Usage', icon: Zap },
+  { key: 'today', label: 'Daily Usage', icon: Gauge },
+  { key: 'usage', label: 'Usage History', icon: Zap },
   { key: 'system', label: 'System', icon: Cpu },
 ]
 
 const TIME_RANGES: { key: TimeRange; label: string }[] = [
+  { key: 'today', label: 'Today' },
   { key: '7d', label: '7d' },
   { key: '30d', label: '30d' },
   { key: '90d', label: '90d' },
   { key: 'all', label: 'All' },
 ]
+
+function UsageAssistantSelector({
+  value,
+  onChange,
+}: {
+  value: UsageAssistant
+  onChange: (assistant: UsageAssistant) => void
+}) {
+  return (
+    <div class={`${styles.timeRangePills} ${styles.assistantSelector}`} aria-label="Usage assistant">
+      {([
+        ['claude-code', 'Claude'],
+        ['codex-cli', 'Codex'],
+      ] as const).map(([assistant, label]) => (
+        <button
+          key={assistant}
+          type="button"
+          aria-pressed={value === assistant}
+          class={`${styles.timePill} ${value === assistant ? styles.timePillActive : ''}`}
+          onClick={() => onChange(assistant)}
+          data-testid={`stats-page--usage-assistant-${assistant === 'claude-code' ? 'claude' : 'codex'}`}
+        >
+          {label}
+        </button>
+      ))}
+    </div>
+  )
+}
 
 function formatLabel(s: string): string {
   return s.replace(/[-_]/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())
@@ -130,17 +161,6 @@ function getModelColor(model: string): string {
     if (model.toLowerCase().includes(key)) return color
   }
   return 'var(--muted)'
-}
-
-function getContextWindowSize(model: string | null): number | null {
-  if (!model) return null
-  if (model.startsWith('claude-opus-4')) return 1_000_000
-  if (model.startsWith('claude-sonnet-4')) return 200_000
-  if (model.startsWith('claude-haiku-4')) return 200_000
-  if (model.startsWith('claude-3')) return 200_000
-  if (model.includes('gpt-4o') || model.includes('gpt-4')) return 128_000
-  if (model.includes('o3') || model.includes('o4')) return 200_000
-  return null
 }
 
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
@@ -273,24 +293,17 @@ export function StatsPage() {
   useDocumentTitle('Stats')
   const [activeTab, setActiveTab] = useState<TabKey>(() => {
     const saved = loadSession().statsTab
-    return (saved && ['overview', 'memory', 'usage', 'system'].includes(saved)) ? saved as TabKey : 'overview'
+    return (saved && ['overview', 'memory', 'today', 'usage', 'system'].includes(saved)) ? saved as TabKey : 'overview'
   })
+  const [usageAssistant, setUsageAssistant] = useState<UsageAssistant>(() => loadSession().statsUsageAssistant)
+  const handleUsageAssistantChange = useCallback((assistant: UsageAssistant) => {
+    setUsageAssistant(assistant)
+    saveSession({ statsUsageAssistant: assistant })
+  }, [])
   const [timeRange, setTimeRange] = useState<TimeRange>('all')
   const [selectedProject, setSelectedProject] = useState('')
   const [projects, setProjects] = useState<Project[]>([])
   const [refreshing, setRefreshing] = useState(false)
-
-  const statsFilters = useMemo(() => {
-    const filters: { project?: string; since?: string; until?: string } = {}
-    if (selectedProject) filters.project = selectedProject
-    if (timeRange !== 'all') {
-      const days = timeRange === '7d' ? 7 : timeRange === '30d' ? 30 : 90
-      const since = new Date()
-      since.setDate(since.getDate() - days)
-      filters.since = since.toISOString()
-    }
-    return filters
-  }, [selectedProject, timeRange])
 
   // Track which tabs have been opened at least once. Each tab's fetch stays
   // enabled after first activation so filter changes invalidate its cache and
@@ -306,6 +319,36 @@ export function StatsPage() {
       })
     }
   }, [activeTab, openedTabs])
+
+  const fetchTodayUsage = useCallback(() => getStatsUsageToday(usageAssistant), [usageAssistant])
+  const todayUsageQuery = useFetch(
+    `stats-usage-today-${usageAssistant}`,
+    fetchTodayUsage,
+    { staleTime: 60000, enabled: openedTabs.has('today') }
+  )
+
+  const statsFilters = useMemo(() => {
+    const filters: { project?: string; since?: string; until?: string } = {}
+    if (selectedProject) filters.project = selectedProject
+    if (timeRange !== 'all') {
+      const since = new Date()
+      if (timeRange === 'today') {
+        // Match the configured usage day when available so the Today pill and
+        // daily gauge do not disagree when browser and usage zones differ.
+        const configuredStart = todayUsageQuery.data?.starts_at
+        if (configuredStart) {
+          filters.since = configuredStart
+          return filters
+        }
+        since.setHours(0, 0, 0, 0)
+      } else {
+        const days = timeRange === '7d' ? 7 : timeRange === '30d' ? 30 : 90
+        since.setDate(since.getDate() - days)
+      }
+      filters.since = since.toISOString()
+    }
+    return filters
+  }, [selectedProject, timeRange, todayUsageQuery.data?.starts_at])
 
   const filterSuffix = `${selectedProject || 'all'}-${timeRange}`
 
@@ -323,9 +366,9 @@ export function StatsPage() {
     { staleTime: 60000, enabled: openedTabs.has('memory') }
   )
 
-  const fetchUsage = useCallback(() => getStatsUsage(statsFilters), [statsFilters])
+  const fetchUsage = useCallback(() => getStatsUsage({ ...statsFilters, assistant: usageAssistant }), [statsFilters, usageAssistant])
   const usageQuery = useFetch(
-    `stats-usage-${filterSuffix}`,
+    `stats-usage-${usageAssistant}-${filterSuffix}`,
     fetchUsage,
     { staleTime: 60000, enabled: openedTabs.has('usage') }
   )
@@ -340,7 +383,10 @@ export function StatsPage() {
   const isLoading = overviewQuery.isLoading
   const error = overviewQuery.error
   const memory_analysis = memoryQuery.data
-  const claude_usage = usageQuery.data
+  // useFetch intentionally keeps prior data while a new key loads. Never show
+  // one assistant's numbers under the other assistant's selected label.
+  const claude_usage = usageQuery.data?.assistant === usageAssistant ? usageQuery.data : undefined
+  const today_usage = todayUsageQuery.data?.assistant === usageAssistant ? todayUsageQuery.data : undefined
   const processes = systemQuery.data?.processes
   const system_processes = systemQuery.data?.system_processes
   // The System tab fetches lazily (enabled on first open), so its data is
@@ -356,6 +402,8 @@ export function StatsPage() {
   const [expandedSystemGroups, setExpandedSystemGroups] = useState<Set<string>>(new Set())
   const [autoRefresh, setAutoRefresh] = useState<number>(0)
   const [contextMenu, setContextMenu] = useState<{ pid: number; name?: string; x: number; y: number } | null>(null)
+  const [pendingKill, setPendingKill] = useState<{ pid: number; name?: string; signal: 'SIGTERM' | 'SIGKILL' } | null>(null)
+  const [killing, setKilling] = useState(false)
   const menuRef = useRef<HTMLDivElement | null>(null)
   const { showToast } = useToast()
 
@@ -384,7 +432,7 @@ export function StatsPage() {
 
   const handleInstanceContextMenu = useCallback((e: MouseEvent, pid: number, name?: string) => {
     e.preventDefault()
-    const menuWidth = 180, menuHeight = 48, pad = 8
+    const menuWidth = 200, menuHeight = 116, pad = 8
     let x = e.clientX, y = e.clientY
     if (x + menuWidth + pad > window.innerWidth) x = window.innerWidth - menuWidth - pad
     if (y + menuHeight + pad > window.innerHeight) y = window.innerHeight - menuHeight - pad
@@ -399,9 +447,53 @@ export function StatsPage() {
     setContextMenu(null)
   }, [showToast])
 
+  const confirmKill = useCallback(async () => {
+    if (!pendingKill) return
+    const { pid, name, signal } = pendingKill
+    setKilling(true)
+    try {
+      // The row may be up to 30s stale, so the server re-checks that this PID
+      // still refers to `name` before signalling.
+      await killStatsProcess(pid, signal, name)
+      showToast(`Sent ${signal} to PID ${pid}`)
+      setPendingKill(null)
+      systemQuery.refetch()
+    } catch (err: unknown) {
+      // ky throws on non-2xx; the server's explanation is in the JSON body.
+      let message = err instanceof Error ? err.message : String(err)
+      const res = (err as { response?: Response })?.response
+      if (res) {
+        try {
+          const body = await res.json() as { error?: string; message?: string }
+          message = body.message ?? body.error ?? message
+        } catch { /* fall back to the ky message */ }
+      }
+      showToast(message)
+      setPendingKill(null)
+      // A refusal usually means the row was stale (the process exited, or the
+      // PID now belongs to something else), so pull a fresh list.
+      systemQuery.refetch()
+    } finally {
+      setKilling(false)
+    }
+  }, [pendingKill, showToast, systemQuery])
+
+  const requestKill = useCallback((signal: 'SIGTERM' | 'SIGKILL') => {
+    setContextMenu((menu) => {
+      if (menu) setPendingKill({ pid: menu.pid, name: menu.name, signal })
+      return null
+    })
+  }, [])
+
   useEffect(() => {
     getProjects().then(setProjects).catch(() => {})
   }, [])
+
+  useEffect(() => {
+    if (activeTab !== 'today') return
+    const id = setInterval(() => { void todayUsageQuery.refetch() }, 60_000)
+    return () => clearInterval(id)
+  }, [activeTab, todayUsageQuery.refetch])
 
   useEffect(() => {
     if (autoRefresh === 0 || activeTab !== 'system') return
@@ -493,8 +585,10 @@ export function StatsPage() {
               <button
                 key={tr.key}
                 type="button"
+                aria-pressed={timeRange === tr.key}
                 class={`${styles.timePill} ${timeRange === tr.key ? styles.timePillActive : ''}`}
                 onClick={() => setTimeRange(tr.key)}
+                data-testid={tr.key === 'today' ? 'stats-page--range-today' : undefined}
               >
                 {tr.label}
               </button>
@@ -781,9 +875,19 @@ export function StatsPage() {
         </div>
       )}
 
-      {/* Claude Usage Tab */}
+      {/* Daily Usage Tab */}
+      {activeTab === 'today' && (
+        <div class={styles.tabContent} data-testid="stats-page--today-tab">
+          <UsageAssistantSelector value={usageAssistant} onChange={handleUsageAssistantChange} />
+          {today_usage
+            ? <TodayUsageCard usage={today_usage} />
+            : <LoadingMessage message="Loading today's usage..." />}
+        </div>
+      )}
+
       {activeTab === 'usage' && (
         <div class={styles.tabContent} data-testid="stats-page--usage-tab">
+          <UsageAssistantSelector value={usageAssistant} onChange={handleUsageAssistantChange} />
           {claude_usage && claude_usage.total_sessions > 0 ? (
             <>
               {/* KPI Row */}
@@ -812,7 +916,9 @@ export function StatsPage() {
                 <div class={styles.statCard}>
                   <span class={styles.statLabel}>API Equivalent</span>
                   <span class={styles.statValue}>{formatCost(claude_usage.estimated_cost)}</span>
-                  <span class={styles.statSub}>at per-token rates</span>
+                  <span class={styles.statSub}>
+                    {claude_usage.estimated_cost_complete ? 'at per-token rates' : 'incomplete · unpriced models present'}
+                  </span>
                 </div>
               </div>
 
@@ -944,7 +1050,7 @@ export function StatsPage() {
                           </td>
                           <td class={styles.numCell}>{p.session_count}</td>
                           <td class={styles.numCell}>{formatTokens(p.total_tokens)}</td>
-                          <td class={styles.numCell}>{formatCost(p.estimated_cost)}</td>
+                          <td class={styles.numCell}>{formatCost(p.estimated_cost)}{p.estimated_cost_complete ? '' : '*'}</td>
                         </tr>
                       ))}
                     </tbody>
@@ -970,7 +1076,9 @@ export function StatsPage() {
                     <tbody>
                       {claude_usage.recent_sessions.map((s, i) => {
                         const ctxTokens = s.context_window_tokens
-                        const maxTokens = getContextWindowSize(s.model)
+                        // Resolved by the API (context_window_max) so there is
+                        // one model-to-window table, not two that drift apart.
+                        const maxTokens = s.context_window_max ?? null
                         const pct = ctxTokens && maxTokens ? Math.round((ctxTokens / maxTokens) * 100) : null
                         return (
                         <tr key={i}>
@@ -1014,9 +1122,11 @@ export function StatsPage() {
               {/* Methodology note */}
               <div class={styles.usageNote}>
                 <p><strong>How this is calculated</strong></p>
-                <p>Token counts are parsed from <code>message.usage</code> in session JSONL files during sync. Each assistant turn reports input, output, cache read, and cache creation tokens.</p>
-                <p><strong>Cache tokens:</strong> Cache read = context served from Anthropic's prompt cache (not re-transmitted). Cache creation = context written to cache. These dominate total token volume in long sessions.</p>
-                <p><strong>API equivalent cost</strong> uses published per-token rates: Opus $15/$75 per MTok (input/output), Sonnet $3/$15, Haiku $0.80/$4. Cache reads are 90% cheaper than input; cache writes 25% more. Subscription plans (Pro $20/mo, Max $100/mo) include all usage at a flat rate — the API equivalent shows what this usage would cost without a subscription.</p>
+                <p>Token counts are parsed from session JSONL files during sync and normalized into uncached input, output, cache read, and cache creation totals.</p>
+                <p><strong>API equivalent cost</strong> uses the published per-token rates for each exact recorded model. Subscription usage may be metered differently, so this is a pacing estimate rather than a billing statement.</p>
+                {claude_usage.unpriced_models.length > 0 && (
+                  <p><strong>Unpriced models:</strong> {claude_usage.unpriced_models.map((model) => model.model).join(', ')}. Dollar totals marked with * are incomplete.</p>
+                )}
               </div>
             </>
           ) : (
@@ -1276,12 +1386,46 @@ export function StatsPage() {
           <button
             type="button"
             class={styles.contextMenuItem}
+            data-testid="stats-page--copy-pid"
             onClick={() => copyPid(contextMenu.pid)}
           >
             <span>Copy PID {contextMenu.pid}</span>
             <Copy size={14} />
           </button>
+          <button
+            type="button"
+            class={styles.contextMenuItem}
+            data-testid="stats-page--kill-sigterm"
+            onClick={() => requestKill('SIGTERM')}
+          >
+            <span>Terminate (SIGTERM)</span>
+            <CircleStop size={14} />
+          </button>
+          <button
+            type="button"
+            class={`${styles.contextMenuItem} ${styles.contextMenuItemDanger}`}
+            data-testid="stats-page--kill-sigkill"
+            onClick={() => requestKill('SIGKILL')}
+          >
+            <span>Force kill (SIGKILL)</span>
+            <Skull size={14} />
+          </button>
         </div>
+      )}
+
+      {pendingKill && (
+        <ConfirmModal
+          title={pendingKill.signal === 'SIGKILL' ? 'Force kill process' : 'Terminate process'}
+          message={
+            pendingKill.signal === 'SIGKILL'
+              ? `Send SIGKILL to ${pendingKill.name ?? 'process'} (PID ${pendingKill.pid})? It cannot clean up or save state.`
+              : `Send SIGTERM to ${pendingKill.name ?? 'process'} (PID ${pendingKill.pid})?`
+          }
+          confirmLabel={killing ? 'Killing…' : pendingKill.signal === 'SIGKILL' ? 'Force kill' : 'Terminate'}
+          variant="danger"
+          onConfirm={confirmKill}
+          onCancel={() => setPendingKill(null)}
+        />
       )}
     </div>
   )

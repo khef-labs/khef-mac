@@ -40,6 +40,7 @@ if ! docker ps --format '{{.Names}}' | grep -qx "$CONTAINER"; then
 fi
 
 mkdir -p "$BACKUP_DIR"
+echo "Backup directory: $BACKUP_DIR"
 
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 FILENAME="khef_${TIMESTAMP}.sql.gz"

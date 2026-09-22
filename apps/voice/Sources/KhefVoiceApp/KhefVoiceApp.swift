@@ -1,4 +1,5 @@
 import SwiftUI
+import KhefVoiceUI
 
 @main
 struct KhefVoiceApp: App {

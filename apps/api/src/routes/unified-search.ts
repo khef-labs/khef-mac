@@ -8,7 +8,25 @@ import type { FastifyPluginAsync } from 'fastify';
 import type { VectorResult, Collection } from '@khef/kvec';
 import pool from '../db/client';
 import { query } from '../db/client';
-import { normalizeWebsearchQuery } from '../utils/search-query';
+import { buildCaseBoostPattern, normalizeWebsearchQuery } from '../utils/search-query';
+import { getHiddenProjectHandles } from '../utils/hidden-projects';
+import {
+  hybridMemorySearch,
+  shouldShortCircuitForIdentifier,
+} from '../services/hybrid-memory-search';
+import {
+  buildFallbackPlan,
+  matchSourceUnions,
+  identifierMatchUnion,
+  identifierTierExpr,
+  identifierBonusExpr,
+  authorityModifierExpr,
+  caseBoostExpr,
+  titlePrefixBonusExpr,
+  titlePrefixToken,
+  normalizeIdentifier,
+  isUuidLike,
+} from '../utils/memory-search-sql';
 import {
   getKvec,
   getMemoriesCollection,
@@ -125,135 +143,162 @@ interface UnifiedSearchResult {
 }
 
 /**
- * Search memories using both keyword and semantic modes.
- * Merge and deduplicate, preferring highest score per memory.
+ * The memory leg's eligibility predicate and identifier verdict.
+ *
+ * Resolved BEFORE the shared embedding is computed. An exact identifier needs
+ * only SQL, so discovering it after embedding would pay a sidecar round trip for
+ * a lookup that never uses it — on a degraded sidecar that is seconds of latency
+ * for a direct handle lookup.
+ */
+interface MemoryScope {
+  filterClause: string;
+  filterParams: unknown[];
+  /** A project handle was supplied and matched nothing: the leg returns empty. */
+  unknownProject: boolean;
+  exactShortCircuit: boolean;
+}
+
+async function prepareMemoryScope(q: string, projectHandle?: string): Promise<MemoryScope> {
+  const conditions: string[] = [];
+  const filterParams: unknown[] = [];
+
+  if (projectHandle) {
+    const proj = await pool.query<{ id: string }>(
+      'SELECT id FROM projects WHERE handle = $1',
+      [projectHandle],
+    );
+    if (proj.rows.length === 0) {
+      return { filterClause: '', filterParams: [], unknownProject: true, exactShortCircuit: false };
+    }
+    conditions.push(`m.project_id = $${filterParams.length + 1}`);
+    filterParams.push(proj.rows[0].id);
+  }
+
+  // Hidden projects are excluded exactly as the global memory route excludes
+  // them. Without this, unified search surfaced memories the dedicated route
+  // hides, and it has no include_hidden opt-in to justify the difference.
+  const hiddenHandles = await getHiddenProjectHandles();
+  if (hiddenHandles.length > 0) {
+    const hidden = await pool.query<{ id: string }>(
+      'SELECT id FROM projects WHERE handle = ANY($1)',
+      [hiddenHandles],
+    );
+    if (hidden.rows.length > 0) {
+      conditions.push(`m.project_id <> ALL($${filterParams.length + 1})`);
+      filterParams.push(hidden.rows.map((r) => r.id));
+    }
+  }
+
+  const filterClause = conditions.length > 0 ? `${conditions.join(' AND ')} AND ` : '';
+
+  // Filter-aware: an identifier matching only memories the filters exclude must
+  // NOT short-circuit, or the request would skip semantic retrieval and return
+  // nothing.
+  const exactShortCircuit = await shouldShortCircuitForIdentifier({ q, filterClause, filterParams });
+
+  return { filterClause, filterParams, unknownProject: false, exactShortCircuit };
+}
+
+/**
+ * Search memories through the shared hybrid retrieval service.
+ *
+ * This leg previously carried its own lexical SQL and merged the two sources by
+ * keeping whichever raw score was larger. That comparison is invalid: `ts_rank`
+ * is normalized per query and reaches 1.0 on a sparse result set, while cosine
+ * similarity clusters around 0.47-0.6 regardless. The two numbers measure
+ * different things, so ordering by their magnitudes produced an arbitrary
+ * interleave — measured at a mean overlap@5 of 2.3/5 against the dedicated
+ * hybrid route for the same query and scope.
+ *
+ * Its lexical half also predated handle matching, authority weighting, and the
+ * zero-result fallback, so identical queries ranked differently here than
+ * anywhere else in the product.
+ *
+ * Both problems are fixed by delegation rather than repair: this now calls the
+ * same service the memory routes use, so there is one ranking and one filter
+ * contract. The embed-once optimization is preserved — the query embedding
+ * computed for every vector backend is passed straight through, and no second
+ * sidecar call is made.
  */
 async function searchMemories(
   q: string,
-  opts: { project_id?: string; limit: number; embedding?: number[] },
-): Promise<MemoryResult[]> {
-  const limit = opts.limit;
+  opts: {
+    limit: number;
+    /**
+     * The shared query embedding, or an explicit statement that the single
+     * shared attempt failed.
+     *
+     * `undefined` must never be used to mean both "not attempted" and "attempt
+     * failed": the semantic adapter treats an absent embedding as permission to
+     * embed the text itself, so a failed shared attempt would silently become a
+     * SECOND sidecar call — the exact thing embed-once exists to prevent.
+     */
+    embedding?: number[];
+    embedFailed?: boolean;
+    /** Prepared by the handler BEFORE the shared embed, so an exact identifier
+     *  can suppress the embed entirely rather than discover it too late. */
+    scope: MemoryScope;
+  },
+): Promise<{ results: MemoryResult[]; degradation?: string }> {
+  // Scope and identifier verdict are prepared by the handler before the shared
+  // embed decision — see prepareMemoryScope.
+  const { filterClause, filterParams, unknownProject } = opts.scope;
+  if (unknownProject) return { results: [] };
+  const shortCircuit = opts.scope.exactShortCircuit;
 
-  // --- Keyword search ---
-  const keywordPromise = (async (): Promise<MemoryResult[]> => {
-    const conditions: string[] = [];
-    const params: unknown[] = [];
-    let paramIndex = 1;
+  // The shared embed is the ONLY embed. If it failed, this leg runs keyword-only
+  // rather than letting the adapter embed the text again.
+  const canRunSemantic = !shortCircuit && !opts.embedFailed && opts.embedding != null;
 
-    // Build full-text search — use @@ operator for GIN index hit instead of ts_rank > 0
-    conditions.push(`(
-      m.content_tsv @@ websearch_to_tsquery('english', $${paramIndex})
-      OR EXISTS (
-        SELECT 1 FROM memory_chunks mc
-        WHERE mc.memory_id = m.id
-        AND mc.content_tsv @@ websearch_to_tsquery('english', $${paramIndex})
-      )
-    )`);
-    params.push(normalizeWebsearchQuery(q));
-    paramIndex++;
+  const fusion = await hybridMemorySearch({
+    requestedMode: canRunSemantic ? 'hybrid' : 'keyword',
+    q,
+    limit: opts.limit,
+    offset: 0,
+    filterClause,
+    filterParams,
+    runLexical: async ({ limit: depth }) => {
+      const ranked = await lexicalMemoryIds(q, filterClause, filterParams, depth);
+      return { rankedIds: ranked, exhausted: ranked.length < depth };
+    },
+    ...(canRunSemantic
+      ? { semanticSource: await getMemoriesCollection(), embedding: opts.embedding }
+      : {}),
+  });
 
-    if (opts.project_id) {
-      conditions.push(`p.handle = $${paramIndex++}`);
-      params.push(opts.project_id);
-    }
+  // Surface a degraded semantic leg. Without this the caller sees an apparently
+  // healthy, complete memory answer and would conclude the corpus holds nothing
+  // rather than that retrieval was impaired.
+  const degradation = fusion.searchMeta.degraded
+    ? `memories: semantic unavailable (${fusion.searchMeta.reason}) — keyword results only`
+    : undefined;
 
-    params.push(limit);
+  if (fusion.memoryIds.length === 0) return { results: [], degradation };
 
-    const sql = `
-      SELECT
-        m.id,
-        p.handle as project_handle,
-        m.handle,
-        m.title,
-        mt.name as type,
-        mts.status_value as status,
-        m.updated_at,
-        LEFT(m.content || '', 300) as content_excerpt,
-        GREATEST(
-          ts_rank(m.content_tsv, websearch_to_tsquery('english', $1)) * 1.0,
-          COALESCE((
-            SELECT MAX(ts_rank(mc.content_tsv, websearch_to_tsquery('english', $1)))
-            FROM memory_chunks mc WHERE mc.memory_id = m.id
-          ), 0) * 0.8
-        ) as score
-      FROM memories m
-      JOIN memory_types mt ON mt.id = m.memory_type_id
-      JOIN memory_type_statuses mts ON mts.id = m.status_id
-      JOIN projects p ON p.id = m.project_id
-      WHERE ${conditions.join(' AND ')}
-      ORDER BY score DESC
-      LIMIT $${paramIndex}
-    `;
+  const rows = await pool.query(`
+    SELECT
+      m.id,
+      p.handle as project_handle,
+      m.handle,
+      m.title,
+      mt.name as type,
+      mts.status_value as status,
+      m.updated_at,
+      LEFT(m.content || '', 300) as content_excerpt
+    FROM memories m
+    JOIN memory_types mt ON mt.id = m.memory_type_id
+    JOIN memory_type_statuses mts ON mts.id = m.status_id
+    JOIN projects p ON p.id = m.project_id
+    WHERE m.id = ANY($1::uuid[])
+  `, [fusion.memoryIds]);
 
-    const rows = await pool.query(sql, params);
-    return rows.rows.map((r: any) => ({
-      id: r.id,
-      project_handle: r.project_handle,
-      handle: r.handle,
-      title: r.title,
-      type: r.type,
-      status: r.status,
-      updated_at: r.updated_at?.toISOString?.() ?? r.updated_at,
-      content_excerpt: r.content_excerpt + (r.content_excerpt?.length >= 300 ? '...' : ''),
-      score: parseFloat(r.score) || 0,
-      mode: 'keyword' as const,
-    }));
-  })();
+  const byId = new Map(rows.rows.map((r: any) => [r.id, r]));
 
-  // --- Semantic search ---
-  const semanticPromise = (async (): Promise<MemoryResult[]> => {
-    const collection = await getMemoriesCollection();
-    const filter: Record<string, unknown> = {};
-    if (opts.project_id) filter.project_id = opts.project_id;
-
-    const queryOpts = {
-      limit,
-      filter: Object.keys(filter).length > 0 ? filter : undefined,
-    };
-    const vectorResults = opts.embedding
-      ? await collection.queryWithEmbedding(opts.embedding, queryOpts)
-      : await collection.query(q, queryOpts);
-
-    if (vectorResults.length === 0) return [];
-
-    // Deduplicate by memory_id
-    const memoryScores = new Map<string, number>();
-    for (const result of vectorResults) {
-      const memoryId = (result.metadata as Record<string, unknown>)?.memory_id as string;
-      if (!memoryId) continue;
-      const existing = memoryScores.get(memoryId);
-      if (!existing || result.score > existing) {
-        memoryScores.set(memoryId, result.score);
-      }
-    }
-
-    const memoryIds = [...memoryScores.keys()];
-    if (memoryIds.length === 0) return [];
-
-    const memoriesResult = await pool.query(`
-      SELECT
-        m.id,
-        p.handle as project_handle,
-        m.handle,
-        m.title,
-        mt.name as type,
-        mts.status_value as status,
-        m.updated_at,
-        LEFT(m.content || '', 300) as content_excerpt
-      FROM memories m
-      JOIN memory_types mt ON mt.id = m.memory_type_id
-      JOIN memory_type_statuses mts ON mts.id = m.status_id
-      JOIN projects p ON p.id = m.project_id
-      WHERE m.id = ANY($1::uuid[])
-    `, [memoryIds]);
-
-    const memoriesById = new Map(memoriesResult.rows.map((m: any) => [m.id, m]));
-
-    const results: MemoryResult[] = [];
-    for (const id of memoryIds) {
-      const memory = memoriesById.get(id) as any;
-      if (!memory) continue;
-      results.push({
+  const results = fusion.results
+    .map((fused) => {
+      const memory: any = byId.get(fused.memoryId);
+      if (!memory) return null;
+      return {
         id: memory.id,
         project_handle: memory.project_handle,
         handle: memory.handle,
@@ -262,27 +307,128 @@ async function searchMemories(
         status: memory.status,
         updated_at: memory.updated_at?.toISOString?.() ?? memory.updated_at,
         content_excerpt: memory.content_excerpt + (memory.content_excerpt?.length >= 300 ? '...' : ''),
-        score: memoryScores.get(id) || 0,
-        mode: 'semantic' as const,
-      });
-    }
-    return results;
-  })();
+        // The fused rank score, not a raw lexical or cosine value. Those are no
+        // longer comparable across results because each source contributes rank
+        // position rather than magnitude.
+        score: fused.score,
+        // Which source found it. A memory both sources ranked reports 'keyword',
+        // matching the previous field's meaning for dual hits.
+        mode: (fused.ranks.lexical !== undefined ? 'keyword' : 'semantic') as 'keyword' | 'semantic',
+      };
+    })
+    .filter(Boolean) as MemoryResult[];
 
-  const [keywordResults, semanticResults] = await Promise.all([keywordPromise, semanticPromise]);
+  return { results, degradation };
+}
 
-  // Merge: deduplicate by id, keep highest score, note which mode found it
-  const merged = new Map<string, MemoryResult>();
-  for (const r of [...keywordResults, ...semanticResults]) {
-    const existing = merged.get(r.id);
-    if (!existing || r.score > existing.score) {
-      merged.set(r.id, r);
-    }
+/**
+ * Lexical candidate ids for the fusion leg.
+ *
+ * Deliberately reuses the shared ranking builder rather than the hand-rolled
+ * `ts_rank` query this route used to carry, so identifier precedence, authority
+ * weighting, and the title boost apply here exactly as they do on the memory
+ * routes.
+ */
+async function lexicalMemoryIds(
+  q: string,
+  filterClause: string,
+  filterParams: unknown[],
+  depth: number,
+): Promise<string[]> {
+  const params: unknown[] = [...filterParams];
+  const searchText = normalizeWebsearchQuery(q);
+  params.push(searchText);
+  const searchParamIndex = params.length;
+
+  const ctes = matchSourceUnions({
+    whereClause: filterClause,
+    searchQuery: `websearch_to_tsquery('english', $${searchParamIndex})`,
+    tagPattern: `$${searchParamIndex}`,
+    mode: 'all',
+  });
+
+  // Every component of the rank expression must match the memory routes, or the
+  // same query ranks differently here. Omitting the case boost and title bonus
+  // was measured as a real divergence: fused scores differed in the eighth
+  // decimal and swapped two adjacent results.
+  const casePattern = buildCaseBoostPattern(searchText);
+  let caseBoostParamIndex: number | null = null;
+  if (casePattern) {
+    params.push(casePattern);
+    caseBoostParamIndex = params.length;
   }
+  const caseBoost = caseBoostExpr(caseBoostParamIndex);
 
-  return [...merged.values()]
-    .sort((a, b) => b.score - a.score)
-    .slice(0, limit);
+  const firstToken = titlePrefixToken(searchText);
+  let titlePrefixParamIndex: number | null = null;
+  if (firstToken) {
+    params.push(firstToken + '%');
+    titlePrefixParamIndex = params.length;
+  }
+  const titleBonus = titlePrefixBonusExpr(titlePrefixParamIndex);
+
+  params.push(normalizeIdentifier(q));
+  const normalizedParam = `$${params.length}`;
+  let uuidParam: string | null = null;
+  if (isUuidLike(q)) {
+    params.push(String(q).trim());
+    uuidParam = `$${params.length}`;
+  }
+  ctes.push(identifierMatchUnion({ whereClause: filterClause, normalizedParam, uuidParam }));
+
+  params.push(depth);
+
+  const sql = `
+    WITH matching_memories AS (
+      ${ctes.join(' UNION ')}
+    )
+    SELECT m.id,
+      ((MAX(mm.rank) ${caseBoost} ${titleBonus} ${identifierBonusExpr({ normalizedParam, uuidParam })}) * ${authorityModifierExpr()}) AS search_rank,
+      ${identifierTierExpr({ normalizedParam, uuidParam })} AS identifier_tier
+    FROM memories m
+    INNER JOIN matching_memories mm ON m.id = mm.id
+    INNER JOIN memory_types mt ON m.memory_type_id = mt.id
+    LEFT JOIN memory_type_statuses mts ON m.status_id = mts.id
+    GROUP BY m.id, mt.name, mts.status_value
+    ORDER BY identifier_tier DESC, search_rank DESC, m.updated_at DESC, m.id ASC
+    LIMIT $${params.length}
+  `;
+
+  const res = await pool.query<{ id: string }>(sql, params);
+  if (res.rows.length > 0) return res.rows.map((r) => r.id);
+
+  // Zero-result fallback, matching the dedicated routes. Without it a query that
+  // matches nothing strictly returned nothing here while the memory routes
+  // recovered results through per-token prefix expansion — the JSDoc above
+  // claims one ranking, and omitting this made that claim false.
+  const plan = buildFallbackPlan({
+    q,
+    mode: 'all',
+    filterClause,
+    filterParams: [...filterParams],
+  });
+  if (plan.tokens.length === 0) return [];
+
+  const fbParams: unknown[] = plan.params.slice();
+  fbParams.push(depth);
+
+  const fbSql = `
+    WITH matching_memories AS (
+      ${plan.ctes.join(' UNION ')}
+    )
+    SELECT m.id,
+      ((MAX(mm.rank) ${plan.titleBonusExpr}) * ${authorityModifierExpr()}) AS search_rank
+    FROM memories m
+    INNER JOIN matching_memories mm ON m.id = mm.id
+    INNER JOIN memory_types mt ON m.memory_type_id = mt.id
+    LEFT JOIN memory_type_statuses mts ON m.status_id = mts.id
+    GROUP BY m.id, mt.name, mts.status_value
+    ORDER BY search_rank DESC, m.updated_at DESC, m.id ASC
+    LIMIT $${fbParams.length}
+  `;
+
+  const fb = await pool.query<{ id: string }>(fbSql, fbParams);
+  return fb.rows.map((r) => r.id);
 }
 
 /**
@@ -454,7 +600,7 @@ async function searchSessions(
     }
 
     if (opts.excludeSessionId) {
-      conditions.push(`s.session_id != $${paramIndex++}`);
+      conditions.push(`s.id != $${paramIndex++}`);
       params.push(opts.excludeSessionId);
     }
 
@@ -463,7 +609,7 @@ async function searchSessions(
 
     const sql = `
       SELECT
-        s.session_id,
+        s.id AS session_id,
         a.handle as assistant_handle,
         p.handle as project_handle,
         s.name,
@@ -683,27 +829,101 @@ const unifiedSearch: FastifyPluginAsync = async (fastify) => {
     const activeBackends: string[] = [];
 
     // Determine which backends need vector search — embed query once for all of them
-    const needsVector = ['memories', 'source', 'commits', 'sessions', 'docs', 'slack']
+    // Resolve the memory scope and identifier verdict BEFORE deciding whether to
+    // embed. An exact identifier is answered from SQL alone, so embedding for it
+    // buys nothing — and on a slow sidecar it turns a direct handle lookup into
+    // a multi-second request.
+    //
+    // Planning early must not cost per-backend isolation. All memory-leg DB work
+    // used to sit inside `promises.memories = searchMemories(...).catch(...)`,
+    // so a failure there recorded a `memories:` error and left every other
+    // backend to return normally. Awaiting preparation outside that guard would
+    // turn a hidden-settings or preflight failure into a top-level 500 and lose
+    // the healthy backends with it.
+    const scopePromise: Promise<MemoryScope | null> = requestedBackends.has('memories')
+      ? prepareMemoryScope(q, project)
+      : Promise.resolve(null);
+
+    // Other vector backends need the shared embedding regardless of what the
+    // memory preflight decides, so start it immediately in that case. Waiting
+    // for scope preparation first would serialize a DB phase in front of the
+    // embed and let a slow memory preflight delay every healthy backend.
+    //
+    // Only a memories-ONLY request has to know the verdict before deciding,
+    // because there the memory leg is the sole possible consumer.
+    const otherVectorBackends = ['source', 'commits', 'sessions', 'docs', 'slack']
       .some(b => requestedBackends.has(b));
 
-    let embedding: number[] | undefined;
-    if (needsVector) {
+    const embedNow = async (): Promise<void> => {
       try {
         const kvec = getKvec();
         const [emb] = await kvec.getEmbedder().embed([q]);
         embedding = emb;
       } catch (err: any) {
         errors.push(`embed: ${err.message}`);
-        // Continue without embedding — keyword/fulltext backends still work
+        // Recorded explicitly so downstream legs can tell "attempt failed" from
+        // "never attempted". Continue — keyword/fulltext backends still work.
+        embedFailed = true;
       }
-    }
+    };
+
+    let embedding: number[] | undefined;
+    let embedFailed = false;
+
+    // Concurrent when anything else needs the vector; sequential only when the
+    // memory verdict is the sole input to the decision.
+    const embedPromise = otherVectorBackends ? embedNow() : null;
+
+    // Settle the scope into a value rather than awaiting it here. Awaiting it in
+    // the handler blocks every backend below on memory preparation — the same
+    // isolation property the per-backend catch was protecting, lost to a
+    // different mechanism. Only the memory leg waits on this.
+    const settledScope: Promise<{ scope: MemoryScope | null; error: string | null }> =
+      scopePromise.then(
+        (scope) => ({ scope, error: null }),
+        (err) => {
+          // Bounded: the raw message is not surfaced, matching every other
+          // diagnostic this route emits.
+          request.log.warn({ err }, 'unified search: memory scope preparation failed');
+          return { scope: null, error: 'memories: scope preparation failed' };
+        },
+      );
+
+    // Non-memory backends need only the shared embed. When nothing else needs
+    // it, the memory verdict decides — and only then does anything wait on
+    // scope, because the memory leg is the sole possible consumer.
+    const sharedEmbedReady: Promise<void> = embedPromise ?? settledScope.then(async ({ scope }) => {
+      // A known-missing project or an exact identifier returns without
+      // retrieval, so neither should pay for an embedding.
+      const memoriesNeedVector =
+        scope !== null && !scope.exactShortCircuit && !scope.unknownProject;
+      if (memoriesNeedVector) await embedNow();
+    });
+
+    // Other backends wait for the embedding only.
+    await (embedPromise ?? Promise.resolve());
 
     // Build parallel search promises
     const promises: Record<string, Promise<unknown>> = {};
 
     if (requestedBackends.has('memories')) {
       activeBackends.push('memories');
-      promises.memories = searchMemories(q, { project_id: project, limit, embedding })
+      promises.memories = (async () => {
+        const { scope, error } = await settledScope;
+        // The memory leg is the only thing that waits on scope preparation.
+        await sharedEmbedReady;
+        if (scope === null) {
+          // Preparation failed: record it and return an empty group, so the
+          // rest of the fan-out still answers.
+          return { results: [] as MemoryResult[], degradation: error ?? undefined };
+        }
+        return searchMemories(q, { limit, embedding, embedFailed, scope });
+      })()
+        .then(({ results, degradation }) => {
+          // Bounded reason only — raw infrastructure text never reaches a caller.
+          if (degradation) errors.push(degradation);
+          return results;
+        })
         .catch(err => { errors.push(`memories: ${err.message}`); return []; });
     }
 

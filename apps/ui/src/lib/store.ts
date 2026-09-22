@@ -160,6 +160,8 @@ export interface SessionState {
   chatSidebarCollapsed: boolean
   /** Stats page active tab. */
   statsTab: string | null
+  /** Stats usage assistant selection. */
+  statsUsageAssistant: 'claude-code' | 'codex-cli'
 }
 
 const WORKSPACE_DEFAULTS: EditorWorkspaceState = {
@@ -182,6 +184,7 @@ const SESSION_DEFAULTS: SessionState = {
   sessionBackUrl: null,
   chatSidebarCollapsed: false,
   statsTab: null,
+  statsUsageAssistant: 'claude-code',
 }
 
 const PREFS_DEFAULTS: EditorPrefsState = {
@@ -449,6 +452,14 @@ export function saveSession(patch: Partial<SessionState>): void {
     merged.editor = { ...(current.editor ?? {}), ...patch.editor }
   }
   writeSessionRoot(merged)
+}
+
+/** Remove the single-use marker after returning from a memory detail page. */
+export function clearProjectReturn(projectId: string): void {
+  const current = readSessionRoot()
+  const projectReturn = { ...(current.projectReturn ?? {}) }
+  delete projectReturn[projectId]
+  writeSessionRoot({ ...current, projectReturn })
 }
 
 /** Functional update — read, transform, write. */

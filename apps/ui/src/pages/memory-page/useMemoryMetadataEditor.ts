@@ -89,6 +89,7 @@ export function useMemoryMetadataEditor({
 
   // External sync
   const [isSyncingExternal, setIsSyncingExternal] = useState(false)
+  const [isCloningMemory, setIsCloningMemory] = useState(false)
 
   const resolveEditTypeValues = useCallback(
     (mem: Memory) => {
@@ -529,11 +530,12 @@ export function useMemoryMetadataEditor({
   }, [memory, project, setMemory, showToast])
 
   // Clone memory (create editable copy)
-  const handleCloneMemory = useCallback(async () => {
-    if (!memory) return
-    const projectId = project?.id || memory.project_id
-    if (!projectId) return
+  const handleCloneMemory = useCallback(async (destinationProjectId?: string) => {
+    if (!memory || isCloningMemory) return false
+    const projectId = destinationProjectId || project?.id || memory.project_id
+    if (!projectId) return false
 
+    setIsCloningMemory(true)
     try {
       const baseHandle = memory.handle || memory.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
       const cloneHandle = `${baseHandle}-copy-${Date.now().toString(36)}`
@@ -553,10 +555,14 @@ export function useMemoryMetadataEditor({
 
       showToast('Created editable copy')
       setLocation(`/memories/${newMemory.id}`)
+      return true
     } catch (err: any) {
       showToast(err.message || 'Failed to clone memory')
+      return false
+    } finally {
+      setIsCloningMemory(false)
     }
-  }, [memory, project, showToast, setLocation])
+  }, [memory, project, showToast, setLocation, isCloningMemory])
 
   const resolveProjectLabel = useCallback((projectId?: string | null) => {
     if (!projectId) return 'Unknown'
@@ -620,6 +626,7 @@ export function useMemoryMetadataEditor({
 
     // External source
     isSyncingExternal,
+    isCloningMemory,
     handleSyncExternal,
     handleUnlinkExternal,
     handleCloneMemory,

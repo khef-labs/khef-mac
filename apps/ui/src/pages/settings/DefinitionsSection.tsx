@@ -19,7 +19,7 @@ export function DefinitionsSection() {
   }, [settings])
 
   useEffect(() => {
-    listJobDefinitions({ limit: 100, includeHidden: true, sort: 'name', order: 'asc' })
+    listJobDefinitions({ limit: 500, includeHidden: true, sort: 'name', order: 'asc' })
       .then(({ definitions }) => setDefinitions(definitions))
       .catch((err) => console.warn('Failed to load definitions:', err))
       .finally(() => setDefinitionsLoaded(true))

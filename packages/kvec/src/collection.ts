@@ -41,6 +41,13 @@ export interface IngestOptions {
   language?: string;
   /** Additional metadata to attach to the tracked file */
   metadata?: Record<string, unknown>;
+  /**
+   * Target chunk size in tokens, forwarded to the chunker. Omit to use the
+   * chunker's own default. See IngestContentOptions.chunkSizeTokens — the same
+   * caveat applies: the chunker sizes in characters via an assumed ratio, so
+   * this does not guarantee chunks fit the model's token limit.
+   */
+  chunkSizeTokens?: number;
 }
 
 export class Collection {
@@ -206,6 +213,7 @@ export class Collection {
     // Chunk the content
     const rawChunkResults = this.chunker.chunk(content, {
       modelName: this.record.embeddingModel,
+      chunkSizeTokens: opts?.chunkSizeTokens,
     });
 
     // Drop empty / whitespace-only chunks. The embed sidecar rejects blank
@@ -289,6 +297,7 @@ export class Collection {
     // Chunk the content
     const rawChunkResults = this.chunker.chunk(content, {
       modelName: this.record.embeddingModel,
+      chunkSizeTokens: opts?.chunkSizeTokens,
     });
 
     // Drop empty / whitespace-only chunks. The embed sidecar rejects blank

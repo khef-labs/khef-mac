@@ -27,6 +27,6 @@ Debounce is 1 hour: consolidating a session is expensive (one LLM run with a
 big prompt) and the result is immediately durable. Once consolidated, the
 session drops below threshold and won't match again until new snapshots accrue.
 
-Notify_session_id `self` resolves to the affected session's file UUID at fire
+Notify_session_id `self` resolves to the affected session's id at fire
 time, so the user gets a typed live-message nudge in that session's terminal
 when consolidation completes.

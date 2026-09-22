@@ -1,0 +1,120 @@
+ArtifactsImport:
+  post:
+    operationId: importArtifact
+    tags:
+      - artifacts
+    summary: Classify and import a Claude Artifact
+    description: >-
+      Classifies raw Claude Artifact HTML as document, interactive, or unknown via source analysis only (never
+      executes the artifact's JavaScript). Document verdicts are converted to Markdown via Turndown and stored as a
+      `reference` memory; interactive and unknown verdicts keep the HTML verbatim and are stored as a `canvas` /
+      `widget` memory. Primarily called from the `import-claude-artifact` kdag job's code step, not directly by
+      clients.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              html:
+                type: string
+                description: Raw artifact HTML to classify and import
+              project_id:
+                type: string
+                description: Target project handle, name, or UUID
+              source_url:
+                type: string
+                description: Original claude.ai artifact URL, stored as external-source-url metadata for provenance
+              handle:
+                type: string
+                description: Explicit memory handle. Auto-generated from the title (or artifact `<title>`) when omitted
+              title:
+                type: string
+                description: Explicit memory title. Falls back to the artifact's `<title>` tag, then "Imported Artifact"
+              tags:
+                type: array
+                items:
+                  type: string
+                description: Tags to attach to the created memory
+              mode:
+                type: string
+                enum:
+                  - auto
+                  - markdown
+                  - html
+                default: auto
+                description: >-
+                  Override the classifier's verdict. `auto` uses the classifier result; `markdown` forces conversion
+                  to a `reference` memory; `html` forces verbatim storage as a `canvas`/`widget` memory.
+            required:
+              - html
+              - project_id
+    responses:
+      '200':
+        description: Artifact classified and imported
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                memory:
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                      format: uuid
+                    handle:
+                      type: string
+                    title:
+                      type: string
+                    type:
+                      type: string
+                      description: Effective memory type created (e.g. `reference` or `widget`)
+                    parent_type:
+                      type: string
+                      description: Present only for canvas-child types (e.g. `canvas` when type is `widget`)
+                    project_id:
+                      type: string
+                      format: uuid
+                    created_at:
+                      type: string
+                      format: date-time
+                    updated_at:
+                      type: string
+                      format: date-time
+                verdict:
+                  type: string
+                  enum:
+                    - document
+                    - interactive
+                    - unknown
+                  description: Effective verdict used to create the memory (reflects any `mode` override)
+                mode:
+                  type: string
+                  enum:
+                    - auto
+                    - markdown
+                    - html
+                classification:
+                  type: object
+                  description: >-
+                    Raw classifier output, kept separate from the effective `verdict` above so a forced `mode`
+                    override can never be misread as agreeing with the classifier's own verdict.
+                  properties:
+                    verdict:
+                      type: string
+                      enum:
+                        - document
+                        - interactive
+                        - unknown
+                    confidence:
+                      type: number
+                    reasons:
+                      type: array
+                      items:
+                        type: string
+      '400':
+        $ref: ../components/responses.yaml#/BadRequest
+      '404':
+        $ref: ../components/responses.yaml#/NotFound

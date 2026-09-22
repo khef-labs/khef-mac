@@ -6,7 +6,7 @@ is_system: true
 inputs:
   - type: session_id
     required: true
-    description: Session UUID (file UUID or DB row ID) to describe
+    description: Session id to describe (the JSONL filename; not always UUID-shaped)
     example: "dd092605-2ef3-41d4-82bd-77a6db5169e0"
   - type: prompt
     required: false

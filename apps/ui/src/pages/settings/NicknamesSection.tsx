@@ -68,7 +68,7 @@ export function NicknamesSection() {
   const handleRelease = async (name: string, sessionId: string) => {
     try {
       await deactivateActiveSession(sessionId)
-      setActiveSessions((prev) => prev.filter((s) => s.session_id !== sessionId))
+      setActiveSessions((prev) => prev.filter((s) => s.id !== sessionId))
       setReleasedNames((prev) => new Set(prev).add(name))
       setTimeout(() => setReleasedNames((prev) => {
         const next = new Set(prev)
@@ -291,7 +291,7 @@ export function NicknamesSection() {
                 <GripVertical size={14} class={ns.dragHandle} />
                 <span
                   class={`${ns.statusDot} ${isActive ? ns.statusDotActive : ''}`}
-                  title={isActive ? `In use by session ${session!.session_id.slice(0, 8)}` : 'Available'}
+                  title={isActive ? `In use by session ${session!.id.slice(0, 8)}` : 'Available'}
                   data-testid={`nicknames-row--${name}--status`}
                 />
                 <span class={ns.nameIndex}>{i + 1}</span>
@@ -318,7 +318,7 @@ export function NicknamesSection() {
                         type="button"
                         class={ns.releaseButton}
                         title="Release nickname"
-                        onClick={() => handleRelease(name, session!.session_id)}
+                        onClick={() => handleRelease(name, session!.id)}
                         data-testid={`nicknames-row--${name}--release`}
                       >
                         <LogOut size={12} />

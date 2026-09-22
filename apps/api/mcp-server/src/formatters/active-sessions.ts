@@ -35,7 +35,7 @@ export function formatActiveSessionsList(data: any): string {
     const pid = s.pid ? `PID ${s.pid}` : 'no PID';
     const liveCount = s.live_message_count > 0 ? ` | ${s.live_message_count} live msg${s.live_message_count !== 1 ? 's' : ''}` : '';
     lines.push(`${i + 1}. ${nickname}${project} ${pid}${liveCount}`);
-    lines.push(`   ID: ${s.session_id}`);
+    lines.push(`   ID: ${s.id}`);
 
     const meta: string[] = [];
     if (s.last_seen_at) meta.push(`Last seen: ${formatDate(s.last_seen_at)}`);
@@ -67,7 +67,7 @@ export function formatCurrentSession(data: any): string {
 
   const nickname = s.nickname ? ` (${s.nickname})` : '';
   const status = s.status || 'unknown';
-  lines.push(`# Session: ${s.session_id}${nickname}`);
+  lines.push(`# Session: ${s.id}${nickname}`);
   lines.push(`Status: ${status}`);
 
   if (s.project) {

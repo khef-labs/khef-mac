@@ -18,7 +18,7 @@ test.describe('Project Details Page', () => {
   test.beforeEach(async ({ page }) => {
     // Navigate to projects list first to get a valid project handle
     await page.goto('/projects')
-    await page.waitForLoadState('networkidle')
+    await waitForLoadingComplete(page)
   })
 
   test('should display project header with name', async ({ page }) => {
@@ -134,6 +134,59 @@ test.describe('Project Details Page', () => {
 
     // Verify no error elements are visible
     await expectNoVisibleErrors(page)
+  })
+
+  test('should switch the default sort to relevance when searching', async ({ page }) => {
+    test.skip(!projectUrl, 'No seeded project is available')
+    await page.goto(projectUrl)
+    await waitForLoadingComplete(page)
+
+    const createdSort = page.getByTestId('sort-bar--created_at')
+    await expect(createdSort).toHaveAttribute('aria-pressed', 'true')
+
+    const searchInput = page.locator('input[placeholder*="Search"]')
+    const searchRequest = page.waitForRequest((request) => {
+      const url = new URL(request.url())
+      return url.pathname === '/api/memories'
+        && url.searchParams.get('q') === 'commit format'
+        && url.searchParams.get('sort') === 'relevance'
+    })
+    await searchInput.fill('commit format')
+    await searchRequest
+
+    await expect(page.getByTestId('sort-bar--relevance')).toHaveAttribute('aria-pressed', 'true')
+    await expect(createdSort).toHaveAttribute('aria-pressed', 'false')
+  })
+
+  test('should persist filters across refreshes until they are cleared', async ({ page }) => {
+    test.skip(!projectUrl, 'No seeded project is available')
+    const projectId = projectUrl.split('/').pop()!
+
+    await page.evaluate(({ projectId }) => {
+      sessionStorage.setItem('khef-state', JSON.stringify({
+        projectFilters: {
+          [projectId]: { query: '', filters: { type: 'assistant-rule' } },
+        },
+        projectReturn: { [projectId]: true },
+      }))
+    }, { projectId })
+    await page.goto(projectUrl)
+    await waitForLoadingComplete(page)
+
+    const typeSelect = page.locator('[class*="_filtersBar_"] select').first()
+    await expect(typeSelect).toHaveValue('assistant-rule')
+
+    await page.reload()
+    await waitForLoadingComplete(page)
+    await expect(typeSelect).toHaveValue('assistant-rule')
+
+    await page.getByRole('button', { name: 'Clear all' }).click()
+    await expect(typeSelect).toHaveValue('')
+
+    await page.reload()
+    await waitForLoadingComplete(page)
+    await expect(typeSelect).toHaveValue('')
+    await expect(page.getByTestId('filter-chip--type')).toHaveCount(0)
   })
 
   test('should display memory list or empty state', async ({ page }) => {
@@ -435,6 +488,31 @@ test.describe('Project Details Context Menu', () => {
     await responsePromise
 
     await expect(card.locator('[class*="_badge_"]', { hasText: 'Decision' })).toBeVisible()
+    await expectNoVisibleErrors(page)
+  })
+})
+
+test.describe('Project Page context budget', () => {
+  test('renders the project-level budget with baseline stats and the measured prefix row', async ({ page, request }) => {
+    const apiBase = await resolveApiBase(request)
+    const res = await request.get(`${apiBase}/projects`)
+    const data = await res.json().catch(() => null)
+    const projects = data?.projects || data || []
+    const target = projects.find((p: any) => p.handle === 'khef') || projects.find((p: any) => p.path) || projects[0]
+    if (!target) {
+      test.skip(true, 'No projects found')
+    }
+
+    await page.goto(`/projects/${target.id}`)
+    const panel = page.locator('[data-testid="project-page--context-budget"]')
+    await expect(panel).toBeVisible({ timeout: 15000 })
+    const headline = page.locator('[data-testid="project-page--context-budget-headline"]')
+    await expect(headline).not.toHaveText('Loading…', { timeout: 15000 })
+    await panel.locator('button').first().click()
+    await expect(page.locator('[data-testid="project-page--context-budget-note"]')).toBeVisible()
+    await expect(page.locator('[data-testid="project-page--context-budget-row-mcp_tools"]')).toBeVisible()
+    await expect(page.locator('[data-testid="project-page--context-budget-row-provider_prefix"]')).toBeVisible()
+    await expect(page.locator('[data-testid="project-page--context-budget-footer"]')).toContainText('Not sized here')
     await expectNoVisibleErrors(page)
   })
 })

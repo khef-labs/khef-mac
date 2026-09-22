@@ -77,20 +77,20 @@ describe('session tail parse (DBG-002 Phase 2)', () => {
   });
 
   afterAll(async () => {
-    await client.query('DELETE FROM sessions WHERE session_id = $1', [SESSION_UUID]);
+    await client.query('DELETE FROM sessions WHERE id = $1', [SESSION_UUID]);
     await client.end();
     fs.rmSync(PROJECT_DIR, { recursive: true, force: true });
   });
 
   beforeEach(async () => {
-    await client.query('DELETE FROM sessions WHERE session_id = $1', [SESSION_UUID]);
+    await client.query('DELETE FROM sessions WHERE id = $1', [SESSION_UUID]);
   });
 
   async function storedChunks() {
     const r = await client.query<{ chunk_index: number; content: string }>(
       `SELECT sc.chunk_index, sc.content
          FROM session_chunks sc JOIN sessions s ON s.id = sc.session_id
-        WHERE s.session_id = $1 ORDER BY sc.chunk_index`,
+        WHERE s.id = $1 ORDER BY sc.chunk_index`,
       [SESSION_UUID]
     );
     return r.rows.map((x) => ({ chunk_index: Number(x.chunk_index), content: x.content }));
@@ -99,7 +99,7 @@ describe('session tail parse (DBG-002 Phase 2)', () => {
   async function sessionRow() {
     const r = await client.query(
       `SELECT message_count, total_input_tokens, file_size, synced_bytes, chunk_boundary_offset
-         FROM sessions WHERE session_id = $1`,
+         FROM sessions WHERE id = $1`,
       [SESSION_UUID]
     );
     return r.rows[0];
@@ -250,7 +250,7 @@ describe('session tail parse (DBG-002 Phase 2)', () => {
 
     let comps = await client.query(
       `SELECT sc.chunk_index FROM session_compactions sc JOIN sessions s ON s.id = sc.session_id
-        WHERE s.session_id = $1 ORDER BY sc.chunk_index`,
+        WHERE s.id = $1 ORDER BY sc.chunk_index`,
       [SESSION_UUID]
     );
     expect(comps.rows.map((r) => Number(r.chunk_index))).toContain(0);
@@ -261,7 +261,7 @@ describe('session tail parse (DBG-002 Phase 2)', () => {
 
     comps = await client.query(
       `SELECT sc.chunk_index FROM session_compactions sc JOIN sessions s ON s.id = sc.session_id
-        WHERE s.session_id = $1 ORDER BY sc.chunk_index`,
+        WHERE s.id = $1 ORDER BY sc.chunk_index`,
       [SESSION_UUID]
     );
     // The old chunk-0 compaction must still be present — the tail-scoped prune

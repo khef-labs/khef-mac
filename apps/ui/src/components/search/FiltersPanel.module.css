@@ -18,6 +18,11 @@
   position: relative;
 }
 
+.externalUrlGroup {
+  flex: 1 1 280px;
+  max-width: 520px;
+}
+
 .panelAction {
   display: flex;
   align-items: flex-end;

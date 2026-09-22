@@ -95,7 +95,22 @@ export async function deliverLiveMessage(
   fromSessionId: string,
   toSessionId: string,
   content: string,
-  opts?: { fromNickname?: string; senderLabel?: string },
+  opts?: {
+    fromNickname?: string;
+    senderLabel?: string;
+    /**
+     * Whether to persist the message to the recipient's inbox when synchronous
+     * terminal delivery misses. Defaults to true — every ordinary caller wants
+     * the message to survive so the recipient can read it later.
+     *
+     * Voice exchanges set this false: an undelivered voice prompt carries an
+     * exchange marker that is released immediately, so a persisted copy read
+     * later would have no return path and the agent would answer into the void.
+     * A long message that WAS delivered still persists, so full text remains
+     * retrievable.
+     */
+    persistOnFailure?: boolean;
+  },
 ): Promise<LiveDeliveryResult> {
   const sender = opts?.senderLabel
     ?? (opts?.fromNickname
@@ -132,7 +147,12 @@ export async function deliverLiveMessage(
   }
 
   // Persist only if the iTerm delivery missed or the message is too long to inline.
-  const persist = !(isShort && delivered);
+  // Ordinary rule: a short message that landed in the terminal needs no inbox
+  // copy. Everything else persists so it can be read later.
+  // persistOnFailure=false additionally suppresses the copy when delivery
+  // MISSED, without affecting the delivered-long case.
+  const persistOnFailure = opts?.persistOnFailure ?? true;
+  const persist = !(isShort && delivered) && (delivered || persistOnFailure);
   const message = await sendLiveMessage(fromSessionId, toSessionId, content, {
     persist,
     fromLabel: sender,

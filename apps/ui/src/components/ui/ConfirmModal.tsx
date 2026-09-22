@@ -1,3 +1,4 @@
+import type { ComponentChildren } from 'preact'
 import { useEffect, useRef } from 'preact/hooks'
 import styles from './ConfirmModal.module.css'
 
@@ -7,7 +8,9 @@ interface Props {
   confirmLabel?: string
   cancelLabel?: string
   variant?: 'danger' | 'default'
-  onConfirm: () => void
+  confirmDisabled?: boolean
+  children?: ComponentChildren
+  onConfirm: () => void | Promise<void>
   onCancel: () => void
 }
 
@@ -17,6 +20,8 @@ export function ConfirmModal({
   confirmLabel = 'Confirm',
   cancelLabel = 'Cancel',
   variant = 'default',
+  confirmDisabled = false,
+  children,
   onConfirm,
   onCancel,
 }: Props) {
@@ -50,6 +55,7 @@ export function ConfirmModal({
           {title}
         </h2>
         <p class={styles.message}>{message}</p>
+        {children}
         <div class={styles.actions}>
           <button class={styles.cancelButton} onClick={onCancel} type="button" data-testid="confirm-modal--cancel-button">
             {cancelLabel}
@@ -58,6 +64,7 @@ export function ConfirmModal({
             ref={confirmRef}
             class={variant === 'danger' ? styles.dangerButton : styles.confirmButton}
             onClick={onConfirm}
+            disabled={confirmDisabled}
             type="button"
             data-testid="confirm-modal--confirm-button"
           >

@@ -34,15 +34,15 @@ describe('GET /api/sessions — unnamed-session filters', () => {
   });
 
   afterAll(async () => {
-    await client.query('DELETE FROM sessions WHERE session_id = ANY($1::text[])', [ALL_IDS]);
+    await client.query('DELETE FROM sessions WHERE id = ANY($1::text[])', [ALL_IDS]);
     await client.end();
     await app.close();
   });
 
   beforeEach(async () => {
-    await client.query('DELETE FROM sessions WHERE session_id = ANY($1::text[])', [ALL_IDS]);
+    await client.query('DELETE FROM sessions WHERE id = ANY($1::text[])', [ALL_IDS]);
     await client.query(
-      `INSERT INTO sessions (session_id, assistant_id, file_path, nickname, summary, message_count) VALUES
+      `INSERT INTO sessions (id, assistant_id, file_path, nickname, summary, message_count) VALUES
        ($1, $5, '/tmp/filters-labeled.jsonl', 'alpha', 'Built the widget page and reported it to beta', 50),
        ($2, $5, '/tmp/filters-nosum.jsonl', 'beta', NULL, 10),
        ($3, $5, '/tmp/filters-stub.jsonl', NULL, NULL, 2),
@@ -57,7 +57,7 @@ describe('GET /api/sessions — unnamed-session filters', () => {
     expect(response.statusCode).toBe(200);
     const body = JSON.parse(response.payload);
     return (body.sessions as Array<{ session_id: string }>)
-      .map(s => s.session_id)
+      .map(s => s.id)
       .filter(id => ALL_IDS.includes(id));
   }
 
@@ -163,7 +163,7 @@ describe('GET /api/sessions — unnamed-session filters', () => {
     expect(response.statusCode).toBe(200);
     // Falls back to DESC rather than injecting or 500ing
     const ids = (JSON.parse(response.payload).sessions as Array<{ session_id: string }>)
-      .map(s => s.session_id)
+      .map(s => s.id)
       .filter(id => ALL_IDS.includes(id));
     expect(ids).toEqual([LABELED, NO_SUM, BARE_STUB, EMPTY_SUM]);
   });

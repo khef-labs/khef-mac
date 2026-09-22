@@ -420,3 +420,50 @@ ProjectsByIdConfigsDiscover:
               $ref: ../components/schemas.yaml#/Error
       '404':
         $ref: ../components/responses.yaml#/NotFound
+
+ProjectsByIdContextBudget:
+  get:
+    operationId: getProjectContextBudget
+    tags:
+      - projects
+    summary: Get the project's context budget
+    description: >-
+      Every session of a project starts with the same instruction set, so the per-input
+      estimates (CLAUDE.md chain, rules, knowledge, glossary, skills, MCP tool schemas)
+      are computed once from the project path and the user config root. The baseline
+      and the measured shared prefix come from the project's most recently measured
+      session; baseline_stats summarises all measured sessions.
+    parameters:
+      - $ref: ../components/parameters.yaml#/ProjectId
+    responses:
+      '200':
+        description: Project context budget
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                project_id:
+                  type: string
+                  format: uuid
+                budget:
+                  $ref: ../components/schemas.yaml#/SessionContextBudget
+                baseline_stats:
+                  type: object
+                  properties:
+                    sessions_measured:
+                      type: integer
+                    latest_session_id:
+                      type: string
+                      nullable: true
+                    min:
+                      type: integer
+                      nullable: true
+                    median:
+                      type: integer
+                      nullable: true
+                    max:
+                      type: integer
+                      nullable: true
+      '404':
+        $ref: ../components/responses.yaml#/NotFound

@@ -26,15 +26,15 @@ describe('Session compactions endpoint', () => {
   });
 
   afterAll(async () => {
-    await client.query('DELETE FROM sessions WHERE session_id = $1', [SESSION_UUID]);
+    await client.query('DELETE FROM sessions WHERE id = $1', [SESSION_UUID]);
     await client.end();
     await app.close();
   });
 
   beforeEach(async () => {
-    await client.query('DELETE FROM sessions WHERE session_id = $1', [SESSION_UUID]);
+    await client.query('DELETE FROM sessions WHERE id = $1', [SESSION_UUID]);
     const s = await client.query<{ id: string }>(
-      `INSERT INTO sessions (session_id, assistant_id, file_path) VALUES ($1, $2, $3) RETURNING id`,
+      `INSERT INTO sessions (id, assistant_id, file_path) VALUES ($1, $2, $3) RETURNING id`,
       [SESSION_UUID, assistantId, '/tmp/test-compactions.jsonl']
     );
     sessionDbId = s.rows[0].id;
@@ -94,7 +94,7 @@ describe('Session compactions endpoint', () => {
 
   it('returns 404 when deleting a compaction from another session', async () => {
     const other = await client.query<{ id: string }>(
-      `INSERT INTO sessions (session_id, assistant_id, file_path) VALUES ($1, $2, $3) RETURNING id`,
+      `INSERT INTO sessions (id, assistant_id, file_path) VALUES ($1, $2, $3) RETURNING id`,
       ['c0888888-0000-0000-0000-000000000000', assistantId, '/tmp/test-other-compaction-delete.jsonl']
     );
     try {
@@ -112,7 +112,7 @@ describe('Session compactions endpoint', () => {
     }
   });
 
-  it('resolves the session by file UUID as well as DB row id', async () => {
+  it('resolves the session by its id', async () => {
     const response = await app.inject({
       method: 'GET',
       url: `/api/sessions/${SESSION_UUID}/compactions`,
@@ -124,7 +124,7 @@ describe('Session compactions endpoint', () => {
 
   it('returns an empty array for a session with no compactions', async () => {
     const other = await client.query<{ id: string }>(
-      `INSERT INTO sessions (session_id, assistant_id, file_path) VALUES ($1, $2, $3) RETURNING id`,
+      `INSERT INTO sessions (id, assistant_id, file_path) VALUES ($1, $2, $3) RETURNING id`,
       ['c0999999-0000-0000-0000-000000000000', assistantId, '/tmp/test-no-compactions.jsonl']
     );
     try {

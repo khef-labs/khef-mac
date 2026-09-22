@@ -82,15 +82,15 @@ describe('Session summary soft-delete lifecycle', () => {
   });
 
   afterAll(async () => {
-    await client.query('DELETE FROM sessions WHERE session_id = $1', [SESSION_UUID]);
+    await client.query('DELETE FROM sessions WHERE id = $1', [SESSION_UUID]);
     await client.end();
     await app.close();
   });
 
   beforeEach(async () => {
-    await client.query('DELETE FROM sessions WHERE session_id = $1', [SESSION_UUID]);
+    await client.query('DELETE FROM sessions WHERE id = $1', [SESSION_UUID]);
     const s = await client.query<{ id: string }>(
-      `INSERT INTO sessions (session_id, assistant_id, file_path) VALUES ($1, $2, $3) RETURNING id`,
+      `INSERT INTO sessions (id, assistant_id, file_path) VALUES ($1, $2, $3) RETURNING id`,
       [SESSION_UUID, assistantId, '/tmp/test-summary-soft-delete.jsonl']
     );
     sessionDbId = s.rows[0].id;
