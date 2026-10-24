@@ -1,16 +1,32 @@
 #!/bin/bash
 #
-# codex.sh — Codex CLI session helpers (resume).
+# codex.sh — Codex CLI session helpers (resume and context sizes).
 #
 # Sourced automatically by `khef.sh`. Provides:
 #   - `codexresume` / `cdr`  — list or resume Codex sessions for the current
 #                              project, using khef's session DB for nicknames.
+#   - `codeks500` / `codeks1m` — launch or resume with larger context windows.
 #
 # The `codeks` launch wrapper lives at `codeks.sh` and is invoked as a binary,
 # not sourced.
 
 : "${KHEF_DIR:=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 : "${KHEF_API:=${KHEF_API_URL:-http://localhost:3201}}"
+
+# Launch through the Khef wrapper so session registration still works. Keep
+# the context flags after user arguments so `resume <nickname>` is resolved by
+# codeks before Codex receives its own configuration options.
+codeks500() {
+    "$KHEF_DIR/lib/shell/codeks.sh" "$@" \
+        -c model_context_window=500000 \
+        -c model_auto_compact_token_limit=450000
+}
+
+codeks1m() {
+    "$KHEF_DIR/lib/shell/codeks.sh" "$@" \
+        -c model_context_window=1000000 \
+        -c model_auto_compact_token_limit=900000
+}
 
 # Resume a recent Codex session for the current project.
 # Usage: codexresume [nickname-or-prefix]
@@ -91,57 +107,22 @@ PY
         return
     fi
 
-    # List mode: use khef's session DB first so nicknames are available.
-    local api_sessions=""
-    api_sessions=$(curl -sf "$api/sessions?project=$project&assistant=codex-cli&limit=5&sort=updated_at&order=desc" 2>/dev/null)
+    # List mode: local transcripts are authoritative for project membership.
+    # A cwd such as ~/projects/school may not be a registered khef project, so
+    # querying the API with project=school can exclude valid rows whose
+    # project_dir is known but project_id is null. Discover exact-cwd sessions
+    # locally, then use the API only to enrich those IDs with nicknames.
+    if [ ! -d "$codex_sessions_root" ]; then
+        echo "No Codex sessions found for $(pwd)"
+        return 1
+    fi
 
-    if [ -n "$api_sessions" ] && echo "$api_sessions" | jq -e '.sessions | length > 0' > /dev/null 2>&1; then
-        local count=$(echo "$api_sessions" | jq '.sessions | length')
-
-        echo "Recent Codex sessions for $project:"
-        echo ""
-        for i in $(seq 0 $((count - 1))); do
-            local sid=$(echo "$api_sessions" | jq -r ".sessions[$i].id")
-            local nick=$(echo "$api_sessions" | jq -r ".sessions[$i].nickname // empty")
-            local updated=$(echo "$api_sessions" | jq -r ".sessions[$i].updated_at // .sessions[$i].started_at // empty")
-            local mod=""
-            if [ -n "$updated" ]; then
-                mod=$(date -j -f "%Y-%m-%dT%H:%M:%S" "${updated%%.*}" "+%Y-%m-%d %H:%M" 2>/dev/null || echo "${updated:0:16}")
-            fi
-            printf "  %2d) %s  %-14s %s\n" $((i+1)) "$mod" "${nick:---}" "$sid"
-        done
-
-        echo ""
-        read -p "Pick a session (1-${count}), or q to cancel: " choice
-
-        if [[ "$choice" == "q" || -z "$choice" ]]; then
-            return 0
-        fi
-
-        local idx=$((choice - 1))
-        if [ $idx -ge 0 ] && [ $idx -lt $count ]; then
-            local session_id=$(echo "$api_sessions" | jq -r ".sessions[$idx].id")
-            local nick=$(echo "$api_sessions" | jq -r ".sessions[$idx].nickname // empty")
-            echo "Resuming: ${nick:+$nick }($session_id)"
-            "$codeks_bin" resume "$session_id"
-        else
-            echo "Invalid selection"
-            return 1
-        fi
-    else
-        # Fallback: local Codex transcript files, scoped by payload.cwd.
-        # Nicknames are not stored in the transcript, so this path mirrors cr's
-        # API-unavailable behavior with "--" in the nickname column.
-        if [ ! -d "$codex_sessions_root" ]; then
-            echo "No Codex sessions found for $(pwd)"
-            return 1
-        fi
-
-        local rows
-        rows=$(python3 - "$(pwd)" "$codex_sessions_root" <<'PY' 2>/dev/null
+    local rows
+    rows=$(python3 - "$(pwd)" "$codex_sessions_root" <<'PY' 2>/dev/null
 import json
 import os
 import sys
+from datetime import datetime
 from pathlib import Path
 
 cwd = sys.argv[1]
@@ -164,45 +145,73 @@ for path in root.rglob("*.jsonl"):
         continue
 
 for mtime, session_id, path in sorted(matches, reverse=True)[:5]:
-    print(f"{mtime}\t{session_id}\t{path}")
+    modified = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M")
+    print(f"{modified}\t{session_id}\t{path}")
 PY
 )
 
-        local count=$(printf '%s\n' "$rows" | sed '/^$/d' | wc -l | tr -d ' ')
-        if [ "$count" -eq 0 ]; then
-            echo "No Codex sessions found for $(pwd)"
-            return 1
-        fi
+    local count=$(printf '%s\n' "$rows" | sed '/^$/d' | wc -l | tr -d ' ')
+    if [ "$count" -eq 0 ]; then
+        echo "No Codex sessions found for $(pwd)"
+        return 1
+    fi
 
+    local session_ids api_sessions api_available=0
+    session_ids=$(printf '%s\n' "$rows" | cut -f2 | paste -sd, -)
+    # Local discovery already established exact cwd membership. Include hidden
+    # projects so their explicitly requested session IDs can still be enriched.
+    api_sessions=$(curl -sf "$api/sessions?assistant=codex-cli&session_ids=$session_ids&limit=$count&includeHidden=true" 2>/dev/null || true)
+    if [ -n "$api_sessions" ] && printf '%s' "$api_sessions" | jq -e '.sessions | arrays' > /dev/null 2>&1; then
+        api_available=1
+    fi
+
+    if [ "$api_available" -eq 1 ]; then
+        echo "Recent Codex sessions for $project:"
+    else
         echo "Recent Codex sessions for $project (API unavailable, names may be missing):"
-        echo ""
-        for i in $(seq 1 "$count"); do
-            local row sid path mod
-            row=$(printf '%s\n' "$rows" | sed -n "${i}p")
-            sid=$(printf '%s' "$row" | cut -f2)
-            path=$(printf '%s' "$row" | cut -f3-)
-            mod=$(stat -f "%Sm" -t "%Y-%m-%d %H:%M" "$path")
-            printf "  %2d) %s  %-14s %s\n" "$i" "$mod" "--" "$sid"
-        done
+    fi
+    echo ""
 
-        echo ""
-        read -p "Pick a session (1-${count}), or q to cancel: " choice
-
-        if [[ "$choice" == "q" || -z "$choice" ]]; then
-            return 0
+    local display_rows=""
+    for i in $(seq 1 "$count"); do
+        local row sid mod nick
+        row=$(printf '%s\n' "$rows" | sed -n "${i}p")
+        mod=$(printf '%s' "$row" | cut -f1)
+        sid=$(printf '%s' "$row" | cut -f2)
+        nick=""
+        if [ "$api_available" -eq 1 ]; then
+            nick=$(printf '%s' "$api_sessions" | jq -r --arg sid "$sid" \
+                '[.sessions[]? | select(.id == $sid) | .nickname][0] // empty' 2>/dev/null)
         fi
+        printf "  %2d) %s  %-14s %s\n" "$i" "$mod" "${nick:---}" "$sid"
 
-        local idx=$((choice))
-        if [ $idx -ge 1 ] && [ $idx -le $count ]; then
-            local row session_id
-            row=$(printf '%s\n' "$rows" | sed -n "${idx}p")
-            session_id=$(printf '%s' "$row" | cut -f2)
-            echo "Resuming: $session_id"
-            "$codeks_bin" resume "$session_id"
+        local display_row
+        display_row=$(printf '%s\t%s' "$sid" "$nick")
+        if [ -z "$display_rows" ]; then
+            display_rows="$display_row"
         else
-            echo "Invalid selection"
-            return 1
+            display_rows="${display_rows}"$'\n'"${display_row}"
         fi
+    done
+
+    echo ""
+    read -p "Pick a session (1-${count}), or q to cancel: " choice
+
+    if [[ "$choice" == "q" || -z "$choice" ]]; then
+        return 0
+    fi
+
+    local idx=$((choice))
+    if [ $idx -ge 1 ] && [ $idx -le $count ]; then
+        local selected session_id nick
+        selected=$(printf '%s\n' "$display_rows" | sed -n "${idx}p")
+        session_id=$(printf '%s' "$selected" | cut -f1)
+        nick=$(printf '%s' "$selected" | cut -f2)
+        echo "Resuming: ${nick:+$nick }($session_id)"
+        "$codeks_bin" resume "$session_id"
+    else
+        echo "Invalid selection"
+        return 1
     fi
 }
 

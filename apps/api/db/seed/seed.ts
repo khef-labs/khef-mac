@@ -8,6 +8,7 @@ import { seedMemoriesForProject, listSeedProjects } from './memories';
 import { seedPrompts } from './prompts';
 import { seedDefinitions } from './definitions';
 import { seedTriggers } from './triggers';
+import { seedSchedules } from './schedules';
 import { seedConfigNotes } from './config-notes';
 
 const CHUNK_SIZE = 2000;
@@ -105,6 +106,9 @@ async function seed(projectHandle?: string) {
 
     // Seed built-in task-runner triggers (resolve definition_key — run after definitions).
     await seedTriggers(client);
+
+    // Built-in schedules reference seeded definitions and preserve local edits on reseed.
+    await seedSchedules(client);
 
     // Seed memories (markdown-based).
     // If a project handle is provided, seed only that project; otherwise seed all projects present in seeds.

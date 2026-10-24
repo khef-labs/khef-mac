@@ -25,8 +25,8 @@ export function AgentRulesSection() {
   return (
     <div class={styles.section}>
       <p class={styles.description}>
-        Sync assistant-rule memories from the "user" project to your local config files
-        (~/.claude/KF-RULES.md and ~/.codex/AGENTS.md).
+        User-level assistant rules live as Khef memories. Sync publishes per-rule Claude files
+        and refreshes the managed rules block in Codex AGENTS.md.
       </p>
       <div class={styles.field}>
         <button

@@ -8,7 +8,7 @@ import { promisify } from 'util';
 import { query } from '../db/client';
 import { isPlaywrightAvailable } from '../services/diagram';
 import { checkEmbedServerHealth } from '../services/kvec-embed-worker';
-import { reloadConcurrency, invalidateAllowedToolsCache } from '../services/kdag-executor';
+import { reloadConcurrency, invalidateAllowedToolsCache, invalidateBackendAvailability } from '../services/kdag-executor';
 import { invalidateSettingCache } from '../services/settings';
 
 const execFileAsync = promisify(execFile);
@@ -626,9 +626,12 @@ const settingsRoutes: FastifyPluginAsync = async (fastify) => {
       await reloadConcurrency();
     }
 
-    // Invalidate kdag allowed tools cache if changed
-    if ('kdag.allowedTools' in updates) {
+    // Invalidate the kdag claude -p cache (allowed tools + context mode) if changed
+    if ('kdag.allowedTools' in updates || 'kdag.claudeContext' in updates) {
       invalidateAllowedToolsCache();
+    }
+    if ('codex.models' in updates) {
+      invalidateBackendAvailability();
     }
 
     // Return updated settings (excluding hidden)

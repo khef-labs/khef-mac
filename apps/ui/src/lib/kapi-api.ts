@@ -7,6 +7,7 @@ import type {
   KapiHttpMethod,
   KapiKeyValue,
   KapiRequest,
+  KapiSection,
   KapiRun,
 } from '../types/kapi'
 
@@ -75,11 +76,22 @@ export async function deleteKapiCollection(id: string): Promise<void> {
 }
 
 // ---------- Folders ----------
+const folderNameCollator = new Intl.Collator(undefined, {
+  sensitivity: 'base',
+  numeric: true,
+})
+
+export function sortKapiFolders(folders: KapiFolder[]): KapiFolder[] {
+  return [...folders].sort((a, b) =>
+    folderNameCollator.compare(a.name, b.name) || a.handle.localeCompare(b.handle)
+  )
+}
+
 export async function listKapiFolders(collectionId: string): Promise<KapiFolder[]> {
   const res = await client
     .get(`kapi/collections/${collectionId}/folders`)
     .json<{ folders: KapiFolder[] }>()
-  return res.folders
+  return sortKapiFolders(res.folders)
 }
 
 export async function createKapiFolder(
@@ -111,6 +123,26 @@ export async function deleteKapiFolder(id: string): Promise<void> {
   await client.delete(`kapi/folders/${id}`)
 }
 
+// ---------- Sections within a folder ----------
+export async function listKapiSections(folderId: string): Promise<KapiSection[]> {
+  const res = await client.get(`kapi/folders/${folderId}/sections`).json<{ sections: KapiSection[] }>()
+  return res.sections
+}
+
+export async function createKapiSection(folderId: string, name: string): Promise<KapiSection> {
+  const res = await client.post(`kapi/folders/${folderId}/sections`, { json: { name } }).json<{ section: KapiSection }>()
+  return res.section
+}
+
+export async function renameKapiSection(id: string, name: string): Promise<KapiSection> {
+  const res = await client.patch(`kapi/sections/${id}`, { json: { name } }).json<{ section: KapiSection }>()
+  return res.section
+}
+
+export async function deleteKapiSection(id: string): Promise<void> {
+  await client.delete(`kapi/sections/${id}`)
+}
+
 // ---------- Requests ----------
 export async function listKapiRequests(folderId: string): Promise<KapiRequest[]> {
   const res = await client
@@ -130,6 +162,7 @@ export async function createKapiRequest(
     body_type?: string
     body_content?: string
     body_language?: string
+    subfolder_id?: string | null
   }
 ): Promise<KapiRequest> {
   const res = await client
@@ -157,7 +190,40 @@ export async function listKapiEnvironments(collectionId: string): Promise<KapiEn
   const res = await client
     .get(`kapi/collections/${collectionId}/environments`)
     .json<{ environments: KapiEnvironment[] }>()
-  return res.environments
+  return sortKapiEnvironments(res.environments)
+}
+
+const environmentCollator = new Intl.Collator(undefined, {
+  sensitivity: 'base',
+  numeric: true,
+})
+
+export function sortKapiEnvironments(
+  environments: KapiEnvironment[]
+): KapiEnvironment[] {
+  return [...environments].sort((left, right) => {
+    if (left.sort_order !== null || right.sort_order !== null) {
+      if (left.sort_order === null) return 1
+      if (right.sort_order === null) return -1
+      if (left.sort_order !== right.sort_order) return left.sort_order - right.sort_order
+    }
+    return (
+      environmentCollator.compare(left.name, right.name) ||
+      environmentCollator.compare(left.handle, right.handle)
+    )
+  })
+}
+
+export async function reorderKapiEnvironments(
+  collectionId: string,
+  environmentIds: string[] | null
+): Promise<KapiEnvironment[]> {
+  const res = await client
+    .put(`kapi/collections/${collectionId}/environments/order`, {
+      json: { environment_ids: environmentIds },
+    })
+    .json<{ environments: KapiEnvironment[] }>()
+  return sortKapiEnvironments(res.environments)
 }
 
 export async function createKapiEnvironment(

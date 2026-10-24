@@ -24,6 +24,7 @@ import {
   AgentPage,
   CommandPage,
   SkillPage,
+  OutputStylePage,
   PlanPage,
   ProjectPlansPage,
   ProjectMemoryFilesPage,
@@ -443,6 +444,16 @@ export function App() {
                 <PageMeta label="SkillPage" templateFiles={['src/pages/SkillPage.tsx']}>
                   <AssistantLayout handle={params.handle} section="skills" hideContentHeader>
                     <SkillPage assistantHandle={params.handle} skillName={decodeURIComponent(params.name)} />
+                  </AssistantLayout>
+                </PageMeta>
+              )}
+            </Route>
+
+            <Route path="/assistants/:handle/output-styles/:name">
+              {(params) => (
+                <PageMeta label="OutputStylePage" templateFiles={['src/pages/OutputStylePage.tsx']}>
+                  <AssistantLayout handle={params.handle} section="output-styles" hideContentHeader>
+                    <OutputStylePage assistantHandle={params.handle} styleName={decodeURIComponent(params.name)} />
                   </AssistantLayout>
                 </PageMeta>
               )}

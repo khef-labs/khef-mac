@@ -1,3 +1,8 @@
+---
+name: kf-refresh-project-knowledge
+description: Refresh operational project knowledge from Khef before starting project work.
+---
+
 # Refresh Project Knowledge
 
 Load operational knowledge from previous explorations to get up to speed quickly on a known project.

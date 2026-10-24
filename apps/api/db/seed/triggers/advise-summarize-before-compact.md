@@ -21,7 +21,7 @@ notify_on_completion: true
 
 # Advise summarize before /compact
 
-Encodes Roger's manual loop as an advisory: one nudge per window-fill cycle,
+Encodes the manual summary loop as an advisory: one nudge per window-fill cycle,
 fired while the context window is full (pre-compact). `/compact` resets the
 cycle by landing a new `session_compactions` row, which changes the trigger's
 cycle-identity dedupe key and re-arms a single fresh advisory.

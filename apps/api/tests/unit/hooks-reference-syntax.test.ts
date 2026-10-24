@@ -138,6 +138,14 @@ describe('hooks.reference.json shell syntax', () => {
     expect(end).toContain('__KHEF_CLAUDE_VOICE_CAPABILITY_HOOK__" stop "$PPID"');
   });
 
+  it('does not reinterpret Kdag prompts as interactive summary requests', () => {
+    const promptSubmit = commands.find(({ event }) => event === 'UserPromptSubmit')?.command ?? '';
+
+    expect(promptSubmit).toContain('if [ "${KHEF_KDAG:-}" != "1" ]');
+    expect(promptSubmit.indexOf('if [ "${KHEF_KDAG:-}" != "1" ]'))
+      .toBeLessThan(promptSubmit.indexOf('THIS EXACT CURRENT PROMPT'));
+  });
+
   it('installs an absolute helper path without changing unrelated settings', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'khef-hook-install-'));
     try {

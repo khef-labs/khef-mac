@@ -19,7 +19,9 @@ export function CommandsSection({ handle }: Props) {
     setIsLoading(true)
     try {
       const res = await getCommands(handle, { scope: 'user' })
-      setCommands(res.commands.filter((c) => c.type !== 'skill'))
+      // Only commands (Claude Code) and prompts (Codex); skills and output
+      // styles have their own sections
+      setCommands(res.commands.filter((c) => c.type === 'command' || c.type === 'prompt'))
     } catch {
       // Silently fail
     } finally {

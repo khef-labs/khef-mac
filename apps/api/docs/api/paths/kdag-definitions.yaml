@@ -206,7 +206,7 @@ JobDefinitionsByKey:
       - job-definitions
     summary: Update a definition
     description: >
-      Update definition name, description, steps, or input declarations.
+      Update definition name, description, favorite status, steps, or input declarations.
       Steps and inputs are replaced in full when provided (not merged).
     parameters:
       - name: key

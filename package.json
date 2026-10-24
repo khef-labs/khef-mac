@@ -20,6 +20,7 @@
     "db:migrate": "npm --prefix apps/api run db:migrate",
     "test:db:migrate": "npm --prefix apps/api run test:db:migrate",
     "db:seed": "npm --prefix apps/api run db:seed",
+    "db:seed:kdag": "npm --prefix apps/api run db:seed:kdag",
     "db:seed:sync": "npm --prefix apps/api run db:seed:sync",
     "db:backup": "npm --prefix apps/api run db:backup",
     "db:backup:list": "npm --prefix apps/api run db:backup:list",
@@ -58,6 +59,9 @@
     "mcp:install": "npm --prefix apps/api/mcp-server install",
     "mcp:build": "npm --prefix apps/api/mcp-server run build",
     "codex:setup": "bash scripts/setup-codex.sh",
+    "codex:sync": "npm --prefix apps/api run codex:sync",
+    "skills:sync": "npm --prefix apps/api run skills:sync",
+    "codex:hooks:install": "bash lib/shell/install-voice-hooks.sh --optional --nonfatal-untrusted",
     "claude:setup": "bash scripts/setup-claude.sh",
     "python:setup": "bash scripts/setup-python.sh",
     "kapi:secret": "bash scripts/ensure-kapi-secret.sh",
@@ -65,12 +69,14 @@
     "audit:all": "echo '=== root ===' && npm audit; echo '=== apps/api ===' && npm --prefix apps/api audit; echo '=== apps/ui ===' && npm --prefix apps/ui audit; echo '=== apps/api/mcp-server ===' && npm --prefix apps/api/mcp-server audit; echo done",
     "setup": "cp -n apps/api/.env.example apps/api/.env 2>/dev/null; cp -n apps/ui/.env.example apps/ui/.env 2>/dev/null; npm run kapi:secret; npm run install:all && npm run python:setup && npm run db:up && npm run db:migrate && npm run db:seed:sync && npm run claude:setup -- --skip-build",
     "refresh": "npm run db:migrate && npm run install:all && bash scripts/wait-for-api.sh && npm run db:seed:sync && npm run kapi:secret",
-    "install:all": "npm --prefix apps/api install && npm --prefix apps/ui install && npm run -w @khef/kvec build && npm run mcp:install && npm run mcp:build && npm run hooks:install && npm run shell:install && npm run kf:install && npm run voice:install && npm run voice:app:install && npm run check:rg && npm run check:clamav && npm run check:terminal-notifier",
+    "pull:sync": "bash scripts/pull-sync.sh",
+    "install:all": "npm --prefix apps/api install && npm --prefix apps/ui install && npm run -w @khef/kvec build && npm run mcp:install && npm run mcp:build && npm run hooks:install && npm run codex:hooks:install && npm run shell:install && npm run kf:install && npm run voice:install && npm run voice:app:install && npm run check:rg && npm run check:clamav && npm run check:terminal-notifier",
     "kf:install": "bash scripts/kf-edit.sh --install",
     "check:rg": "bash scripts/check-ripgrep.sh",
     "check:clamav": "bash scripts/check-clamav.sh",
     "check:terminal-notifier": "bash scripts/check-terminal-notifier.sh",
     "list:tasks": "node scripts/list-tasks.js",
+    "commands": "node scripts/list-tasks.js all",
     "hooks:install": "node lib/utils/hooks/install-hooks.js",
     "shell:install": "bash lib/shell/install.sh",
     "voice": "make -C scripts/voice -s && scripts/voice/kf-voice.sh",
@@ -92,7 +98,7 @@
     "pino-pretty": "^13.1.3"
   },
   "engines": {
-    "node": ">=24.13.0",
+    "node": ">=26.10.0",
     "npm": ">=11"
   }
 }

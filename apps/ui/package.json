@@ -84,5 +84,8 @@
     "postcss-nested": "^7.0.2",
     "typescript": "~5.9.3",
     "vite": "^7.2.4"
+  },
+  "overrides": {
+    "katex": "^0.18.2"
   }
 }

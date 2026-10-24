@@ -120,6 +120,16 @@ Deduplicated list of files created or edited, grouped by directory when useful.
 - Paths only; do not include code excerpts
 - If unclear, write "Not specified."
 
+## Precision Rules
+
+Consolidation must never make a claim broader or more certain than the source that supports it.
+
+- Keep the exact object of every claim that something was removed, deleted, renamed, merged, fixed, decided, committed, or completed: the specific file, job, function, setting, route, or memory. If a source says "deleted `release-drafter.yml`", the consolidated summary says the same — not "removed release-drafter".
+- When two sources describe the same event at different scope, keep the narrower description. Merge by dropping the vaguer bullet, not by generalizing both into one.
+- Keep "attempted", "proposed", and "the assistant reported" wording when that is how the source put it; do not upgrade it to a completed fact because a later source restated it.
+- Next Steps may only build on facts stated elsewhere in this summary.
+- When unsure whether the sources support a claim, narrow it or leave it out.
+
 ## Consolidation Rules
 
 - One entry per distinct item — if two snapshots describe the same thing, merge them

@@ -112,7 +112,7 @@
 
 .stats {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: var(--space-3);
 }
 
@@ -162,6 +162,8 @@
 
 .modelRow:last-child { border-bottom: 0; }
 .modelRow strong { font-variant-numeric: tabular-nums; }
+.sessionMetrics { display: flex; align-items: baseline; gap: var(--space-3); white-space: nowrap; }
+.sessionCacheRate { color: var(--muted); font-variant-numeric: tabular-nums; }
 .empty { margin: 0; }
 
 .hourChart {

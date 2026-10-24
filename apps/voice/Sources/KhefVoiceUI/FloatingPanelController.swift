@@ -9,6 +9,68 @@ import SwiftUI
 final class FocusableBorderlessWindow: NSWindow {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
+
+    /// Height of the grab area measured from the top of the window: the title
+    /// strip (`VoicePanelView.titleBar`, 24pt) plus the "TO" row
+    /// (`targetsRow`, 32pt). Keep in step with those views' heights.
+    static let dragAreaHeight: CGFloat = 56
+    /// How far the pointer must move before a press becomes a drag. Anything
+    /// shorter is delivered as an ordinary click.
+    static let dragThreshold: CGFloat = 3
+
+    /// Moves the window when the user drags anywhere in the top grab area.
+    ///
+    /// Handled here, before the event reaches SwiftUI, because letting the
+    /// content decide proved unreliable: `isMovableByWindowBackground` stopped
+    /// working under SwiftUI on macOS 27, and an `NSViewRepresentable` drag
+    /// view behind the title strip worked on one Mac but not another.
+    ///
+    /// The grab area also holds controls (target chips, Mute, close), so a
+    /// press is held back until it is clear what it is: once the pointer moves
+    /// past `dragThreshold` the window follows it, and a release before that
+    /// replays the press and release to SwiftUI as a normal click.
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown, isInDragArea(event.locationInWindow) {
+            trackPress(from: event)
+            return
+        }
+        super.sendEvent(event)
+    }
+
+    private func isInDragArea(_ point: NSPoint) -> Bool {
+        // `locationInWindow` has its origin at the window's bottom-left.
+        point.y >= frame.height - Self.dragAreaHeight
+    }
+
+    private func trackPress(from mouseDown: NSEvent) {
+        let startMouse = NSEvent.mouseLocation
+        let startOrigin = frame.origin
+        var dragging = false
+
+        while let next = nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
+            let mouse = NSEvent.mouseLocation
+            let dx = mouse.x - startMouse.x
+            let dy = mouse.y - startMouse.y
+
+            if next.type == .leftMouseUp {
+                if !dragging {
+                    // Never moved far enough: it was a click, so let SwiftUI
+                    // see it exactly as it would have.
+                    super.sendEvent(mouseDown)
+                    super.sendEvent(next)
+                }
+                return
+            }
+
+            if !dragging, hypot(dx, dy) >= Self.dragThreshold {
+                dragging = true
+                makeKeyAndOrderFront(nil)
+            }
+            if dragging {
+                setFrameOrigin(NSPoint(x: startOrigin.x + dx, y: startOrigin.y + dy))
+            }
+        }
+    }
 }
 
 final class FloatingPanelController: NSWindowController {

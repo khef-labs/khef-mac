@@ -269,6 +269,7 @@ export function formatSessionChunk(data: any): string {
 interface ReadSessionOptions {
   includeToolCalls?: boolean;
   includeThinking?: boolean;
+  full?: boolean;
 }
 
 export function formatReadSession(data: any, options: ReadSessionOptions = {}): string {
@@ -277,6 +278,7 @@ export function formatReadSession(data: any, options: ReadSessionOptions = {}): 
   const pagination = data.pagination;
   const includeToolCalls = options.includeToolCalls ?? false;
   const includeThinking = options.includeThinking ?? false;
+  const full = options.full ?? true;
 
   const id = session.id || '';
   const entryCount = session.entry_count ?? 0;
@@ -305,6 +307,33 @@ export function formatReadSession(data: any, options: ReadSessionOptions = {}): 
     const type = entry.type || 'unknown';
     const ts = entry.timestamp ? entry.timestamp.substring(11, 19) : '';
 
+    // Codex wraps conversation records in response_item entries. Render those
+    // as the same user/assistant/tool transcript view used for Claude records.
+    if (type === 'response_item') {
+      const payload = entry.payload || {};
+      if (payload.type === 'message' && (payload.role === 'user' || payload.role === 'assistant')) {
+        const content = extractTextContent(payload.content);
+        if (!content.trim() || (payload.role === 'user' && isSystemMarkup(content))) continue;
+        shown++;
+        lines.push(`--- [${entryNum}] ${payload.role.toUpperCase()} ${ts ? `(${ts})` : ''} ---`);
+        lines.push(full ? content : truncate(content, payload.role === 'assistant' ? 500 : 300));
+        lines.push('');
+      } else if (includeToolCalls && (payload.type === 'function_call' || payload.type === 'custom_tool_call')) {
+        shown++;
+        lines.push(`--- [${entryNum}] TOOL_USE: ${payload.name || '?'} ${ts ? `(${ts})` : ''} ---`);
+      } else if (includeToolCalls && (payload.type === 'function_call_output' || payload.type === 'custom_tool_call_output')) {
+        shown++;
+        lines.push(`--- [${entryNum}] TOOL_RESULT ${ts ? `(${ts})` : ''} ---`);
+        const preview = extractToolResultPreview(payload, full);
+        if (preview) lines.push(preview);
+      }
+      continue;
+    }
+
+    // Codex bookkeeping records are useful to the synchronizer but not to a
+    // human-readable transcript.
+    if (type === 'session_meta' || type === 'turn_context' || type === 'event_msg') continue;
+
     // Skip noise entries (tool calls gated separately)
     if (type === 'file-history-snapshot' || type === 'progress' || type === 'system') continue;
     if (!includeToolCalls && (type === 'tool_use' || type === 'tool_result')) continue;
@@ -315,7 +344,7 @@ export function formatReadSession(data: any, options: ReadSessionOptions = {}): 
       case 'summary': {
         const summary = typeof entry.summary === 'string' ? entry.summary : (entry.summary?.content || '');
         lines.push(`--- [${entryNum}] SUMMARY ${ts ? `(${ts})` : ''} ---`);
-        lines.push(truncate(summary, 500));
+        lines.push(full ? summary : truncate(summary, 500));
         lines.push('');
         break;
       }
@@ -323,15 +352,15 @@ export function formatReadSession(data: any, options: ReadSessionOptions = {}): 
         const content = extractTextContent(entry.message?.content || entry.content);
         if (!content.trim() || isSystemMarkup(content)) continue;
         lines.push(`--- [${entryNum}] USER ${ts ? `(${ts})` : ''} ---`);
-        lines.push(truncate(content, 300));
+        lines.push(full ? content : truncate(content, 300));
         lines.push('');
         break;
       }
       case 'assistant': {
-        const content = extractAssistantContent(entry.message?.content || entry.content, includeThinking, includeToolCalls);
+        const content = extractAssistantContent(entry.message?.content || entry.content, includeThinking, includeToolCalls, full);
         if (!content.trim()) continue;
         lines.push(`--- [${entryNum}] ASSISTANT ${ts ? `(${ts})` : ''} ---`);
-        lines.push(truncate(content, 500));
+        lines.push(full ? content : truncate(content, 500));
         lines.push('');
         break;
       }
@@ -342,7 +371,7 @@ export function formatReadSession(data: any, options: ReadSessionOptions = {}): 
       }
       case 'tool_result': {
         const toolId = entry.tool_use_id ? ` (${entry.tool_use_id.substring(0, 12)}...)` : '';
-        const resultPreview = extractToolResultPreview(entry);
+        const resultPreview = extractToolResultPreview(entry, full);
         lines.push(`--- [${entryNum}] TOOL_RESULT${toolId} ${ts ? `(${ts})` : ''} ---`);
         if (resultPreview) lines.push(resultPreview);
         break;
@@ -376,14 +405,14 @@ function extractTextContent(content: any): string {
   if (typeof content === 'string') return content;
   if (Array.isArray(content)) {
     return content
-      .filter((block: any) => block.type === 'text')
+      .filter((block: any) => ['text', 'input_text', 'output_text'].includes(block.type))
       .map((block: any) => block.text || '')
       .join('\n');
   }
   return '';
 }
 
-function extractAssistantContent(content: any, includeThinking = false, includeToolCalls = false): string {
+function extractAssistantContent(content: any, includeThinking = false, includeToolCalls = false, full = true): string {
   if (typeof content === 'string') return content;
   if (Array.isArray(content)) {
     const parts: string[] = [];
@@ -391,7 +420,8 @@ function extractAssistantContent(content: any, includeThinking = false, includeT
       if (block.type === 'text') {
         parts.push(block.text || '');
       } else if (block.type === 'thinking' && includeThinking) {
-        parts.push(`[thinking] ${truncate(block.thinking || '', 200)}`);
+        const thinking = block.thinking || '';
+        parts.push(`[thinking] ${full ? thinking : truncate(thinking, 200)}`);
       } else if (block.type === 'tool_use' && includeToolCalls) {
         parts.push(`[tool_use: ${block.name || '?'}]`);
       }
@@ -401,16 +431,16 @@ function extractAssistantContent(content: any, includeThinking = false, includeT
   return '';
 }
 
-function extractToolResultPreview(entry: any): string {
+function extractToolResultPreview(entry: any, full = true): string {
   const content = entry.content || entry.output;
   if (!content) return '';
-  if (typeof content === 'string') return truncate(content, 200);
+  if (typeof content === 'string') return full ? content : truncate(content, 200);
   if (Array.isArray(content)) {
     const text = content
       .filter((block: any) => block.type === 'text')
       .map((block: any) => block.text || '')
       .join('\n');
-    return truncate(text, 200);
+    return full ? text : truncate(text, 200);
   }
   return '';
 }

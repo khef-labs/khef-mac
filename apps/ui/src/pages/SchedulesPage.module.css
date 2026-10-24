@@ -180,6 +180,8 @@
 /* ── Detail ── */
 .field { margin-bottom: 14px; }
 .field label { display: block; font-size: 11.5px; color: var(--muted); margin-bottom: 5px; font-weight: 600; }
+.field .checkboxLabel { display: flex; align-items: center; gap: 7px; cursor: pointer; }
+.checkboxLabel input { margin: 0; }
 .val {
   font-family: var(--font-mono); font-size: 12.5px;
   background: var(--surface); border: 1px solid var(--border);
@@ -211,7 +213,7 @@
 .fireLink:hover { text-decoration: underline; }
 .fireErr { color: var(--error); font-size: 11px; font-family: var(--font-mono); }
 
-.dactions { display: flex; gap: 8px; margin-top: 6px; flex-wrap: wrap; }
+.dactions { display: flex; gap: 8px; margin: 6px 0 14px; flex-wrap: wrap; }
 .collapse {
   font-family: var(--font-mono); font-size: 12px; cursor: pointer;
   color: var(--muted); user-select: none;

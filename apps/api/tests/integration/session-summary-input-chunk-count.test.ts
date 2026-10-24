@@ -36,6 +36,7 @@ const SUMMARIZE_PROMPT = 'summarize: {{transcript}}';
 const UPDATE_PROMPT = 'update: {{transcript}}';
 const CHUNK_PROMPT = 'chunk: {{transcript}}';
 const CONSOLIDATE_PROMPT = 'consolidate: {{transcript}}';
+const completeSummary = (body: string) => `Session coverage: unknown\n### Nickname / Date\ntest\n### Primary Request & Intent\n${body}\n### Current State / Handoff\n${body}\n### Next Steps\nContinue testing.\n### Files Modified\nNone.`;
 
 describe('Phase 0 — summary_input_chunk_count boundary', () => {
   let app: FastifyInstance;
@@ -255,7 +256,7 @@ describe('Phase 0 — summary_input_chunk_count boundary', () => {
       const { dbId, fileUuid } = await newSession('incremental');
       await insertChunks(dbId, 0, 3);
       // Prior summary covered the first 3 chunks.
-      await insertLiveSnapshot(dbId, 'prior summary', 3);
+      await insertLiveSnapshot(dbId, completeSummary('prior summary'), 3);
       // Two more chunks arrive.
       await insertChunks(dbId, 3, 2);
 
@@ -273,7 +274,7 @@ describe('Phase 0 — summary_input_chunk_count boundary', () => {
     it('identity incremental folds inherited summary but starts at current holder chunk 0', async () => {
       const previous = await newSession('identity-prev');
       await insertChunks(previous.dbId, 0, 8);
-      const prior = await insertLiveSnapshot(previous.dbId, 'inherited identity summary', 8);
+      const prior = await insertLiveSnapshot(previous.dbId, completeSummary('inherited identity summary'), 8);
 
       const current = await newSession('identity-current');
       await client.query(
@@ -293,10 +294,36 @@ describe('Phase 0 — summary_input_chunk_count boundary', () => {
       expect(res.statusCode).toBe(201);
       const jobId = JSON.parse(res.payload).job.id;
       expect(await readInput(jobId, 'summary_input_chunk_count')).toBe('2');
-      expect(await readInput(jobId, 'existing_summary')).toBe('inherited identity summary');
+      expect(await readInput(jobId, 'existing_summary')).toBe(completeSummary('inherited identity summary'));
       const transcript = await readInput(jobId, 'transcript');
       expect(transcript).toContain('current holder chunk zero');
       expect(transcript).toContain('current holder chunk one');
+    });
+
+    it('incremental summary gathers and completes after the prior generating job is deleted', async () => {
+      const { dbId, fileUuid } = await newSession('incremental-pruned-job');
+      await insertChunks(dbId, 0, 3);
+      const prior = await insertLiveSnapshot(dbId, completeSummary('durable prior summary'), 3);
+      await client.query('DELETE FROM kdag.jobs WHERE id = (SELECT job_id FROM kdag.job_runs WHERE id = $1)', [prior.runId]);
+      await insertChunks(dbId, 3, 2);
+      const res = await app.inject({ method: 'POST', url: '/api/kdag/job',
+        payload: { job_type: 'session_summary', session_id: fileUuid, mode: 'incremental' } });
+      expect(res.statusCode).toBe(201);
+      const jobId = res.json().job.id;
+      expect(await readInput(jobId, 'existing_summary')).toBe(completeSummary('durable prior summary'));
+      expect(await readInput(jobId, 'summary_input_chunk_count')).toBe('5');
+      const transcript = await readInput(jobId, 'transcript');
+      expect(transcript).toContain('chunk 3 content');
+      expect(transcript).toContain('chunk 4 content');
+      expect(transcript).not.toContain('chunk 2 content');
+      const runId = await newRun();
+      const next = await upsertSessionSummary(dbId, runId, completeSummary('updated durable summary'), present(5), new Date().toISOString());
+      const summary = await app.inject({ method: 'GET', url: `/api/sessions/${fileUuid}/summary` });
+      expect(summary.statusCode).toBe(200);
+      expect(summary.json().summary).toMatchObject({ id: next, content: completeSummary('updated durable summary') });
+      expect((await client.query('SELECT chunk_count FROM session_summary_snapshots WHERE id = $1', [next])).rows[0].chunk_count).toBe(5);
+      const old = await client.query('SELECT job_run_id, content FROM session_summary_snapshots WHERE id = $1', [prior.snapshotId]);
+      expect(old.rows[0]).toMatchObject({ job_run_id: null, content: completeSummary('durable prior summary') });
     });
 
     it('blocks a new summary when an identity member already has a pending summary run', async () => {
@@ -359,8 +386,8 @@ describe('Phase 0 — summary_input_chunk_count boundary', () => {
       await insertLiveSnapshot(dbId, 'snap with cc 4', 4);
       // A compaction at chunk_index 10 → boundary contribution 11, which wins.
       await client.query(
-        `INSERT INTO session_chunks (session_id, chunk_index, content)
-         VALUES ($1, 10, 'User: This session is being continued — compaction')`,
+        `INSERT INTO session_compactions (session_id, chunk_index, kind, content)
+         VALUES ($1, 10, 'continuation', 'This session is being continued — compaction')`,
         [dbId]
       );
 
@@ -430,7 +457,7 @@ describe('Phase 0 — summary_input_chunk_count boundary', () => {
       await insertChunks(dbId, 0, 4);
       const runId = await newRun();
       await insertChunks(dbId, 4, 6); // grows mid-run to 10
-      const snapId = await upsertSessionSummary(dbId, runId, 'first', present(4), new Date().toISOString());
+      const snapId = await upsertSessionSummary(dbId, runId, completeSummary('first'), present(4), new Date().toISOString());
       await client.query(
         `INSERT INTO session_summaries (session_id, current_snapshot_id, updated_at)
          VALUES ($1, $2, NOW())

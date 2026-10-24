@@ -1,3 +1,8 @@
+---
+name: kf-connect-orphans
+description: Find orphaned Khef memories and connect them to relevant memories with appropriate relation types.
+---
+
 # Connect Orphan Memories
 
 Check for orphan memories (memories with no relations) and connect them to build a more useful knowledge graph.

@@ -1,10 +1,8 @@
-import { execFile } from 'child_process';
-import { promisify } from 'util';
 import { getRedis } from './redis';
-import { getActiveSessionBySessionId } from './active-sessions';
-import { findDaemonPtyForSession, findPtyIdByPid, writeToPty } from './pty-daemon';
-
-const execFileAsync = promisify(execFile);
+import { deliverLiveNudge, UNCERTAIN_DELIVERY_RETRY_MS, type LiveTerminalDelivery } from './live-message-terminal';
+import { logger } from '../lib/logger';
+import { isKeepalive, keepaliveSkipReason, markKeepaliveAttempt } from './keepalive';
+import type { PingQuietHours } from './keepalive-policy';
 
 const NUDGE_SHORT_THRESHOLD = 500;
 const NUDGE_PREVIEW_LEN = 140;
@@ -21,17 +19,27 @@ export interface LiveMessage {
   nudge_text?: string;
   /** Set on read tombstones: when the recipient drained this message. */
   read_at?: string;
+  delivery_state?: 'queued' | 'sending' | 'notified' | 'failed';
+  delivery_error?: string;
+  retry_at?: string;
+  delivery_attempted_at?: string;
+  delivery_attempt_id?: string;
 }
 
 export interface LiveDeliveryResult {
   message: LiveMessage;
   delivered: boolean;
+  queued?: boolean;
+  skipped?: boolean;
+  skip_reason?: string;
   delivery_method?: 'iterm' | 'daemon-pty';
   delivery_error?: string;
 }
 
 const DEFAULT_KEY_PREFIX = 'livemsg:';
 const TTL_SECONDS = 86400; // 24 hours
+const DELIVERY_LEASE_MS = 30_000;
+const STALE_SEND_MS = DELIVERY_LEASE_MS * 2;
 // Short-lived "✓ read" tombstones so the viewer can show a delivered-and-read
 // confirmation for a moment instead of the message silently vanishing the
 // instant the recipient's check_live_messages drains the inbox.
@@ -59,10 +67,11 @@ export async function sendLiveMessage(
   fromSessionId: string,
   toSessionId: string,
   content: string,
-  opts?: { persist?: boolean; fromLabel?: string; nudgeText?: string }
+  opts?: { persist?: boolean; fromLabel?: string; nudgeText?: string; deliveryState?: LiveMessage['delivery_state'] }
 ): Promise<LiveMessage> {
   const msg: LiveMessage = {
     id: generateId(),
+    ...(opts?.deliveryState ? { delivery_state: opts.deliveryState } : {}),
     from_session_id: fromSessionId,
     ...(opts?.fromLabel ? { from_label: opts.fromLabel } : {}),
     to_session_id: toSessionId,
@@ -81,117 +90,200 @@ export async function sendLiveMessage(
   return msg;
 }
 
-/**
- * Send a live message and attempt synchronous iTerm2 delivery so the agent
- * receives it without waiting for its next prompt. The full content is typed
- * into the terminal as user input when short enough; longer messages get a
- * preview nudge with a `check_live_messages` hint and full content persisted
- * to Redis.
- *
- * Returns the LiveMessage record. The `delivered` flag indicates whether the
- * iTerm delivery succeeded (the message was typed into the terminal).
- */
+/** Persist ordinary messages before attempting a guarded terminal notification. */
 export async function deliverLiveMessage(
-  fromSessionId: string,
-  toSessionId: string,
-  content: string,
-  opts?: {
-    fromNickname?: string;
-    senderLabel?: string;
-    /**
-     * Whether to persist the message to the recipient's inbox when synchronous
-     * terminal delivery misses. Defaults to true — every ordinary caller wants
-     * the message to survive so the recipient can read it later.
-     *
-     * Voice exchanges set this false: an undelivered voice prompt carries an
-     * exchange marker that is released immediately, so a persisted copy read
-     * later would have no return path and the agent would answer into the void.
-     * A long message that WAS delivered still persists, so full text remains
-     * retrievable.
-     */
-    persistOnFailure?: boolean;
-  },
+  fromSessionId: string, toSessionId: string, content: string,
+  opts?: { fromNickname?: string; senderLabel?: string; persistOnFailure?: boolean; keepaliveQuietHours?: PingQuietHours },
 ): Promise<LiveDeliveryResult> {
-  const sender = opts?.senderLabel
-    ?? (opts?.fromNickname
-      ? `${opts.fromNickname} (${fromSessionId})`
-      : fromSessionId);
-  const prefixShort = !!(opts?.fromNickname || opts?.senderLabel);
-  const nudge = buildNudge(content, sender, { prefixShort });
-  const isShort = content.replace(/\s+/g, ' ').trim().length <= NUDGE_SHORT_THRESHOLD;
-
-  let delivered = false;
-  let deliveryMethod: LiveDeliveryResult['delivery_method'];
-  let deliveryError: string | undefined;
-  try {
-    const session = await getActiveSessionBySessionId(toSessionId);
-    // iTerm-registered sessions get the osascript path. Daemon-owned PTYs
-    // (chat-spawned claude / codex) have no terminal_session_id, so we write
-    // the bytes directly into the PTY instead. Look up by PID since the
-    // daemon's terminalKey can be cwd-based or sessionId-based depending on
-    // how the PTY was spawned.
-    if (session?.terminal_session_id) {
-      const result = await deliverViaIterm(session.terminal_session_id, nudge);
-      delivered = result.delivered;
-      deliveryMethod = 'iterm';
-      deliveryError = result.error;
-    } else if (session?.pid) {
-      const result = await deliverViaDaemonPty(toSessionId, nudge, session.pid);
-      delivered = result.delivered;
-      deliveryMethod = 'daemon-pty';
-      deliveryError = result.error;
-    }
-  } catch (err: any) {
-    delivered = false;
-    deliveryError = err?.message || String(err);
+  const sender = opts?.senderLabel ?? (opts?.fromNickname ? `${opts.fromNickname} (${fromSessionId})` : fromSessionId);
+  const nudge = buildNudge(content, sender, { prefixShort: !!(opts?.fromNickname || opts?.senderLabel) });
+  if (isKeepalive({ from_session_id: fromSessionId, content })) {
+    const message = await sendLiveMessage(fromSessionId, toSessionId, content, { persist: false, fromLabel: sender, nudgeText: nudge });
+    const result = await withDeliveryLease(toSessionId, async () => {
+      let reason = await keepaliveSkipReason(toSessionId, opts?.keepaliveQuietHours);
+      if (reason) return { message, delivered: false, queued: false, skipped: true, skip_reason: reason };
+      const delivery = await deliverLiveNudge(toSessionId, nudge, async () => {
+        reason = await keepaliveSkipReason(toSessionId, opts?.keepaliveQuietHours);
+        return !reason;
+      });
+      // Record accepted or uncertain writes, preventing automatic duplicate pings.
+      if (delivery.delivered || !delivery.queued && delivery.delivery_error) await markKeepaliveAttempt(toSessionId);
+      return { message, ...delivery, queued: false, skipped: !delivery.delivered,
+        skip_reason: reason ?? (delivery.queued ? 'recipient_not_ready' : delivery.delivered ? undefined : 'delivery_unconfirmed') };
+    });
+    return result ?? { message, delivered: false, queued: false, skipped: true, skip_reason: 'delivery_in_progress' };
   }
-
-  // Persist only if the iTerm delivery missed or the message is too long to inline.
-  // Ordinary rule: a short message that landed in the terminal needs no inbox
-  // copy. Everything else persists so it can be read later.
-  // persistOnFailure=false additionally suppresses the copy when delivery
-  // MISSED, without affecting the delivered-long case.
-  const persistOnFailure = opts?.persistOnFailure ?? true;
-  const persist = !(isShort && delivered) && (delivered || persistOnFailure);
+  if (opts?.persistOnFailure === false) {
+    // Voice exchanges have no reply path after a missed send. Never queue them.
+    const result = await withDeliveryLease(toSessionId, () => deliverLiveNudge(toSessionId, nudge));
+    const delivery = result ?? { delivered: false, queued: false, delivery_error: 'Recipient delivery is busy.' };
+    const message = await sendLiveMessage(fromSessionId, toSessionId, content, {
+      persist: delivery.delivered && content.replace(/\s+/g, ' ').trim().length > NUDGE_SHORT_THRESHOLD,
+      fromLabel: sender, nudgeText: nudge,
+    });
+    return { message, ...delivery, queued: false };
+  }
   const message = await sendLiveMessage(fromSessionId, toSessionId, content, {
-    persist,
-    fromLabel: sender,
-    nudgeText: nudge,
+    fromLabel: sender, nudgeText: inboxNudge(nudge), deliveryState: 'queued',
   });
-  return { message, delivered, delivery_method: deliveryMethod, delivery_error: deliveryError };
+  const result = await flushLiveMessageSession(toSessionId);
+  const current = (await checkLiveMessages(toSessionId, { peek: true, limit: 10000 })).find(m => m.id === message.id);
+  return { message: current ?? message, ...result, delivered: result.delivered && result.ids.includes(message.id), queued: current?.delivery_state === 'queued' };
 }
 
-export async function checkLiveMessages(
-  sessionId: string,
-  opts?: { limit?: number; peek?: boolean }
-): Promise<LiveMessage[]> {
+export async function checkLiveMessages(sessionId: string, opts?: { limit?: number; peek?: boolean }): Promise<LiveMessage[]> {
   const redis = getRedis();
-  const key = inboxKey(sessionId);
-  const limit = opts?.limit ?? 50;
+  const limit = Math.max(1, opts?.limit ?? 50);
+  if (opts?.peek) return (await redis.lrange(inboxKey(sessionId), 0, limit - 1)).map(s => JSON.parse(s));
+  // Reading, draining, and tombstones are atomic with concurrent sends and edits.
+  const raw = await redis.eval(`
+    local rows = redis.call('LRANGE', KEYS[1], 0, tonumber(ARGV[1])-1)
+    redis.call('LTRIM', KEYS[1], #rows, -1)
+    for i = #rows, 1, -1 do
+      local msg = cjson.decode(rows[i]); msg.read_at = ARGV[2]
+      redis.call('LPUSH', KEYS[2], cjson.encode(msg))
+    end
+    if #rows > 0 then redis.call('EXPIRE', KEYS[2], ARGV[3]) end
+    return rows
+  `, 2, inboxKey(sessionId), readKey(sessionId), limit, new Date().toISOString(), READ_TTL_SECONDS) as string[];
+  return raw.map(s => JSON.parse(s));
+}
 
-  const raw = await redis.lrange(key, 0, limit - 1);
+// Conditional edits never recreate a record removed by reading, recall, or clear.
+async function editMessage(sessionId: string, id: string, patch: Partial<LiveMessage> | null, from?: string, expectedState?: string, expectedAttempt?: string): Promise<LiveMessage | undefined> {
+  const raw = await getRedis().eval(`
+    local rows = redis.call('LRANGE', KEYS[1], 0, -1)
+    for i, raw in ipairs(rows) do
+      local msg = cjson.decode(raw)
+      if msg.id == ARGV[1] then
+        if ARGV[3] ~= '' and msg.from_session_id ~= ARGV[3] then return nil end
+        if ARGV[4] ~= '' and msg.delivery_state ~= ARGV[4] then return nil end
+          if ARGV[5] ~= '' and msg.delivery_attempt_id ~= ARGV[5] then return nil end
+        if ARGV[2] == 'null' then redis.call('LREM', KEYS[1], 1, raw); return raw end
+        for k,v in pairs(cjson.decode(ARGV[2])) do msg[k] = v end
+        local updated = cjson.encode(msg)
+        redis.call('LSET', KEYS[1], i-1, updated)
+        return updated
+      end
+    end
+    return nil
+    `, 1, inboxKey(sessionId), id, JSON.stringify(patch), from ?? '', expectedState ?? '', expectedAttempt ?? '') as string | null;
+  return raw ? JSON.parse(raw) : undefined;
+}
 
-  if (!opts?.peek && raw.length > 0) {
-    // Clear read messages
-    await redis.ltrim(key, raw.length, -1);
-    // Leave a short-lived read tombstone per cleared message so the viewer can
-    // show a "✓ read" confirmation instead of the row vanishing instantly.
-    const rkey = readKey(sessionId);
-    const readAt = new Date().toISOString();
-    // `raw` is newest-first (inbox uses lpush). LPUSH with multiple args leaves
-    // the last arg at the head, so reverse first to keep the tombstone list
-    // newest-first too — matching the pending-message ordering in the viewer.
-    const tombstones = raw
-      .map((s) => {
-        const msg = JSON.parse(s) as LiveMessage;
-        return JSON.stringify({ ...msg, read_at: readAt });
-      })
-      .reverse();
-    await redis.lpush(rkey, ...tombstones);
-    await redis.expire(rkey, READ_TTL_SECONDS);
+async function withDeliveryLease<T>(sessionId: string, run: () => Promise<T>): Promise<T | undefined> {
+  const redis = getRedis();
+  // Outside the inbox namespace: the viewer scans that namespace as Redis lists.
+  const key = `live-delivery-lock:${keyPrefix()}${sessionId}`;
+  const token = generateId();
+  if (await redis.set(key, token, 'PX', DELIVERY_LEASE_MS, 'NX') !== 'OK') return undefined;
+  let renewing: Promise<unknown> | undefined;
+  const heartbeat = setInterval(() => {
+    if (renewing) return;
+    renewing = redis.eval("if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('PEXPIRE', KEYS[1], ARGV[2]) end return 0", 1, key, token, DELIVERY_LEASE_MS)
+      .catch(err => logger.warn({ err, sessionId }, 'Live message delivery lease renewal failed'))
+      .finally(() => { renewing = undefined; });
+  }, DELIVERY_LEASE_MS / 3);
+  heartbeat.unref();
+  try { return await run(); }
+  finally {
+    clearInterval(heartbeat);
+    await renewing;
+    await redis.eval("if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0", 1, key, token);
   }
+}
 
-  return raw.map((s) => JSON.parse(s) as LiveMessage);
+function inboxNudge(text: string): string {
+  return text.includes('(use check_live_messages to read)') ? text : `${text} (use check_live_messages to read)`;
+}
+
+export async function flushLiveMessageSession(sessionId: string): Promise<LiveTerminalDelivery & { ids: string[] }> {
+  return await withDeliveryLease(sessionId, () => flushPendingSession(sessionId))
+    ?? { delivered: false, queued: true, ids: [], delivery_error: 'Waiting for recipient delivery.' };
+}
+
+async function flushPendingSession(sessionId: string): Promise<LiveTerminalDelivery & { ids: string[] }> {
+  let pending = await checkLiveMessages(sessionId, { peek: true, limit: 10000 });
+  // Old pings from before the freshness policy must never replay as ordinary messages.
+  for (const message of pending) if (isKeepalive(message) && message.delivery_state === 'queued') await editMessage(sessionId, message.id, null, undefined, 'queued');
+  // Recover ordinary failures left by the old stop-on-uncertain policy and
+  // interrupted API processes. The delivery lease prevents racing a live send.
+  for (const message of pending) {
+    if (Date.now() - Date.parse(message.created_at) >= TTL_SECONDS * 1000) {
+      await editMessage(sessionId, message.id, null, undefined, message.delivery_state);
+      continue;
+    }
+    if (isKeepalive(message)) continue;
+    const staleSend = message.delivery_state === 'sending' &&
+      Date.now() - Date.parse(message.delivery_attempted_at ?? message.created_at) >= STALE_SEND_MS;
+    if (message.delivery_state === 'failed' || staleSend) {
+      await editMessage(sessionId, message.id, { delivery_state: 'queued', retry_at: '' }, undefined, message.delivery_state);
+    }
+  }
+  pending = await checkLiveMessages(sessionId, { peek: true, limit: 10000 });
+  const messages = pending.filter(m => !isKeepalive(m))
+    .filter(m => m.delivery_state === 'queued' && Date.now() - Date.parse(m.created_at) < TTL_SECONDS * 1000 &&
+      (!m.retry_at || Date.parse(m.retry_at) <= Date.now()));
+  if (!messages.length) return { delivered: false, queued: false, ids: [] };
+  const ids: string[] = [];
+  const attemptId = generateId();
+  for (const m of messages) {
+    if (await editMessage(sessionId, m.id, { delivery_state: 'sending', delivery_attempted_at: new Date().toISOString(), delivery_attempt_id: attemptId }, undefined, 'queued')) ids.push(m.id);
+  }
+  if (!ids.length) return { delivered: false, queued: false, ids: [] };
+  const single = messages.find(m => m.id === ids[0])!;
+  const text = ids.length === 1
+    ? inboxNudge(single.nudge_text ?? buildNudge(single.content, single.from_label ?? single.from_session_id, { prefixShort: true }))
+    : `${ids.length} live messages are waiting. Use check_live_messages to read them.`;
+  const result = await deliverLiveNudge(sessionId, text, async () => {
+    const pending = await checkLiveMessages(sessionId, { peek: true, limit: 10000 });
+    return ids.some(id => pending.some(m => m.id === id && m.delivery_state === 'sending' && m.delivery_attempt_id === attemptId));
+  });
+  const uncertain = !result.delivered && !result.queued && !!result.delivery_error;
+  const retryAt = uncertain ? new Date(Date.now() + UNCERTAIN_DELIVERY_RETRY_MS).toISOString() : '';
+  if (messages.some(m => ids.includes(m.id) && (m.delivery_error ?? '') !== (result.delivery_error ?? ''))) {
+    const details = { sessionId, messageIds: ids, deliveryMethod: result.delivery_method,
+      retryable: result.queued || uncertain, retryAt, reason: result.delivery_error,
+      delivered: result.delivered,
+      previousReasons: [...new Set(messages.filter(m => ids.includes(m.id)).map(m => m.delivery_error ?? ''))],
+      queuedAt: messages.filter(m => ids.includes(m.id)).map(m => m.created_at).sort()[0] };
+    // Record state changes, not every polling attempt. No message bodies or
+    // terminal screen data belong in delivery diagnostics.
+    if (uncertain) logger.warn(details, 'Live message terminal delivery unconfirmed; retry scheduled');
+    else logger.info(details, result.delivered ? 'Live message delivery resumed' : 'Live message delivery deferred');
+  }
+  for (const id of ids) await editMessage(sessionId, id, {
+    delivery_state: result.delivered ? 'notified' : 'queued',
+    delivery_error: result.delivery_error ?? '',
+    retry_at: retryAt,
+  }, undefined, 'sending', attemptId);
+  return { ...result, queued: result.queued || uncertain, ids };
+}
+
+let worker: ReturnType<typeof setTimeout> | undefined;
+let workerRun: Promise<void> | undefined;
+let workerStopped = true;
+export async function flushQueuedLiveMessages(): Promise<void> {
+  for (const inbox of await listAllInboxes()) {
+    if (inbox.messages.some(m => ['queued', 'failed', 'sending'].includes(m.delivery_state ?? ''))) await flushLiveMessageSession(inbox.to_session_id);
+  }
+}
+export function startLiveMessageWorker(): void {
+  if (!workerStopped) return;
+  workerStopped = false;
+  const tick = () => {
+    if (workerStopped) return;
+    workerRun = flushQueuedLiveMessages().catch(err => logger.warn({ err }, 'Live message retry failed')).finally(() => {
+      workerRun = undefined;
+      if (!workerStopped) { worker = setTimeout(tick, 1000); worker.unref(); }
+    });
+  };
+  tick();
+}
+export async function stopLiveMessageWorker(): Promise<void> {
+  workerStopped = true;
+  clearTimeout(worker);
+  await workerRun;
 }
 
 export async function countLiveMessages(sessionId: string): Promise<number> {
@@ -258,51 +350,18 @@ export async function listAllInboxes(): Promise<InboxSummary[]> {
   return [...bySession.values()];
 }
 
-/**
- * Re-attempt synchronous delivery (iTerm or daemon-PTY) of a message that is
- * already sitting in the recipient's Redis inbox, without creating a duplicate
- * record. Looks the message up by id, rebuilds the same nudge text
- * deliverLiveMessage uses, and re-runs the terminal delivery path.
- */
-export async function redeliverLiveMessage(
-  toSessionId: string,
-  messageId: string,
-): Promise<{ found: boolean; delivered: boolean; delivery_method?: LiveDeliveryResult['delivery_method']; delivery_error?: string; message?: LiveMessage }> {
-  const redis = getRedis();
-  const raw = await redis.lrange(inboxKey(toSessionId), 0, -1);
-  const entry = raw.find((s) => {
-    try { return (JSON.parse(s) as LiveMessage).id === messageId; } catch { return false; }
+/** Manual retry uses the same queue and never overwrites a busy prompt. */
+export async function redeliverLiveMessage(toSessionId: string, messageId: string): Promise<LiveTerminalDelivery & { found: boolean; message?: LiveMessage }> {
+  const result = await withDeliveryLease(toSessionId, async () => {
+    // Explicit retry may recover an unconfirmed send left by a process exit.
+    const message = await editMessage(toSessionId, messageId, { delivery_state: 'queued', delivery_error: '', retry_at: '' });
+    if (!message) return { found: false, delivered: false, queued: false };
+    const delivery = await flushPendingSession(toSessionId);
+    return { found: true, ...delivery, delivered: delivery.delivered && delivery.ids.includes(messageId), message };
   });
-  if (!entry) return { found: false, delivered: false };
-  const message = JSON.parse(entry) as LiveMessage;
-
-  const nudge = message.nudge_text
-    ?? buildNudge(message.content, message.from_label ?? message.from_session_id, { prefixShort: !!message.from_label });
-
-  let delivered = false;
-  let deliveryMethod: LiveDeliveryResult['delivery_method'];
-  let deliveryError: string | undefined;
-  try {
-    const session = await getActiveSessionBySessionId(toSessionId);
-    if (session?.terminal_session_id) {
-      const result = await deliverViaIterm(session.terminal_session_id, nudge);
-      delivered = result.delivered;
-      deliveryMethod = 'iterm';
-      deliveryError = result.error;
-    } else if (session?.pid) {
-      const result = await deliverViaDaemonPty(toSessionId, nudge, session.pid);
-      delivered = result.delivered;
-      deliveryMethod = 'daemon-pty';
-      deliveryError = result.error;
-    } else {
-      deliveryError = 'recipient session is not active (no terminal or PTY to deliver to)';
-    }
-  } catch (err: any) {
-    delivered = false;
-    deliveryError = err?.message || String(err);
-  }
-
-  return { found: true, delivered, delivery_method: deliveryMethod, delivery_error: deliveryError, message };
+  if (result) return result;
+  const message = (await checkLiveMessages(toSessionId, { peek: true, limit: 10000 })).find(m => m.id === messageId);
+  return { found: !!message, delivered: false, queued: message?.delivery_state === 'queued', delivery_error: 'Recipient delivery is already in progress.', message };
 }
 
 /**
@@ -319,47 +378,14 @@ function buildNudge(content: string, fromLabel: string, opts?: { prefixShort?: b
     : `Message from ${fromLabel}: ${flat.slice(0, NUDGE_PREVIEW_LEN)}… (use check_live_messages to read)`;
 }
 
-export async function deleteLiveMessage(
-  toSessionId: string,
-  messageId: string,
-  fromSessionId: string
-): Promise<{ deleted: boolean; message?: LiveMessage }> {
-  const redis = getRedis();
-  const key = inboxKey(toSessionId);
-
-  const raw = await redis.lrange(key, 0, -1);
-
-  for (const entry of raw) {
-    const msg = JSON.parse(entry) as LiveMessage;
-    if (msg.id === messageId) {
-      if (msg.from_session_id !== fromSessionId) {
-        return { deleted: false };
-      }
-      await redis.lrem(key, 1, entry);
-      return { deleted: true, message: msg };
-    }
-  }
-
-  return { deleted: false };
+export async function deleteLiveMessage(toSessionId: string, messageId: string, fromSessionId: string): Promise<{ deleted: boolean; message?: LiveMessage }> {
+  const message = await editMessage(toSessionId, messageId, null, fromSessionId);
+  return { deleted: !!message, message };
 }
 
-export async function dismissLiveMessage(
-  toSessionId: string,
-  messageId: string,
-): Promise<{ deleted: boolean; message?: LiveMessage }> {
-  const redis = getRedis();
-  const key = inboxKey(toSessionId);
-  const raw = await redis.lrange(key, 0, -1);
-
-  for (const entry of raw) {
-    const msg = JSON.parse(entry) as LiveMessage;
-    if (msg.id === messageId) {
-      await redis.lrem(key, 1, entry);
-      return { deleted: true, message: msg };
-    }
-  }
-
-  return { deleted: false };
+export async function dismissLiveMessage(toSessionId: string, messageId: string): Promise<{ deleted: boolean; message?: LiveMessage }> {
+  const message = await editMessage(toSessionId, messageId, null);
+  return { deleted: !!message, message };
 }
 
 export async function clearLiveMessages(sessionId: string): Promise<number> {
@@ -368,74 +394,4 @@ export async function clearLiveMessages(sessionId: string): Promise<number> {
   const count = await redis.llen(key);
   await redis.del(key);
   return count;
-}
-
-/**
- * Deliver a nudge to a daemon-owned PTY (chat-spawned claude / codex) by
- * writing the message bytes directly into the PTY's stdin. claude reads it
- * as user input and submits on the trailing CR. Returns { delivered: false }
- * if no daemon PTY is currently hosting the session.
- *
- * Looks up the PTY by `pid` first (works for both fresh-spawn and resume
- * keys), then falls back to a sessionId-based key probe.
- */
-export async function deliverViaDaemonPty(
-  sessionId: string,
-  nudgeText: string,
-  pid?: number | null,
-): Promise<{ delivered: boolean; error?: string }> {
-  try {
-    let ptyId: string | null = null;
-    if (pid) ptyId = await findPtyIdByPid(pid);
-    if (!ptyId) ptyId = await findDaemonPtyForSession(sessionId);
-    if (!ptyId) return { delivered: false };
-    // Two-step write mirrors the iTerm path: type the text first, then a
-    // separate CR to land outside any bracketed-paste envelope claude may
-    // have set up around the typed run.
-    await writeToPty(ptyId, nudgeText);
-    await writeToPty(ptyId, '\r');
-    return { delivered: true };
-  } catch (err: any) {
-    return { delivered: false, error: err?.message || String(err) };
-  }
-}
-
-/**
- * Deliver a nudge to an iTerm2 terminal session via osascript `write text`.
- * This types the message into the target terminal as user input, triggering
- * Claude Code's UserPromptSubmit hook which checks for live messages.
- */
-export async function deliverViaIterm(
-  terminalSessionId: string,
-  nudgeText: string
-): Promise<{ delivered: boolean; error?: string }> {
-  try {
-    const normalizedTerminalSessionId = terminalSessionId.trim().split(':').pop() || terminalSessionId;
-    const escaped = nudgeText.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-    // Two-step write: text without newline, then a standalone newline.
-    // Claude Code's TUI uses bracketed paste mode, so a trailing \n inside the
-    // paste envelope is treated as a literal newline rather than Enter. Sending
-    // the Return as a separate write lands it outside the paste block.
-    const script = `
-tell application "iTerm2"
-  repeat with w in windows
-    repeat with t in tabs of w
-      repeat with s in sessions of t
-        if id of s is "${normalizedTerminalSessionId}" then
-          tell s to write text "${escaped}" newline no
-          delay 0.05
-          tell s to write text ""
-          return "ok"
-        end if
-      end repeat
-    end repeat
-  end repeat
-end tell
-return "not_found"`;
-
-    const { stdout } = await execFileAsync('osascript', ['-e', script], { timeout: 5000 });
-    return { delivered: stdout.trim() === 'ok' };
-  } catch (err: any) {
-    return { delivered: false, error: err.message || String(err) };
-  }
 }

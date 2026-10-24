@@ -3,6 +3,7 @@
  * Lists available project npm scripts grouped by prefix.
  * Usage: node list-tasks.js [target]
  *   (no arg)  — list scripts from the root package.json
+ *   all       — list scripts from every Khef package.json
  *   :api      — list scripts from apps/api/package.json
  *   :ui       — list scripts from apps/ui/package.json
  */
@@ -11,29 +12,16 @@ const fs = require('fs');
 const path = require('path');
 
 const TARGETS = {
+  ':root': '',
   ':api': 'apps/api',
   ':ui': 'apps/ui',
+  ':mcp': 'apps/api/mcp-server',
+  ':kvec': 'packages/kvec',
 };
 
-function main() {
-  const arg = process.argv[2];
-  let pkgDir = process.cwd();
-  let label = 'root';
-
-  if (arg) {
-    const rel = TARGETS[arg];
-    if (!rel) {
-      console.error(`Unknown target: ${arg}`);
-      console.error(`Valid targets: ${Object.keys(TARGETS).join(', ')}`);
-      process.exit(1);
-    }
-    // Resolve relative to the repo root (one level up from this script)
-    const repoRoot = path.resolve(__dirname, '..');
-    pkgDir = path.join(repoRoot, rel);
-    label = arg.slice(1);
-  }
-
-  const pkgPath = path.join(pkgDir, 'package.json');
+function listScripts(target) {
+  const repoRoot = path.resolve(__dirname, '..');
+  const pkgPath = path.join(repoRoot, TARGETS[target], 'package.json');
   if (!fs.existsSync(pkgPath)) {
     console.error(`No package.json found at ${pkgPath}`);
     process.exit(1);
@@ -55,6 +43,7 @@ function main() {
   const preferred = ['general', 'db', 'test', 'docs', 'rules', 'mcp'];
   const groupNames = Array.from(new Set([...preferred, ...Object.keys(groups).sort()]));
 
+  const label = target.slice(1);
   console.log(`Available commands (${label}):\n`);
   for (const g of groupNames) {
     if (!groups[g]) continue;
@@ -65,6 +54,21 @@ function main() {
     }
     console.log();
   }
+}
+
+function main() {
+  const arg = process.argv[2];
+  if (arg === 'all') {
+    for (const target of Object.keys(TARGETS)) listScripts(target);
+    return;
+  }
+  const target = arg || ':root';
+  if (!(target in TARGETS)) {
+    console.error(`Unknown target: ${target}`);
+    console.error(`Valid targets: all, ${Object.keys(TARGETS).join(', ')}`);
+    process.exit(1);
+  }
+  listScripts(target);
 }
 
 main();

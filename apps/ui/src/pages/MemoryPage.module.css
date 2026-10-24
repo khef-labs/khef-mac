@@ -3261,6 +3261,21 @@
   }
 }
 
+.contentSearchMatch {
+  color: inherit;
+  background: color-mix(in srgb, #ffd54a 58%, transparent);
+  border-radius: 2px;
+  box-decoration-break: clone;
+  padding: 0 2px;
+  scroll-margin-block: 35vh;
+  transition: background-color 160ms ease, box-shadow 160ms ease;
+
+  &[data-memory-search-active='true'] {
+    background: #ffd54a;
+    box-shadow: 0 0 0 2px color-mix(in srgb, #ffd54a 55%, transparent);
+  }
+}
+
 .contentSearchNoResults {
   font-size: var(--text-sm);
   color: var(--muted);

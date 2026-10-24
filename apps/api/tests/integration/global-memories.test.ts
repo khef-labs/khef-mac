@@ -184,14 +184,15 @@ describe('Global Memories Search', () => {
       expect(body.memories[0].type).toBe('decision');
     });
 
-    it('should filter memories by their exact external URL', async () => {
+    it('should match external URL variants through the /edit path', async () => {
       const projectRes = await app.inject({
         method: 'POST',
         url: '/api/projects',
         payload: { name: 'External URL Search' }
       });
       const project = JSON.parse(projectRes.payload).project;
-      const externalUrl = 'https://docs.google.com/document/d/search-target/edit?tab=t.abc';
+      const storedExternalUrl = 'https://docs.google.com/document/d/search-target/edit?tab=t.abc';
+      const sharedExternalUrl = 'https://docs.google.com/document/d/search-target/edit?usp=sharing';
 
       await app.inject({
         method: 'POST',
@@ -201,7 +202,7 @@ describe('Global Memories Search', () => {
           title: 'External target',
           content: 'Shared external reference content',
           type: 'reference',
-          metadata: { 'external-source-url': externalUrl }
+          metadata: { 'external-source-url': storedExternalUrl }
         }
       });
       await app.inject({
@@ -217,8 +218,8 @@ describe('Global Memories Search', () => {
       });
 
       for (const query of [
-        `external_url=${encodeURIComponent(externalUrl)}`,
-        `q=external&external_url=${encodeURIComponent(externalUrl)}`,
+        `external_url=${encodeURIComponent(sharedExternalUrl)}`,
+        `q=external&external_url=${encodeURIComponent(sharedExternalUrl)}`,
       ]) {
         const response = await app.inject({ method: 'GET', url: `/api/memories?${query}` });
         expect(response.statusCode).toBe(200);
@@ -226,6 +227,14 @@ describe('Global Memories Search', () => {
         expect(body.memories.map((memory: any) => memory.handle)).toEqual(['external-target']);
         expect(body.pagination.total_count).toBe(1);
       }
+
+      const exactResponse = await app.inject({
+        method: 'GET',
+        url: `/api/memories?external_url=${encodeURIComponent('https://example.com/other')}`
+      });
+      expect(exactResponse.statusCode).toBe(200);
+      expect(JSON.parse(exactResponse.payload).memories.map((memory: any) => memory.handle))
+        .toEqual(['external-other']);
     });
 
     it('should include project handle and name in results', async () => {

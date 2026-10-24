@@ -17,6 +17,9 @@ import { RuntimeSection } from './RuntimeSection'
 import { UsageSection } from './UsageSection'
 import { TtsSection } from './TtsSection'
 import { AgentRulesSection } from './AgentRulesSection'
+import { AgentGlossarySection } from './AgentGlossarySection'
+import { AgentKnowledgeSection } from './AgentKnowledgeSection'
+import { AgentContextSyncSection } from './AgentContextSyncSection'
 import { CustomTypesSection } from './CustomTypesSection'
 import { ProjectsSection } from './ProjectsSection'
 import { NotificationsSection } from './NotificationsSection'
@@ -42,7 +45,10 @@ const SECTION_MAP: Record<string, () => preact.JSX.Element> = {
   runtime: RuntimeSection,
   usage: UsageSection,
   tts: TtsSection,
+  'agent-glossary': AgentGlossarySection,
   'agent-rules': AgentRulesSection,
+  'agent-knowledge': AgentKnowledgeSection,
+  'agent-context-sync': AgentContextSyncSection,
   'custom-types': CustomTypesSection,
   notifications: NotificationsSection,
   'editor/scratch': EditorScratchSection,

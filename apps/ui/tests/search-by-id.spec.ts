@@ -19,7 +19,8 @@ test.describe('Search by ID (memory / project / collection)', () => {
   let collectionId = ''
   const memoryIds: string[] = []
   const suffix = Date.now().toString(36)
-  const externalUrl = `https://example.com/search/${suffix}`
+  const storedExternalUrl = `https://docs.google.com/document/d/${suffix}/edit?tab=t.abc`
+  const externalUrl = `https://docs.google.com/document/d/${suffix}/edit?usp=sharing`
   const BOGUS_UUID = '00000000-0000-7000-8000-000000000000'
 
   // A real synced session to exercise session-by-id / nickname lookup. Sessions
@@ -55,7 +56,7 @@ test.describe('Search by ID (memory / project / collection)', () => {
           data: {
             ...mem,
             content: `Content for ${mem.title}`,
-            ...(index === 0 ? { metadata: { 'external-source-url': externalUrl } } : {}),
+            ...(index === 0 ? { metadata: { 'external-source-url': storedExternalUrl } } : {}),
           },
         })
       )

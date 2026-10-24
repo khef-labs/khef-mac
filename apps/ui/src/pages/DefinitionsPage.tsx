@@ -1,9 +1,11 @@
 import { useState, useEffect, useCallback, useMemo } from 'preact/hooks'
 import { useLocation } from 'wouter-preact'
-import { Plus, Shield, Trash2, Play, Search, EyeOff } from 'lucide-preact'
+import { Plus, Shield, Trash2, Play, Search, EyeOff, Star, X } from 'lucide-preact'
+import clsx from 'clsx'
 import {
   listJobDefinitions,
   deleteJobDefinition,
+  updateJobDefinition,
   getJobDefinition,
   createKdagJob,
   runKdagJob,
@@ -233,10 +235,18 @@ export function DefinitionsPage() {
   }, [sortedDefs, searchQuery])
 
   const totalFiltered = filteredDefs.length
-  const pagedDefs = useMemo(() => {
+  const favoriteDefs = useMemo(
+    () => filteredDefs.filter(def => def.is_favorite),
+    [filteredDefs],
+  )
+  const otherDefs = useMemo(
+    () => filteredDefs.filter(def => !def.is_favorite),
+    [filteredDefs],
+  )
+  const pagedOtherDefs = useMemo(() => {
     const start = page * PAGE_SIZE
-    return filteredDefs.slice(start, start + PAGE_SIZE)
-  }, [filteredDefs, page])
+    return otherDefs.slice(start, start + PAGE_SIZE)
+  }, [otherDefs, page])
 
   const fetchDefinitions = useCallback(async () => {
     try {
@@ -264,21 +274,38 @@ export function DefinitionsPage() {
 
   // Keyboard pagination: left/right arrow keys
   useEffect(() => {
-    if (totalFiltered <= PAGE_SIZE) return
+    if (otherDefs.length <= PAGE_SIZE) return
     const handleKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
       if (e.key === 'ArrowLeft' && page > 0) {
         e.preventDefault()
         setPage(p => p - 1)
-      } else if (e.key === 'ArrowRight' && (page + 1) * PAGE_SIZE < totalFiltered) {
+      } else if (e.key === 'ArrowRight' && (page + 1) * PAGE_SIZE < otherDefs.length) {
         e.preventDefault()
         setPage(p => p + 1)
       }
     }
     document.addEventListener('keydown', handleKeyDown)
     return () => document.removeEventListener('keydown', handleKeyDown)
-  }, [page, totalFiltered])
+  }, [page, otherDefs.length])
+
+  const toggleFavorite = useCallback(async (def: JobDefinitionSummary) => {
+    const nextFavorite = !def.is_favorite
+    const previous = allDefinitions
+
+    setAllDefinitions(prev => prev.map(item =>
+      item.key === def.key ? { ...item, is_favorite: nextFavorite } : item
+    ))
+    setPage(0)
+
+    try {
+      await updateJobDefinition(def.key, { is_favorite: nextFavorite })
+    } catch {
+      setAllDefinitions(previous)
+      setError('Failed to update favorite')
+    }
+  }, [allDefinitions])
 
   const handleDelete = useCallback(async () => {
     if (!deleteTarget) return
@@ -317,6 +344,76 @@ export function DefinitionsPage() {
     setLocation(`/kdag/jobs/${jobId}`)
   }, [setLocation, showToast])
 
+  const renderDefinitionCard = (def: JobDefinitionSummary) => (
+    <div
+      key={def.key}
+      class={styles.card}
+      data-testid="definition-card"
+      data-definition-key={def.key}
+      onClick={() => setLocation(`/kdag/definitions/${def.key}`)}
+    >
+      <button
+        type="button"
+        class={clsx(styles.favoriteButton, def.is_favorite && styles.favoriteButtonActive)}
+        aria-label={def.is_favorite ? `Unfavorite definition ${def.name}` : `Favorite definition ${def.name}`}
+        aria-pressed={def.is_favorite}
+        onClick={(event) => {
+          event.stopPropagation()
+          toggleFavorite(def)
+        }}
+      >
+        <Star size={14} fill={def.is_favorite ? 'currentColor' : 'none'} />
+      </button>
+      <div class={styles.cardHeader}>
+        <div class={styles.cardTitle}>
+          {def.name}
+          {def.is_system && (
+            <span class={styles.systemBadge} title="System definition">
+              <Shield size={10} /> System
+            </span>
+          )}
+        </div>
+        <span class={styles.cardKey}>{def.key}</span>
+      </div>
+
+      {def.description && (
+        <p class={styles.cardDesc}>{def.description}</p>
+      )}
+
+      <div class={styles.cardMeta}>
+        <span class={styles.cardStat}>{def.step_count} step{def.step_count !== 1 ? 's' : ''}</span>
+        <span class={styles.cardStat}>{def.job_count} job{def.job_count !== 1 ? 's' : ''}</span>
+        <span class={styles.cardTime}>{formatRelativeTime(def.updated_at)}</span>
+      </div>
+
+      <div class={styles.cardActions} onClick={(e) => e.stopPropagation()}>
+        <button
+          class={styles.runBtn}
+          title="Run this definition"
+          onClick={() => setRunTarget(def)}
+        >
+          <Play size={12} /> Run
+        </button>
+        <button
+          class={styles.hideBtn}
+          title="Hide from this page (toggle in Settings → Definitions)"
+          onClick={() => handleHide(def)}
+        >
+          <EyeOff size={12} />
+        </button>
+        {!def.is_system && (
+          <button
+            class={styles.deleteBtn}
+            title="Delete"
+            onClick={() => setDeleteTarget(def)}
+          >
+            <Trash2 size={12} />
+          </button>
+        )}
+      </div>
+    </div>
+  )
+
   return (
     <div class={styles.page}>
       <PageHeader
@@ -341,6 +438,16 @@ export function DefinitionsPage() {
               value={searchQuery}
               onInput={(e) => setSearchQuery((e.target as HTMLInputElement).value)}
             />
+            {searchQuery && (
+              <button
+                type="button"
+                class={styles.searchClear}
+                aria-label="Clear definition filter"
+                onClick={() => setSearchQuery('')}
+              >
+                <X size={14} />
+              </button>
+            )}
           </div>
           <select
             class={styles.sortSelect}
@@ -366,75 +473,39 @@ export function DefinitionsPage() {
 
       {error && <div class={styles.error}>{error}</div>}
 
-      {loaded && pagedDefs.length === 0 ? (
+      {loaded && totalFiltered === 0 ? (
         <div class={styles.empty}>
           {searchQuery ? `No definitions matching "${searchQuery}"` : 'No definitions found.'}
         </div>
       ) : (
-        <div class={styles.grid}>
-          {pagedDefs.map(def => (
-            <div
-              key={def.key}
-              class={styles.card}
-              onClick={() => setLocation(`/kdag/definitions/${def.key}`)}
-            >
-              <div class={styles.cardHeader}>
-                <div class={styles.cardTitle}>
-                  {def.name}
-                  {def.is_system && (
-                    <span class={styles.systemBadge} title="System definition">
-                      <Shield size={10} /> System
-                    </span>
-                  )}
-                </div>
-                <span class={styles.cardKey}>{def.key}</span>
+        <div class={styles.definitionSections}>
+          {favoriteDefs.length > 0 && (
+            <section class={styles.definitionSection} data-testid="favorite-definitions-section">
+              <div class={styles.sectionHeader}>
+                <h2 class={styles.sectionTitle}>Favorites</h2>
+                <span class={styles.sectionCount}>{favoriteDefs.length}</span>
               </div>
+              <div class={styles.grid}>{favoriteDefs.map(renderDefinitionCard)}</div>
+            </section>
+          )}
 
-              {def.description && (
-                <p class={styles.cardDesc}>{def.description}</p>
-              )}
-
-              <div class={styles.cardMeta}>
-                <span class={styles.cardStat}>{def.step_count} step{def.step_count !== 1 ? 's' : ''}</span>
-                <span class={styles.cardStat}>{def.job_count} job{def.job_count !== 1 ? 's' : ''}</span>
-                <span class={styles.cardTime}>{formatRelativeTime(def.updated_at)}</span>
+          {otherDefs.length > 0 && (
+            <section class={styles.definitionSection} data-testid="other-definitions-section">
+              <div class={styles.sectionHeader}>
+                <h2 class={styles.sectionTitle}>Other Definitions</h2>
+                <span class={styles.sectionCount}>{otherDefs.length}</span>
               </div>
-
-              <div class={styles.cardActions} onClick={(e) => e.stopPropagation()}>
-                <button
-                  class={styles.runBtn}
-                  title="Run this definition"
-                  onClick={() => setRunTarget(def)}
-                >
-                  <Play size={12} /> Run
-                </button>
-                <button
-                  class={styles.hideBtn}
-                  title="Hide from this page (toggle in Settings → Definitions)"
-                  onClick={() => handleHide(def)}
-                >
-                  <EyeOff size={12} />
-                </button>
-                {!def.is_system && (
-                  <button
-                    class={styles.deleteBtn}
-                    title="Delete"
-                    onClick={() => setDeleteTarget(def)}
-                  >
-                    <Trash2 size={12} />
-                  </button>
-                )}
-              </div>
-            </div>
-          ))}
+              <div class={styles.grid}>{pagedOtherDefs.map(renderDefinitionCard)}</div>
+            </section>
+          )}
         </div>
       )}
 
-      {totalFiltered > PAGE_SIZE && (
+      {otherDefs.length > PAGE_SIZE && (
         <div class={styles.pagination}>
           <span>
-            Showing {page * PAGE_SIZE + 1}–{Math.min((page + 1) * PAGE_SIZE, totalFiltered)} of{' '}
-            {totalFiltered}
+            Showing {page * PAGE_SIZE + 1}–{Math.min((page + 1) * PAGE_SIZE, otherDefs.length)} of{' '}
+            {otherDefs.length} other definitions
           </span>
           <div class={styles.paginationButtons}>
             <button
@@ -446,7 +517,7 @@ export function DefinitionsPage() {
             </button>
             <button
               class={styles.paginationBtn}
-              disabled={(page + 1) * PAGE_SIZE >= totalFiltered}
+              disabled={(page + 1) * PAGE_SIZE >= otherDefs.length}
               onClick={() => setPage(p => p + 1)}
             >
               Next

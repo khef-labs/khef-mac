@@ -1,3 +1,4 @@
+import Combine
 import KhefVoiceCore
 import SwiftUI
 
@@ -99,6 +100,9 @@ struct VoicePanelView: View {
         .padding(.top, 8)
         .padding(.trailing, 8)
         .frame(height: 24)
+        // This strip and the "TO" row below it are the window's grab area,
+        // handled by `FocusableBorderlessWindow.sendEvent`; a change to either
+        // height must be matched in its `dragAreaHeight`.
     }
 
     /// Tinted with the current state, so the panel reads at a glance from
@@ -262,6 +266,20 @@ private struct SessionPicker: View {
                 TextField("Filter sessions\u{2026}", text: $viewModel.sessionSearch)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12))
+                    // Escape clears the filter, matching the Clear button.
+                    .onExitCommand { viewModel.sessionSearch = "" }
+                if !viewModel.sessionSearch.isEmpty {
+                    Button { viewModel.sessionSearch = "" } label: {
+                        Text("Clear")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Theme.Palette.textTertiary)
+                            .padding(.horizontal, 6)
+                            .frame(height: 20)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Clear the session filter (Esc)")
+                }
             }
             .padding(.horizontal, 8)
             .frame(height: 28)
@@ -296,6 +314,8 @@ private struct SessionPicker: View {
                     }
                 }
             }
+            // Same as the reply list: no permanent scroller track with a mouse.
+            .scrollIndicators(.never)
             // The MINIMUM is load-bearing. `ReplyHistoryList` below takes
             // flexible space, so without a floor this ScrollView collapses to
             // zero and the picker renders empty — every session hidden behind a

@@ -502,7 +502,10 @@ final class VoicePanelViewModel: ObservableObject {
         state = .recording
         statusMessage = "Recording\u{2026}"
 
-        Task {
+        // The Task holds `self` strongly (as it always did); saying so makes
+        // that explicit next to the callbacks' `[weak self]`, which the
+        // compiler otherwise flags as conflicting ownership.
+        Task { [self] in
             do {
                 try await speechClient.startRecording { [weak self] fullText in
                     guard let self else { return }

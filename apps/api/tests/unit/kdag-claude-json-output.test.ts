@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { parseClaudeJsonOutput } from '../../src/services/kdag-executor';
+import { describeClaudeProcessFailure, parseClaudeJsonOutput } from '../../src/services/kdag-executor';
 
 /**
  * defect-kdag-effective-model-not-persisted: `claude -p --output-format json`
@@ -26,7 +26,10 @@ describe('parseClaudeJsonOutput', () => {
         modelUsage: { 'claude-fable-5[1m]': { outputTokens: 512, costUSD: 0.1 } },
       })
     );
-    expect(out).toEqual({ text: 'the summary text', model: 'claude-fable-5[1m]', isError: false });
+    expect(out).toEqual({
+      text: 'the summary text', model: 'claude-fable-5[1m]', isError: false,
+      usage: [{ model: 'claude-fable-5[1m]', input_tokens: 0, output_tokens: 512, cache_creation_tokens: 0, cache_read_tokens: 0 }],
+    });
   });
 
   it('handles a result record with no modelUsage', () => {
@@ -46,6 +49,25 @@ describe('parseClaudeJsonOutput', () => {
       })
     );
     expect(out!.model).toBe('claude-fable-5[1m]');
+    expect(out!.usage).toEqual([
+      { model: 'claude-haiku-4-5', input_tokens: 0, output_tokens: 12, cache_creation_tokens: 0, cache_read_tokens: 0 },
+      { model: 'claude-fable-5[1m]', input_tokens: 0, output_tokens: 900, cache_creation_tokens: 0, cache_read_tokens: 0 },
+    ]);
+  });
+
+  it('extracts per-model cache usage without double counting top-level usage', () => {
+    const out = parseClaudeJsonOutput(envelope({
+      is_error: false, result: 'done',
+      usage: { cache_read_input_tokens: 90, cache_creation_input_tokens: 10 },
+      modelUsage: {
+        'claude-sonnet-4-6': {
+          inputTokens: 5, outputTokens: 20, cacheReadInputTokens: 90, cacheCreationInputTokens: 10,
+        },
+      },
+    }));
+    expect(out?.usage).toEqual([
+      { model: 'claude-sonnet-4-6', input_tokens: 5, output_tokens: 20, cache_creation_tokens: 10, cache_read_tokens: 90 },
+    ]);
   });
 
   it('reports an error result without throwing', () => {
@@ -78,5 +100,24 @@ describe('parseClaudeJsonOutput', () => {
     expect(parseClaudeJsonOutput(JSON.stringify([{ type: 'system' }]))).toBeNull();
     expect(parseClaudeJsonOutput(JSON.stringify({ type: 'result' }))).toBeNull();
     expect(parseClaudeJsonOutput(JSON.stringify(['a', 42]))).toBeNull();
+  });
+});
+
+describe('Claude process failure details', () => {
+  it('surfaces the login action from a failed JSON result with empty stderr', () => {
+    const parsed = parseClaudeJsonOutput(envelope({
+      is_error: true,
+      result: 'Not logged in · Please run /login',
+      terminal_reason: 'api_error',
+    }));
+    expect(describeClaudeProcessFailure(1, '', parsed)).toBe(
+      'Claude Code is not logged in. Run `claude auth login` in a terminal, then retry this job.'
+    );
+  });
+
+  it('keeps other structured errors and falls back to stderr', () => {
+    const parsed = parseClaudeJsonOutput(envelope({ is_error: true, result: 'Rate limit exceeded' }));
+    expect(describeClaudeProcessFailure(1, '', parsed)).toBe('Rate limit exceeded');
+    expect(describeClaudeProcessFailure(1, 'Unable to connect', null)).toBe('Unable to connect');
   });
 });

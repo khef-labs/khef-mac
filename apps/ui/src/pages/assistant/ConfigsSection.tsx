@@ -45,6 +45,12 @@ function levelName(scope: ConfigScope, type: ConfigType): string {
   return `${SCOPE_LABELS[scope]} ${TYPE_LABELS[type]}`
 }
 
+function isSharedAgentContext(config: AssistantConfig): boolean {
+  if (config.type === 'glossary') return true
+  if (config.is_import && (config.type === 'rules' || config.type === 'knowledge')) return true
+  return Boolean(config.is_import && /\/(rules|knowledge)\/_index\.md$/.test(config.path))
+}
+
 export function ConfigsSection({ handle }: Props) {
   const [configs, setConfigs] = useState<AssistantConfig[]>([])
   const [isLoading, setIsLoading] = useState(true)
@@ -82,9 +88,10 @@ export function ConfigsSection({ handle }: Props) {
   // Order: each parent followed immediately by its imports, so visually-adjacent
   // grid cells preserve the parent/child relationship.
   const orderedConfigs = useMemo(() => {
-    const parents = configs.filter((c) => !c.is_import)
+    const visibleConfigs = configs.filter((config) => !isSharedAgentContext(config))
+    const parents = visibleConfigs.filter((c) => !c.is_import)
     const childrenByParent = new Map<string, AssistantConfig[]>()
-    for (const c of configs) {
+    for (const c of visibleConfigs) {
       if (c.is_import && c.parent_config_id) {
         const list = childrenByParent.get(c.parent_config_id) || []
         list.push(c)
@@ -101,7 +108,7 @@ export function ConfigsSection({ handle }: Props) {
       }
     }
     // Append any orphaned imports (parent_config_id missing from list)
-    for (const c of configs) {
+    for (const c of visibleConfigs) {
       if (c.is_import && !ordered.some((o) => o.config.id === c.id)) {
         ordered.push({ config: c })
       }
@@ -142,7 +149,7 @@ export function ConfigsSection({ handle }: Props) {
         <span />
       </div>
 
-      {configs.length === 0 ? (
+      {orderedConfigs.length === 0 ? (
         <div class={styles.empty}>No configurations available.</div>
       ) : filteredConfigs.length === 0 ? (
         <div class={styles.empty}>No configs match the filter.</div>

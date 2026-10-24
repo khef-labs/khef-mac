@@ -564,7 +564,7 @@ async function resolveBackupPath(
 export async function readSessionByFilePath(
   filePath: string,
   sessionId: string,
-  options?: { limit?: number; offset?: number; tail?: number; source?: 'original' | 'backup' }
+  options?: { limit?: number; offset?: number; tail?: number; q?: string; source?: 'original' | 'backup' }
 ): Promise<{
   session: {
     id: string;
@@ -586,7 +586,7 @@ export async function readSessionByFilePath(
   // no need for a first call to learn the count before requesting an offset.
   // A bounded ring buffer holds at most `tail` entries; older ones are
   // evicted as newer ones arrive, so by EOF it holds exactly the tail.
-  if (options?.tail !== undefined) {
+  if (options?.tail !== undefined && !options?.q?.trim()) {
     const tail = Math.max(0, options.tail);
     const ring: SessionEntry[] = [];
     let lineIndex = 0;
@@ -628,18 +628,33 @@ export async function readSessionByFilePath(
 
   const limit = options?.limit ?? 100;
   const offset = options?.offset ?? 0;
+  const searchTerms = options?.q
+    ?.trim()
+    .toLocaleLowerCase()
+    .split(/\s+/)
+    .filter(Boolean) ?? [];
 
-  // Read and parse all lines (needed for accurate count and pagination)
+  // Read and parse all lines (needed for accurate count and pagination). When
+  // q is present, paginate matching entries rather than physical JSONL lines.
+  // JSON serialization deliberately searches the whole raw record so tool
+  // inputs and tool-result payloads are findable alongside prose messages.
   const entries: SessionEntry[] = [];
 
   let lineIndex = 0;
+  let matchIndex = 0;
   for await (const line of rl) {
     if (!line.trim()) continue;
     try {
       const entry = JSON.parse(line) as SessionEntry;
-      if (lineIndex >= offset && lineIndex < offset + limit) {
+      const matches = searchTerms.length === 0
+        || (() => {
+          const haystack = JSON.stringify(entry).toLocaleLowerCase();
+          return searchTerms.every(term => haystack.includes(term));
+        })();
+      if (matches && matchIndex >= offset && matchIndex < offset + limit) {
         entries.push(entry);
       }
+      if (matches) matchIndex++;
       lineIndex++;
     } catch {
       // Skip unparseable lines
@@ -647,13 +662,13 @@ export async function readSessionByFilePath(
     }
   }
 
-  const totalCount = lineIndex;
+  const totalCount = searchTerms.length > 0 ? matchIndex : lineIndex;
 
   return {
     session: {
       id: sessionId,
       size: stat.size,
-      entry_count: totalCount,
+      entry_count: lineIndex,
       entries,
       source: options?.source ?? 'original',
       file_path: filePath,
@@ -675,7 +690,7 @@ export async function readSession(
   handle: string,
   projectDir: string,
   sessionId: string,
-  options?: { limit?: number; offset?: number; tail?: number; overrideBasePath?: string }
+  options?: { limit?: number; offset?: number; tail?: number; q?: string; overrideBasePath?: string }
 ): Promise<{
   session: {
     id: string;
@@ -711,6 +726,7 @@ export async function readSession(
     limit: options?.limit,
     offset: options?.offset,
     tail: options?.tail,
+    q: options?.q,
     source,
   });
 }

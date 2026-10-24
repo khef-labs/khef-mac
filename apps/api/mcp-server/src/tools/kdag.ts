@@ -3,7 +3,11 @@ import type { KhefClient } from "../clients/khef-client.js";
 import type { DbClient } from "../clients/db-client.js";
 import type { ToolResult } from "../types.js";
 import { formatJobDefinitions, formatJobDefinition, formatJobList, formatJob, formatStep, formatDefinitionSnapshots, formatDefinitionSnapshot, formatInputTypes } from "../formatters/kdag.js";
-import { resolveCurrentSession } from "../lib/current-session.js";
+import {
+  callerSessionIdProperty,
+  getCallerSessionId,
+  resolveCurrentSession,
+} from "../lib/current-session.js";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -23,6 +27,7 @@ async function resolveSessionIdArg(
   raw: unknown,
   client: KhefClient,
   argName: string,
+  callerSessionId?: string,
 ): Promise<string | null | undefined> {
   if (raw === undefined || raw === null) return undefined;
   if (typeof raw !== 'string') return undefined;
@@ -30,7 +35,7 @@ async function resolveSessionIdArg(
   if (!s) return undefined;
   if (s === 'me') {
     try {
-      const { session } = await resolveCurrentSession(client);
+      const { session } = await resolveCurrentSession(client, callerSessionId);
       const sessionId = session?.id ?? null;
       if (!sessionId) {
         console.warn(`[create_kdag_job/run_kdag_job] ${argName}="me" resolved a session with no id field`);
@@ -48,8 +53,8 @@ async function resolveSessionIdArg(
   return s;
 }
 
-async function resolveNotifySessionIdArg(raw: unknown, client: KhefClient) {
-  return resolveSessionIdArg(raw, client, 'notify_session_id');
+async function resolveNotifySessionIdArg(raw: unknown, client: KhefClient, callerSessionId?: string) {
+  return resolveSessionIdArg(raw, client, 'notify_session_id', callerSessionId);
 }
 
 /** Render a POST /api/kdag/job/plan response as readable text. */
@@ -79,6 +84,14 @@ function formatJobPlan(plan: any): string {
       : `Map-reduce (${m.step_key}): transcript exceeds the ${m.threshold.toLocaleString()}-char threshold — ${m.batch_count} map batches of up to ${m.chunk_size.toLocaleString()} chars, then 1 synthesis call`);
   } else {
     lines.push('Batches: n/a (definition has no map_reduce step)');
+  }
+  if (Array.isArray(plan.size_gated_steps)) {
+    for (const s of plan.size_gated_steps) {
+      const passthrough = s.passthrough_step ? ` — output of '${s.passthrough_step}' passes through unchanged` : '';
+      lines.push(s.would_skip
+        ? `Size-gated step (${s.step_key}): SKIPPED — job inputs alone are ${s.known_input_chars.toLocaleString()} chars, over the ${s.max_input_chars.toLocaleString()}-char cap${passthrough}`
+        : `Size-gated step (${s.step_key}): runs as 1 extra LLM call if input stays under ${s.max_input_chars.toLocaleString()} chars (job inputs contribute ${s.known_input_chars.toLocaleString()}; prior step output is added at run time)`);
+    }
   }
   if (Array.isArray(plan.inputs) && plan.inputs.length) {
     lines.push('', 'Inputs:');
@@ -354,6 +367,7 @@ export const tools: Tool[] = [
         type: "boolean",
         description: "When true, validate the request and report what the job WOULD process — session chunks included, transcript size, map_reduce batch count, LLM call count — without creating a job. Use before a session_summary run to confirm the size; a 'full' on a long session can fan out to 100+ batches. Same 400/409 errors as a real create.",
       },
+      caller_session_id: callerSessionIdProperty,
     },
     required: [],
   },
@@ -402,6 +416,7 @@ export const tools: Tool[] = [
         type: "boolean",
         description: "When set, (re)set whether this job posts a server-side native OS banner on completion/failure before running.",
       },
+      caller_session_id: callerSessionIdProperty,
     },
     required: ["job_id"],
   },
@@ -741,10 +756,11 @@ export async function handleTool(
       if (!definitionKey && !jobType) {
         throw new Error("create_kdag_job requires definition_key, or job_type: 'session_summary' with session_id");
       }
-      const notifySessionId = await resolveNotifySessionIdArg(args.notify_session_id, client);
+      const callerSessionId = getCallerSessionId(args);
+      const notifySessionId = await resolveNotifySessionIdArg(args.notify_session_id, client, callerSessionId);
       let sessionId: string | undefined;
       if (jobType === 'session_summary') {
-        const resolved = await resolveSessionIdArg(args.session_id, client, 'session_id');
+        const resolved = await resolveSessionIdArg(args.session_id, client, 'session_id', callerSessionId);
         if (!resolved) {
           throw new Error("create_kdag_job with job_type 'session_summary' requires session_id ('me' or a literal session id); 'me' could not be resolved to the calling session");
         }
@@ -775,7 +791,11 @@ export async function handleTool(
     }
 
     case "run_kdag_job": {
-      const notifySessionId = await resolveNotifySessionIdArg(args.notify_session_id, client);
+      const notifySessionId = await resolveNotifySessionIdArg(
+        args.notify_session_id,
+        client,
+        getCallerSessionId(args),
+      );
       const result = await client.runKdagJob(
         args.job_id as string,
         {

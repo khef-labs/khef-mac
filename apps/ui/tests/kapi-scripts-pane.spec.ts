@@ -12,6 +12,11 @@ test.describe.configure({ mode: 'serial' })
  */
 
 test.describe('kapi scripts pane', () => {
+  test.skip(
+    !process.env.KHEF_USE_TEST_ENV,
+    'Creates KAPI fixtures — requires the isolated test environment'
+  )
+
   let apiBase = ''
   let collectionId = ''
   const stamp = Date.now()
@@ -59,7 +64,8 @@ test.describe('kapi scripts pane', () => {
 
   test.afterAll(async ({ request }) => {
     if (collectionId) {
-      await request.delete(`${apiBase}/kapi/collections/${collectionId}`)
+      const response = await request.delete(`${apiBase}/kapi/collections/${collectionId}`)
+      expect(response.ok(), `Failed to delete KAPI test collection ${collectionId}`).toBeTruthy()
     }
   })
 

@@ -90,6 +90,7 @@ flowchart TD
 ```
 
 - Use `flowchart` (not `graph`) for type declaration
+- Write edge labels as `-->|label|` without padding spaces or unnecessary quotes; Kroki rejects `-->| "label" |`
 - Reserved node IDs that need wrapping: `graph`, `subgraph`, `end`, `style`, `class`, `click`, `linkStyle`, `classDef`
 - Fix: `endNode[end]` instead of bare `end`
 

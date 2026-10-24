@@ -6,6 +6,10 @@ import type { KdagBackend } from '../types'
 let cachedBackends: KdagBackend[] | null = null
 let fetchPromise: Promise<KdagBackend[]> | null = null
 
+export function invalidateKdagBackendsCache() {
+  cachedBackends = null
+}
+
 export function useKdagBackends() {
   const [backends, setBackends] = useState<KdagBackend[]>(cachedBackends || [])
   const [isLoading, setIsLoading] = useState(!cachedBackends)

@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { resolveCodeStepRuntime } from '../../src/services/kdag-executor';
+import { fileURLToPath } from 'node:url';
+import { resolveCodeStepRuntime, runCode } from '../../src/services/kdag-executor';
 
 describe('resolveCodeStepRuntime', () => {
   it('uses tsx for TypeScript code steps', () => {
@@ -33,5 +34,18 @@ describe('resolveCodeStepRuntime', () => {
       command: 'python3',
       args: ['scripts/transform.PY'],
     });
+  });
+});
+
+describe('runCode', () => {
+  it('passes the owning job ID as metadata without changing stdin', async () => {
+    const scriptPath = fileURLToPath(new URL('../fixtures/kdag-code-step-metadata.js', import.meta.url));
+    const jobId = '01a13ce6-eeee-7241-a27d-153d90a2c6d1';
+    const input = '{"content":"raw input"}';
+
+    const result = await runCode({ scriptPath, input, jobId });
+
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ job_id: jobId, input });
   });
 });

@@ -282,7 +282,6 @@ The Fastify 5.x upgrade also required bumping `@fastify/cors` (8.5.0 → 10.1.0)
 | @fastify/cors 10.1.0 | CORS middleware | Upgraded for Fastify 5 compatibility |
 | @fastify/multipart 9.4.0 | File uploads | Upgraded for Fastify 5 compatibility |
 | pg 8.12.0 | PostgreSQL client | Mature, well-maintained |
-| zod 3.23.8 | Schema validation | Used for input validation |
 | playwright 1.58.0 | Diagram rendering | Chromium sandboxed |
 
 ### Frontend (khef-ui)

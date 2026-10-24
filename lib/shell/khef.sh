@@ -16,7 +16,7 @@
 #
 # Assistant-specific helpers live next to this file:
 #   claude.sh  — `clauderesume` / `cr`     (Claude Code session picker)
-#   codex.sh   — `codexresume`  / `cdr`    (Codex session picker)
+#   codex.sh   — `codexresume` / `cdr`, `codeks500`, `codeks1m`
 #   codeks.sh  — Codex launch wrapper      (NOT sourced — invoked as a binary)
 #
 # Use `kfr` after editing any of these to pick up changes without restarting

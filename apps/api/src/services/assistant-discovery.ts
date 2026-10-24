@@ -277,9 +277,46 @@ export async function importDiscoveredConfigs(
  */
 export async function discoverAndImportGlobalConfigs(
   assistantHandle: string
-): Promise<{ imported: number; updated: number; unchanged: number }> {
+): Promise<{ imported: number; updated: number; unchanged: number; removed: number }> {
   const discovered = await discoverConfigs(assistantHandle, { scope: 'global' });
-  return importDiscoveredConfigs(assistantHandle, discovered);
+  const imported = await importDiscoveredConfigs(assistantHandle, discovered);
+  const removed = await pruneMissingGlobalConfigs(assistantHandle);
+  return { ...imported, removed };
+}
+
+/**
+ * Remove global config records whose disk files no longer exist. Global
+ * configs are disk-backed; retaining a database row after a move or migration
+ * makes obsolete files reappear indefinitely in the assistant UI.
+ */
+export async function pruneMissingGlobalConfigs(assistantHandle: string): Promise<number> {
+  const configs = await query<{ id: string; path: string }>(
+    `SELECT c.id, c.path
+     FROM configs c
+     JOIN assistant_configs ac ON ac.config_id = c.id
+     JOIN assistants a ON a.id = ac.assistant_id
+     WHERE a.handle = $1 AND c.scope = 'global'
+     ORDER BY c.is_import DESC`,
+    [assistantHandle],
+  );
+
+  let removed = 0;
+  for (const config of configs) {
+    if (fs.existsSync(config.path)) continue;
+
+    await query('DELETE FROM assistant_configs WHERE config_id = $1', [config.id]);
+    const deleted = await query<{ id: string }>(
+      `DELETE FROM configs c
+       WHERE c.id = $1
+         AND NOT EXISTS (SELECT 1 FROM assistant_configs ac WHERE ac.config_id = c.id)
+         AND NOT EXISTS (SELECT 1 FROM project_assistant_configs pac WHERE pac.config_id = c.id)
+       RETURNING c.id`,
+      [config.id],
+    );
+    removed += deleted.length;
+  }
+
+  return removed;
 }
 
 /**

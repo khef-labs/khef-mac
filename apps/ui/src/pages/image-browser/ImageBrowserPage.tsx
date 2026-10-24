@@ -1,10 +1,13 @@
 import { useEffect, useMemo, useRef, useState, useCallback } from 'preact/hooks'
 import {
   fsReveal,
+  getProjects,
   getImageBrowserMetadata,
   imageBrowserFileUrl,
+  imageBrowserThumbnailUrl,
   listImageBrowserImages,
   saveImageAsMemory,
+  shrinkImageBrowserImage,
   type ListedImage,
   type ImageMetadata,
 } from '../../lib/api'
@@ -12,9 +15,11 @@ import { fsDelete } from '../../lib/api'
 import { loadStore, saveStore } from '../../lib/store'
 import { LoadingMessage, useToast } from '../../components/ui'
 import { FolderPicker } from '../../components/folder-picker/FolderPicker'
-import { Star, ChevronLeft, ChevronRight, FolderOpen, FolderTree, Copy, Trash2, ImagePlus, FolderInput, Clock, X, ZoomIn, ZoomOut, Maximize } from 'lucide-preact'
+import { ImageFolderDrawer } from './ImageFolderDrawer'
+import { Star, ChevronLeft, ChevronRight, ChevronDown, FolderOpen, Copy, Trash2, ImagePlus, FolderInput, ZoomIn, ZoomOut, Maximize, ArrowUp, Shrink, Info, MoreHorizontal, Download, Keyboard } from 'lucide-preact'
 import clsx from 'clsx'
 import styles from './ImageBrowserPage.module.css'
+import type { Project } from '../../types'
 
 function basename(p: string): string {
   return p.split('/').filter(Boolean).pop() || p
@@ -34,29 +39,72 @@ function formatBytes(n: number): string {
 
 function formatDate(iso: string): string {
   try {
-    return new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+    const date = new Date(iso)
+    return Number.isNaN(date.getTime()) ? iso : date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
   } catch {
     return iso
   }
 }
 
+type ImageSortMode = 'newest' | 'oldest' | 'name-asc' | 'name-desc' | 'size-desc' | 'size-asc'
+const INITIAL_ZOOM = 0.5
+
+const imageNameCollator = new Intl.Collator(undefined, {
+  sensitivity: 'base',
+  numeric: true,
+})
+
+export function sortImages(images: ListedImage[], mode: ImageSortMode): ListedImage[] {
+  return [...images].sort((left, right) => {
+    let result = 0
+    switch (mode) {
+      case 'newest':
+        result = right.modified.localeCompare(left.modified)
+        break
+      case 'oldest':
+        result = left.modified.localeCompare(right.modified)
+        break
+      case 'name-asc':
+        result = imageNameCollator.compare(left.name, right.name)
+        break
+      case 'name-desc':
+        result = imageNameCollator.compare(right.name, left.name)
+        break
+      case 'size-desc':
+        result = right.size - left.size
+        break
+      case 'size-asc':
+        result = left.size - right.size
+        break
+    }
+    return result || imageNameCollator.compare(left.name, right.name) || left.path.localeCompare(right.path)
+  })
+}
+
 export function ImageBrowserPage() {
   const initial = useMemo(() => loadStore().imageBrowser, [])
   const [loadedPath, setLoadedPath] = useState(initial.currentPath)
-  const [recursive, setRecursive] = useState(initial.recursive)
+  const [sortMode, setSortMode] = useState<ImageSortMode>(initial.sortMode)
   const [view, setView] = useState<'grid' | 'single'>(initial.view)
   const [metaOpen, setMetaOpen] = useState(initial.metaOpen)
   const [folderFavorites, setFolderFavorites] = useState<string[]>(initial.folderFavorites)
   const [folderRecents, setFolderRecents] = useState<string[]>(initial.folderRecents)
   const [imageFavorites, setImageFavorites] = useState(new Set(initial.imageFavorites))
-  const [saveProject] = useState(initial.saveProject)
-  const [sidebarWidth, setSidebarWidth] = useState(initial.sidebarWidth)
-  const [favoritesHeight, setFavoritesHeight] = useState(initial.favoritesHeight)
-  const [dragging, setDragging] = useState(false)
-  const [draggingRow, setDraggingRow] = useState(false)
-  const sidebarRef = useRef<HTMLElement | null>(null)
-
+  const [saveProject, setSaveProject] = useState(initial.saveProject)
+  const [saveProjects, setSaveProjects] = useState<Project[]>([])
+  const [saveDialogOpen, setSaveDialogOpen] = useState(false)
+  const [saveImage, setSaveImage] = useState<ListedImage | null>(null)
+  const [saveTitle, setSaveTitle] = useState('')
+  const [savedMemory, setSavedMemory] = useState<{ id: string; title: string; project: string } | null>(null)
   const [pickerOpen, setPickerOpen] = useState(false)
+  const [drawerOpen, setDrawerOpen] = useState(false)
+  const [treeRoot, setTreeRoot] = useState(initial.currentPath)
+  const [shrinkOpen, setShrinkOpen] = useState(false)
+  const [shrinkMode, setShrinkMode] = useState<'optimize' | '1600' | '1200'>('optimize')
+  const [shrinkDisposition, setShrinkDisposition] = useState<'copy' | 'replace'>('copy')
+  const [moreOpen, setMoreOpen] = useState(false)
+  const [shortcutsOpen, setShortcutsOpen] = useState(false)
+  const [imageVersion, setImageVersion] = useState(0)
   const [images, setImages] = useState<ListedImage[]>([])
   const [selectedIdx, setSelectedIdx] = useState(0)
   const [loading, setLoading] = useState(false)
@@ -65,13 +113,14 @@ export function ImageBrowserPage() {
   const [busy, setBusy] = useState(false)
 
   const filmstripRef = useRef<HTMLDivElement | null>(null)
+  const moreWrapRef = useRef<HTMLDivElement | null>(null)
   const { showToast } = useToast()
 
   // --- zoom & pan (single view, transient — resets per image) ---
   const ZOOM_MIN = 0.25
   const ZOOM_MAX = 8
   const ZOOM_STEP = 1.15
-  const [zoom, setZoom] = useState(1)
+  const [zoom, setZoom] = useState(INITIAL_ZOOM)
   const [pan, setPan] = useState({ x: 0, y: 0 })
   const [panning, setPanning] = useState(false)
   const canvasRef = useRef<HTMLDivElement | null>(null)
@@ -86,8 +135,11 @@ export function ImageBrowserPage() {
     setPan({ x: 0, y: 0 })
   }, [])
 
-  // Reset zoom/pan whenever the displayed image or the view mode changes
-  useEffect(() => { resetZoom() }, [current?.path, view, resetZoom])
+  // New images start smaller; Fit and the 0 shortcut still show the full fitted size.
+  useEffect(() => {
+    setZoom(INITIAL_ZOOM)
+    setPan({ x: 0, y: 0 })
+  }, [current?.path, view])
 
   // Zoom toward a focal point (canvas-relative px). Keeps the point under
   // the cursor anchored as the scale changes.
@@ -164,18 +216,31 @@ export function ImageBrowserPage() {
 
   // Persist preferences whenever they change
   useEffect(() => {
-    saveStore({ imageBrowser: { ...loadStore().imageBrowser, recursive, view, metaOpen } })
-  }, [recursive, view, metaOpen])
+    saveStore({ imageBrowser: { ...loadStore().imageBrowser, recursive: false, sortMode, view, metaOpen } })
+  }, [sortMode, view, metaOpen])
 
-  const loadDir = useCallback(async (dir: string) => {
+  const loadDir = useCallback(async (dir: string, focusPath?: string, setAsTreeRoot = false) => {
     if (!dir.trim()) return
     setLoading(true)
     setError(null)
     try {
-      const result = await listImageBrowserImages(dir, recursive)
-      setImages(result.images)
-      setSelectedIdx(0)
+      const result = await listImageBrowserImages(dir, false)
+      const sorted = sortImages(result.images, sortMode)
+      setImages(sorted)
+      setSelectedIdx(focusPath ? Math.max(0, sorted.findIndex((image) => image.path === focusPath)) : 0)
       setLoadedPath(result.root)
+      if (setAsTreeRoot) setTreeRoot(result.root)
+      setFolderRecents((previous) => {
+        const next = [result.root, ...previous.filter((path) => path !== dir && path !== result.root)].slice(0, 10)
+        saveStore({ imageBrowser: { ...loadStore().imageBrowser, folderRecents: next } })
+        return next
+      })
+      setFolderFavorites((previous) => {
+        if (dir === result.root || !previous.includes(dir)) return previous
+        const next = [...new Set(previous.map((path) => path === dir ? result.root : path))]
+        saveStore({ imageBrowser: { ...loadStore().imageBrowser, folderFavorites: next } })
+        return next
+      })
       saveStore({ imageBrowser: { ...loadStore().imageBrowser, currentPath: result.root } })
     } catch (err: any) {
       const status = err?.response?.status
@@ -185,19 +250,29 @@ export function ImageBrowserPage() {
     } finally {
       setLoading(false)
     }
-  }, [recursive])
+  }, [sortMode])
+
+  function handleSortModeChange(nextMode: ImageSortMode) {
+    const selectedPath = current?.path
+    setSortMode(nextMode)
+    saveStore({ imageBrowser: { ...loadStore().imageBrowser, sortMode: nextMode } })
+    setImages((previous) => {
+      const sorted = sortImages(previous, nextMode)
+      if (selectedPath) {
+        const nextIndex = sorted.findIndex((image) => image.path === selectedPath)
+        setSelectedIdx(nextIndex >= 0 ? nextIndex : 0)
+      } else {
+        setSelectedIdx(0)
+      }
+      return sorted
+    })
+  }
 
   // Hydrate on first mount
   useEffect(() => {
-    if (initial.currentPath) loadDir(initial.currentPath)
+    if (initial.currentPath) loadDir(initial.currentPath, undefined, true)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
-
-  // Re-list when recursive flips and a path is already loaded
-  useEffect(() => {
-    if (loadedPath) loadDir(loadedPath)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [recursive])
 
   // Fetch metadata when selection changes
   useEffect(() => {
@@ -212,7 +287,7 @@ export function ImageBrowserPage() {
   // Auto-scroll filmstrip to current
   useEffect(() => {
     if (view !== 'single') return
-    const el = filmstripRef.current?.querySelector('img.' + styles.current) as HTMLImageElement | null
+    const el = filmstripRef.current?.querySelector('.' + styles.current) as HTMLElement | null
     if (el) el.scrollIntoView({ block: 'nearest', inline: 'center', behavior: 'smooth' })
   }, [view, selectedIdx])
 
@@ -220,7 +295,7 @@ export function ImageBrowserPage() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLElement && ['INPUT', 'TEXTAREA'].includes(e.target.tagName)) return
-      if (pickerOpen) return
+      if (pickerOpen || drawerOpen || shrinkOpen || shortcutsOpen || saveDialogOpen) return
       if (!images.length) return
       const k = e.key.toLowerCase()
       if (e.key === 'ArrowLeft') { e.preventDefault(); setSelectedIdx((i) => (i - 1 + images.length) % images.length) }
@@ -229,6 +304,7 @@ export function ImageBrowserPage() {
       else if (k === 'm') setMetaOpen((v) => !v)
       else if (k === 'g') setView('grid')
       else if (k === 's') setView('single')
+      else if (k === '?') setShortcutsOpen(true)
       else if (view === 'single' && (e.key === '+' || e.key === '=')) { e.preventDefault(); zoomIn() }
       else if (view === 'single' && (e.key === '-' || e.key === '_')) { e.preventDefault(); zoomOut() }
       else if (view === 'single' && e.key === '0') { e.preventDefault(); resetZoom() }
@@ -236,7 +312,30 @@ export function ImageBrowserPage() {
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [images, selectedIdx, pickerOpen, view, zoomIn, zoomOut, resetZoom])
+  }, [images, selectedIdx, pickerOpen, drawerOpen, shrinkOpen, shortcutsOpen, saveDialogOpen, view, zoomIn, zoomOut, resetZoom])
+
+  useEffect(() => {
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      if (saveDialogOpen && !busy) setSaveDialogOpen(false)
+      else if (shrinkOpen && !busy) setShrinkOpen(false)
+      else if (shortcutsOpen) setShortcutsOpen(false)
+      else if (drawerOpen) setDrawerOpen(false)
+      else if (moreOpen) setMoreOpen(false)
+      else if (metaOpen) setMetaOpen(false)
+    }
+    window.addEventListener('keydown', onEscape)
+    return () => window.removeEventListener('keydown', onEscape)
+  }, [saveDialogOpen, shrinkOpen, shortcutsOpen, drawerOpen, moreOpen, metaOpen, busy])
+
+  useEffect(() => {
+    if (!moreOpen) return
+    const onOutsidePointerDown = (event: PointerEvent) => {
+      if (event.target instanceof Node && !moreWrapRef.current?.contains(event.target)) setMoreOpen(false)
+    }
+    document.addEventListener('pointerdown', onOutsidePointerDown)
+    return () => document.removeEventListener('pointerdown', onOutsidePointerDown)
+  }, [moreOpen])
 
   // --- favorites (per-image) ---
 
@@ -255,7 +354,8 @@ export function ImageBrowserPage() {
 
   function handleFolderSelected(path: string) {
     setPickerOpen(false)
-    loadDir(path)
+    setDrawerOpen(false)
+    loadDir(path, undefined, true)
   }
 
   function handleFolderFavoritesChange(next: string[]) {
@@ -280,70 +380,41 @@ export function ImageBrowserPage() {
   }
 
   function openSidebarFolder(path: string) {
-    loadDir(path)
-    setFolderRecents((prev) => {
-      const normalized = normalizeFolderPath(path)
-      const next = [normalized, ...prev.filter((p) => p !== normalized)].slice(0, 10)
-      saveStore({ imageBrowser: { ...loadStore().imageBrowser, folderRecents: next } })
-      return next
-    })
+    setDrawerOpen(false)
+    const outsideTree = !treeRoot || (path !== treeRoot && !path.startsWith(`${treeRoot}/`))
+    loadDir(path, undefined, outsideTree)
   }
 
-  function removeFavorite(path: string) {
-    handleFolderFavoritesChange(folderFavorites.filter((p) => p !== path))
+  function openParentFolder() {
+    if (!loadedPath || loadedPath === '/') return
+    const parent = loadedPath.slice(0, loadedPath.lastIndexOf('/')) || '/'
+    openSidebarFolder(parent)
   }
 
-  function removeRecent(path: string) {
-    handleFolderRecentsChange(folderRecents.filter((p) => p !== path))
-  }
+  function imageUrl(path: string) { return `${imageBrowserFileUrl(path)}&v=${imageVersion}` }
 
-  const filteredRecents = folderRecents.filter((p) => !folderFavorites.includes(p))
-
-  function handleSidebarResizeMouseDown(e: MouseEvent) {
-    e.preventDefault()
-    const startX = e.clientX
-    const startWidth = sidebarWidth
-    setDragging(true)
-    function onMouseMove(ev: MouseEvent) {
-      const next = Math.max(180, Math.min(500, startWidth + ev.clientX - startX))
-      setSidebarWidth(next)
-    }
-    function onMouseUp() {
-      document.removeEventListener('mousemove', onMouseMove)
-      document.removeEventListener('mouseup', onMouseUp)
-      setDragging(false)
-      setSidebarWidth((w) => {
-        saveStore({ imageBrowser: { ...loadStore().imageBrowser, sidebarWidth: w } })
-        return w
-      })
-    }
-    document.addEventListener('mousemove', onMouseMove)
-    document.addEventListener('mouseup', onMouseUp)
-  }
-
-  function handleSectionResizeMouseDown(e: MouseEvent) {
-    e.preventDefault()
-    const startY = e.clientY
-    const startHeight = favoritesHeight
-    const sidebarRect = sidebarRef.current?.getBoundingClientRect()
-    // Leave at least ~100px for the Recents pane below.
-    const maxHeight = sidebarRect ? sidebarRect.height - 120 : 800
-    setDraggingRow(true)
-    function onMouseMove(ev: MouseEvent) {
-      const next = Math.max(80, Math.min(maxHeight, startHeight + ev.clientY - startY))
-      setFavoritesHeight(next)
-    }
-    function onMouseUp() {
-      document.removeEventListener('mousemove', onMouseMove)
-      document.removeEventListener('mouseup', onMouseUp)
-      setDraggingRow(false)
-      setFavoritesHeight((h) => {
-        saveStore({ imageBrowser: { ...loadStore().imageBrowser, favoritesHeight: h } })
-        return h
-      })
-    }
-    document.addEventListener('mousemove', onMouseMove)
-    document.addEventListener('mouseup', onMouseUp)
+  async function handleShrink() {
+    if (!current) return
+    setBusy(true)
+    try {
+      const sourcePath = current.path
+      const result = await shrinkImageBrowserImage(sourcePath, shrinkMode, shrinkDisposition)
+      setShrinkOpen(false)
+      if (shrinkDisposition === 'replace' && imageFavorites.has(sourcePath) && result.path !== sourcePath) {
+        const next = new Set(imageFavorites)
+        next.delete(sourcePath)
+        next.add(result.path)
+        setImageFavorites(next)
+        saveStore({ imageBrowser: { ...loadStore().imageBrowser, imageFavorites: Array.from(next) } })
+      }
+      setImageVersion((value) => value + 1)
+      await loadDir(loadedPath, result.path)
+      showToast(`${shrinkDisposition === 'replace' ? 'Replaced' : 'Created'} ${basename(result.path)} · saved ${formatBytes(result.originalSize - result.size)}${result.trashedPath ? ' · original moved to Trash' : ''}`)
+    } catch (err: any) {
+      const body = await err?.response?.json?.().catch(() => null)
+      const routeMissing = err?.response?.status === 404 && body?.message?.includes('Route POST:/api/image-browser/shrink not found')
+      showToast(routeMissing ? 'Shrink is unavailable in the running API. Reload the API to pick up this feature.' : body?.error ?? err?.message ?? 'Could not shrink image', undefined, { variant: 'error' })
+    } finally { setBusy(false) }
   }
 
   // --- single-image actions ---
@@ -369,6 +440,17 @@ export function ImageBrowserPage() {
     }
   }
 
+  function handleDownload() {
+    if (!current) return
+    const anchor = document.createElement('a')
+    anchor.href = imageUrl(current.path)
+    anchor.download = current.name
+    document.body.appendChild(anchor)
+    anchor.click()
+    anchor.remove()
+    setMoreOpen(false)
+  }
+
   async function handleDelete() {
     if (!current) return
     if (!confirm(`Delete ${current.name}?\n\nThis removes the file from disk.`)) return
@@ -384,12 +466,30 @@ export function ImageBrowserPage() {
     } finally { setBusy(false) }
   }
 
-  async function handleSaveAsMemory() {
+  async function openSaveDialog() {
     if (!current) return
+    setSaveImage(current)
+    setSaveTitle(current.name)
+    setSavedMemory(null)
+    setSaveDialogOpen(true)
+    try {
+      const projects = await getProjects()
+      setSaveProjects(projects.sort((left, right) =>
+        left.name.localeCompare(right.name, undefined, { sensitivity: 'base', numeric: true })
+        || left.handle.localeCompare(right.handle)
+      ))
+    } catch {
+      setSaveProjects([])
+    }
+  }
+
+  async function handleSaveAsMemory() {
+    if (!saveImage || !saveTitle.trim()) return
     setBusy(true)
     try {
-      const result = await saveImageAsMemory(current.path, saveProject)
-      showToast(`Saved to ${saveProject} as memory`, { label: 'Open', href: `/memories/${result.memory.id}` })
+      const result = await saveImageAsMemory(saveImage.path, saveProject, { title: saveTitle.trim() })
+      saveStore({ imageBrowser: { ...loadStore().imageBrowser, saveProject } })
+      setSavedMemory({ id: result.memory.id, title: result.memory.title, project: saveProjects.find((project) => project.handle === saveProject)?.name || saveProject })
     } catch (err: any) {
       const status = err?.response?.status
       const body = await err?.response?.json?.().catch(() => null)
@@ -399,113 +499,17 @@ export function ImageBrowserPage() {
 
   // --- render ---
 
-  const wrapperStyle: any = { '--kpic-sidebar': `${sidebarWidth}px` }
-
   return (
-    <div class={styles.wrapper} style={wrapperStyle} data-testid="image-browser-page">
-      <aside
-        class={styles.sidebar}
-        ref={(el) => { sidebarRef.current = el }}
-        style={{ '--kpic-favs': `${favoritesHeight}px` } as any}
-      >
-        <div class={styles.sidebarSection}>
-          <div class={styles.sidebarHead}>
-            <span>Favorites</span>
-            <span class={styles.count}>{folderFavorites.length || ''}</span>
-          </div>
-          {folderFavorites.length === 0 ? (
-            <div class={styles.sidebarEmpty}>Star a folder to pin it here.</div>
-          ) : (
-            <div class={styles.sidebarList} data-testid="kpic-sidebar--favorites">
-              {folderFavorites.map((path) => (
-                <div
-                  key={path}
-                  class={clsx(styles.sidebarItem, path === normalizedLoaded && styles.active)}
-                  onClick={() => openSidebarFolder(path)}
-                  title={path}
-                  data-testid={`kpic-sidebar--favorite-${path}`}
-                >
-                  <span class={styles.icon}><Star size={13} fill="currentColor" /></span>
-                  <span class={styles.label}>
-                    <span class={styles.name}>{basename(path)}</span>
-                    <span class={styles.path}>{path}</span>
-                  </span>
-                  <button
-                    class={styles.removeBtn}
-                    onClick={(e) => { e.stopPropagation(); removeFavorite(path) }}
-                    title="Unstar"
-                    aria-label={`Unstar ${path}`}
-                  >
-                    <X size={12} />
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-        <div
-          class={clsx(styles.sectionDivider, draggingRow && styles.dragging)}
-          onMouseDown={handleSectionResizeMouseDown}
-          role="separator"
-          aria-orientation="horizontal"
-          aria-label="Resize favorites section"
-          data-testid="kpic--favorites-divider"
-        />
-
-        <div class={styles.sidebarSection}>
-          <div class={styles.sidebarHead}>
-            <span>Recents</span>
-            <span class={styles.count}>{filteredRecents.length || ''}</span>
-          </div>
-          {filteredRecents.length === 0 ? (
-            <div class={styles.sidebarEmpty}>Folders you open will show up here.</div>
-          ) : (
-            <div class={styles.sidebarList} data-testid="kpic-sidebar--recents">
-              {filteredRecents.map((path) => (
-                <div
-                  key={path}
-                  class={clsx(styles.sidebarItem, styles.recentItem, path === normalizedLoaded && styles.active)}
-                  onClick={() => openSidebarFolder(path)}
-                  title={path}
-                >
-                  <span class={styles.icon}><Clock size={13} /></span>
-                  <span class={styles.label}>
-                    <span class={styles.name}>{basename(path)}</span>
-                    <span class={styles.path}>{path}</span>
-                  </span>
-                  <button
-                    class={styles.removeBtn}
-                    onClick={(e) => { e.stopPropagation(); removeRecent(path) }}
-                    title="Remove from recents"
-                    aria-label={`Remove ${path} from recents`}
-                  >
-                    <X size={12} />
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      </aside>
-
-      <div
-        class={clsx(styles.resizeHandle, dragging && styles.dragging)}
-        onMouseDown={handleSidebarResizeMouseDown}
-        role="separator"
-        aria-orientation="vertical"
-        aria-label="Resize sidebar"
-        data-testid="kpic--resize-handle"
-      />
-
+    <div class={styles.wrapper} data-testid="image-browser-page">
       <main class={styles.main}>
         <div class={styles.toolbar}>
-          <button class={styles.changeFolderBtn} onClick={() => setPickerOpen(true)} data-testid="image-browser--open-folder">
-            <FolderInput size={14} />
-            {loadedPath ? 'Change folder…' : 'Open folder…'}
+          <span class={styles.pageTitle}>Kpic</span>
+          {loadedPath && loadedPath !== '/' && <button class={styles.upBtn} onClick={openParentFolder} aria-label="Up to parent folder" title="Up to parent folder"><ArrowUp size={17} /></button>}
+          <button class={styles.folderButton} onClick={() => setDrawerOpen(true)} aria-expanded={drawerOpen} data-testid="image-browser--open-folder" title={loadedPath || 'Choose folder'}>
+            <FolderOpen size={18} />
+            <span><strong>{loadedPath ? basename(loadedPath) : 'Choose folder'}</strong>{loadedPath && <small>{loadedPath}</small>}</span>
+            <ChevronDown size={14} />
           </button>
-          <div class={styles.currentPath} title={loadedPath || ''}>
-            {loadedPath ? <span class={styles.pathText}>{loadedPath}</span> : <span class={styles.pathPlaceholder}>No folder open</span>}
-          </div>
           <button
             class={clsx(styles.starToolbarBtn, currentIsFavorite && styles.on)}
             onClick={toggleCurrentFavorite}
@@ -516,33 +520,26 @@ export function ImageBrowserPage() {
           >
             <Star size={14} fill={currentIsFavorite ? 'currentColor' : 'none'} />
           </button>
-          <button
-            class={clsx(styles.toggleBtn, recursive && styles.on)}
-            onClick={() => setRecursive(!recursive)}
-            aria-pressed={recursive}
-            title={recursive ? 'Hide images from subfolders' : 'Include images from subfolders'}
-            data-testid="image-browser--recursive-toggle"
+          <span class={styles.toolbarSpacer} />
+          <span class={styles.imageCount} data-testid="image-browser--count">{loading ? 'Loading…' : `${images.length} image${images.length === 1 ? '' : 's'}`}</span>
+          <select
+            class={styles.sortSelect}
+            value={sortMode}
+            onChange={(event) => handleSortModeChange(event.currentTarget.value as ImageSortMode)}
+            aria-label="Sort images"
+            data-testid="image-browser--sort"
           >
-            <FolderTree size={13} />
-            Subfolders
-          </button>
+            <option value="newest">Newest first</option>
+            <option value="oldest">Oldest first</option>
+            <option value="name-asc">Name A–Z</option>
+            <option value="name-desc">Name Z–A</option>
+            <option value="size-desc">Largest first</option>
+            <option value="size-asc">Smallest first</option>
+          </select>
           <div class={styles.toggleGroup}>
             <button class={clsx(view === 'grid' && styles.active)} onClick={() => setView('grid')} data-testid="image-browser--view-grid">Grid</button>
             <button class={clsx(view === 'single' && styles.active)} onClick={() => setView('single')} data-testid="image-browser--view-single">Single</button>
           </div>
-        </div>
-
-        <div class={styles.status}>
-          <span data-testid="image-browser--count">
-            {loading ? 'Loading…' : `${images.length} image${images.length === 1 ? '' : 's'}${recursive ? ' (incl. subfolders)' : ''}`}
-          </span>
-          <span>
-            <span class={styles.kbd}>←</span><span class={styles.kbd}>→</span> nav &nbsp;·&nbsp;
-            <span class={styles.kbd}>F</span> fav &nbsp;·&nbsp;
-            <span class={styles.kbd}>M</span> meta &nbsp;·&nbsp;
-            <span class={styles.kbd}>G</span>/<span class={styles.kbd}>S</span> view &nbsp;·&nbsp;
-            <span class={styles.kbd}>+</span><span class={styles.kbd}>−</span><span class={styles.kbd}>0</span> zoom
-          </span>
         </div>
 
         <div class={styles.content}>
@@ -569,7 +566,7 @@ export function ImageBrowserPage() {
                   onClick={() => { setSelectedIdx(i); setView('single') }}
                   data-testid={`image-browser--tile-${i}`}
                 >
-                  <img class={styles.thumb} src={imageBrowserFileUrl(im.path)} alt={im.name} loading="lazy" />
+                  <img class={styles.thumb} src={imageUrl(im.path)} alt={im.name} loading="lazy" />
                   <div class={styles.tileCaption}>
                     <span class={styles.fn} title={im.name}>{im.name}</span>
                     <button
@@ -583,6 +580,30 @@ export function ImageBrowserPage() {
             </div>
           ) : (
             <div class={styles.single} data-testid="image-browser--single">
+              <div class={styles.viewerHeader} data-testid="kpic-viewer-header">
+                {current && (
+                  <div
+                    class={styles.imageBadge}
+                    aria-label={`${current.name}, ${metadata?.width && metadata?.height ? `${metadata.width} by ${metadata.height}, ` : ''}${formatBytes(current.size)}`}
+                  >
+                    <strong title={current.name}>{current.name}</strong>
+                    <span class={styles.imageBadgeDivider} aria-hidden="true" />
+                    <span class={styles.imageBadgeMeta}>
+                      {metadata?.width && metadata?.height && (
+                        <>
+                          <span>{metadata.width} × {metadata.height}</span>
+                          <span aria-hidden="true">·</span>
+                        </>
+                      )}
+                      {formatBytes(current.size)}
+                    </span>
+                  </div>
+                )}
+                <div class={styles.viewerActions}>
+                  <button onClick={() => toggleImageFavorite(current)} disabled={!current} title="Favorite image (F)" aria-label="Favorite image"><Star size={17} fill={current && imageFavorites.has(current.path) ? 'currentColor' : 'none'} /></button>
+                  <button onClick={() => setMetaOpen((value) => !value)} disabled={!current} title="Image details (M)" aria-label="Image details"><Info size={17} /></button>
+                </div>
+              </div>
               <div
                 class={clsx(styles.canvas, zoom > 1 && styles.zoomed, panning && styles.panning)}
                 ref={canvasRef}
@@ -598,7 +619,7 @@ export function ImageBrowserPage() {
                 )}
                 {current && (
                   <img
-                    src={imageBrowserFileUrl(current.path)}
+                    src={imageUrl(current.path)}
                     alt={current.name}
                     draggable={false}
                     style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}
@@ -628,14 +649,23 @@ export function ImageBrowserPage() {
               </div>
               <div class={styles.filmstrip} ref={filmstripRef}>
                 {images.map((im, i) => (
-                  <img
+                  <button
                     key={im.path}
-                    src={imageBrowserFileUrl(im.path)}
-                    class={clsx(i === selectedIdx && styles.current)}
+                    type="button"
+                    class={clsx(styles.filmstripItem, i === selectedIdx && styles.current)}
                     onClick={() => setSelectedIdx(i)}
                     title={im.name}
-                    loading="lazy"
-                  />
+                    aria-label={`Show ${im.name}`}
+                    aria-current={i === selectedIdx ? 'true' : undefined}
+                  >
+                    <img
+                      src={`${imageBrowserThumbnailUrl(im.path)}&v=${imageVersion}`}
+                      alt=""
+                      loading="lazy"
+                      decoding="async"
+                      onLoad={(event) => event.currentTarget.classList.add(styles.loaded)}
+                    />
+                  </button>
                 ))}
               </div>
             </div>
@@ -645,6 +675,7 @@ export function ImageBrowserPage() {
         <div class={clsx(styles.metaPanel, metaOpen && styles.open)}>
           {current && (
             <>
+              <div class={styles.detailsHead}><strong>Details</strong><button onClick={() => setMetaOpen(false)} aria-label="Close image details">×</button></div>
               <div class={styles.kv}><span class={styles.k}>Name</span><span class={styles.v}>{current.name}</span></div>
               <div class={styles.kv}><span class={styles.k}>Path</span><span class={styles.v}>{current.path}</span></div>
               <div class={styles.kv}><span class={styles.k}>Size</span><span class={styles.v}>{formatBytes(current.size)}</span></div>
@@ -656,15 +687,12 @@ export function ImageBrowserPage() {
           )}
         </div>
 
-        <div class={styles.actionbar}>
-          <button onClick={() => toggleImageFavorite(current)} disabled={!current || busy} title="Favorite (F)">
-            <Star size={14} />
-            {current && imageFavorites.has(current.path) ? 'Unfavorite' : 'Favorite'}
-          </button>
-          <button onClick={handleSaveAsMemory} disabled={!current || busy} data-testid="image-browser--save-as-memory">
+        <div class={styles.actionbar} data-testid="kpic-actionbar">
+          <button class={styles.saveAction} onClick={openSaveDialog} disabled={!current || busy} data-testid="image-browser--save-as-memory">
             <ImagePlus size={14} />
             Save as memory
           </button>
+          <button onClick={() => { setShrinkMode('optimize'); setShrinkDisposition('copy'); setShrinkOpen(true) }} disabled={!current || busy || current.ext === '.gif' || current.ext === '.svg'} data-testid="image-browser--shrink"><Shrink size={14} />Shrink</button>
           <button onClick={handleReveal} disabled={!current || busy}>
             <FolderOpen size={14} />
             Reveal
@@ -674,15 +702,52 @@ export function ImageBrowserPage() {
             Copy path
           </button>
           <div class={styles.spacer} />
-          <button class={styles.metaToggle} onClick={() => setMetaOpen((v) => !v)}>
-            {metaOpen ? 'Hide metadata' : 'Show metadata'}
-          </button>
-          <button onClick={handleDelete} disabled={!current || busy} class={styles.danger}>
-            <Trash2 size={14} />
-            Delete
-          </button>
+          <span class={styles.position}>{current ? `${selectedIdx + 1} of ${images.length}` : ''}</span>
+          <div class={styles.moreWrap} ref={moreWrapRef}><button onClick={() => setMoreOpen((value) => !value)} aria-expanded={moreOpen} aria-label="More image actions"><MoreHorizontal size={16} /> More</button>{moreOpen && <div class={styles.moreMenu}><button onClick={() => { setMoreOpen(false); setShortcutsOpen(true) }}><Keyboard size={14} />Keyboard shortcuts</button><button onClick={handleDownload} disabled={!current}><Download size={14} />Download image</button><button onClick={() => { setMoreOpen(false); void handleDelete() }} disabled={!current || busy} class={styles.danger}><Trash2 size={14} />Delete image…</button></div>}</div>
         </div>
       </main>
+
+      <ImageFolderDrawer open={drawerOpen} root={treeRoot} current={loadedPath} favorites={folderFavorites} recents={folderRecents} onClose={() => setDrawerOpen(false)} onSelect={openSidebarFolder} onOpenOther={() => { setDrawerOpen(false); setPickerOpen(true) }} />
+
+      {saveDialogOpen && saveImage && <div class={styles.modalBackdrop} onClick={(event) => { if (event.target === event.currentTarget && !busy) setSaveDialogOpen(false) }} data-testid="kpic-save-dialog">
+        <div class={styles.shrinkModal} role="dialog" aria-modal="true" aria-labelledby="save-memory-title">
+          {savedMemory ? <>
+            <div class={styles.modalHead}><h2 id="save-memory-title">Saved as memory</h2><button onClick={() => setSaveDialogOpen(false)} aria-label="Close save confirmation">×</button></div>
+            <p><strong>{savedMemory.title}</strong> was saved as a reference memory in the <strong>{savedMemory.project}</strong> project.</p>
+            <div class={styles.modalActions}><button onClick={() => setSaveDialogOpen(false)}>Done</button><a class={styles.primaryLink} href={`/memories/${savedMemory.id}`}>Open memory</a></div>
+          </> : <>
+            <div class={styles.modalHead}><h2 id="save-memory-title">Save image as memory</h2><button onClick={() => setSaveDialogOpen(false)} disabled={busy} aria-label="Close save dialog">×</button></div>
+            <p>A copy of the image will be stored with a reference memory.</p>
+            <div class={styles.shrinkSource}><img src={imageUrl(saveImage.path)} alt="" /><span><strong>{saveImage.name}</strong><small>{formatBytes(saveImage.size)}</small></span></div>
+            <label class={styles.fieldLabel} for="kpic-save-title">Title</label>
+            <input class={styles.saveInput} id="kpic-save-title" value={saveTitle} onInput={(event) => setSaveTitle(event.currentTarget.value)} />
+            <label class={styles.fieldLabel} for="kpic-save-project">Project</label>
+            <select id="kpic-save-project" value={saveProject} onChange={(event) => setSaveProject(event.currentTarget.value)}>
+              {!saveProjects.some((project) => project.handle === saveProject) && <option value={saveProject}>{saveProject}</option>}
+              {saveProjects.map((project) => <option key={project.id} value={project.handle}>{project.name}</option>)}
+            </select>
+            <div class={styles.modalActions}><button onClick={() => setSaveDialogOpen(false)} disabled={busy}>Cancel</button><button class={styles.primary} onClick={handleSaveAsMemory} disabled={busy || !saveTitle.trim()}>{busy ? 'Saving…' : 'Save memory'}</button></div>
+          </>}
+        </div>
+      </div>}
+
+      {shrinkOpen && current && <div class={styles.modalBackdrop} onClick={(event) => { if (event.target === event.currentTarget && !busy) setShrinkOpen(false) }} data-testid="kpic-shrink-dialog">
+        <div class={styles.shrinkModal} role="dialog" aria-modal="true" aria-labelledby="shrink-title">
+          <div class={styles.modalHead}><h2 id="shrink-title">Shrink image</h2><button onClick={() => setShrinkOpen(false)} disabled={busy} aria-label="Close shrink dialog">×</button></div>
+          <p>Make this image smaller while keeping control of the original.</p>
+          <div class={styles.shrinkSource}><img src={imageUrl(current.path)} alt="" /><span><strong>{current.name}</strong><small>{metadata?.width && metadata?.height ? `${metadata.width} × ${metadata.height} · ` : ''}{formatBytes(current.size)}</small></span></div>
+          <label class={styles.fieldLabel} for="kpic-shrink-mode">Output</label>
+          <select id="kpic-shrink-mode" value={shrinkMode} onChange={(event) => setShrinkMode(event.currentTarget.value as typeof shrinkMode)}><option value="optimize">Optimize · keep dimensions</option><option value="1600">Resize to 1600px max edge + optimize</option><option value="1200">Resize to 1200px max edge + optimize</option></select>
+          <p class={styles.shrinkNote}>{shrinkMode === 'optimize' ? 'Reduce file size without changing width or height.' : `Reduce the longest edge to ${shrinkMode}px, then optimize.`} The new image keeps a compatible format.</p>
+          <fieldset class={styles.shrinkChoices}><legend>Save result</legend><label><input type="radio" name="shrink-disposition" checked={shrinkDisposition === 'copy'} onChange={() => setShrinkDisposition('copy')} /><span><strong>Keep original</strong><small>Save a smaller copy beside it.</small></span></label><label><input type="radio" name="shrink-disposition" checked={shrinkDisposition === 'replace'} onChange={() => setShrinkDisposition('replace')} /><span><strong>Replace original</strong><small>Move the original to Trash after the smaller image is ready.</small></span></label></fieldset>
+          {shrinkDisposition === 'replace' && <p class={styles.trashNote}>The original moves to Trash. You can restore it from there.</p>}
+          <div class={styles.modalActions}><button onClick={() => setShrinkOpen(false)} disabled={busy}>Cancel</button><button class={styles.primary} onClick={handleShrink} disabled={busy}>{busy ? 'Shrinking…' : shrinkDisposition === 'replace' ? 'Replace image' : 'Create smaller copy'}</button></div>
+        </div>
+      </div>}
+
+      {shortcutsOpen && <div class={styles.modalBackdrop} onClick={(event) => { if (event.target === event.currentTarget) setShortcutsOpen(false) }}>
+        <div class={styles.shrinkModal} role="dialog" aria-modal="true" aria-label="Keyboard shortcuts"><div class={styles.modalHead}><h2>Keyboard shortcuts</h2><button onClick={() => setShortcutsOpen(false)} aria-label="Close keyboard shortcuts">×</button></div><div class={styles.shortcutList}><span>Browse images</span><kbd>← →</kbd><span>Favorite image</span><kbd>F</kbd><span>Image details</span><kbd>M</kbd><span>Grid / single view</span><kbd>G / S</kbd><span>Zoom in / out / fit</span><kbd>+ / − / 0</kbd><span>Close panels</span><kbd>Esc</kbd></div></div>
+      </div>}
 
       <FolderPicker
         visible={pickerOpen}

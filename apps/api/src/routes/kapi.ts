@@ -43,6 +43,12 @@ import {
   type UpdateRequestInput,
 } from '../services/kapi/requests';
 import {
+  createSubfolder,
+  deleteSubfolder,
+  listSubfolders,
+  renameSubfolder,
+} from '../services/kapi/subfolders';
+import {
   activateEnvironment,
   createEnvironment,
   deleteEnvVar,
@@ -50,6 +56,7 @@ import {
   getEnvironmentById,
   listEnvVars,
   listEnvironments,
+  reorderEnvironments,
   renameEnvVar,
   updateEnvironment,
   upsertEnvVar,
@@ -219,6 +226,25 @@ const kapiRoutes: FastifyPluginAsync = async (fastify: FastifyInstance) => {
     }
   });
 
+  fastify.put<{
+    Params: { id: string };
+    Body: { environment_ids: string[] | null };
+  }>('/collections/:id/environments/order', async (request, reply) => {
+    try {
+      const collection = await resolveCollection(request.params.id);
+      if (!collection) return reply.status(404).send({ error: 'Collection not found' });
+      const { environment_ids: environmentIds } = request.body ?? {};
+      if (environmentIds !== null && !Array.isArray(environmentIds)) {
+        return reply.status(400).send({ error: 'environment_ids must be an array or null' });
+      }
+      return {
+        environments: await reorderEnvironments(collection.id, environmentIds),
+      };
+    } catch (err) {
+      return handleError(err, reply);
+    }
+  });
+
   // ---------- Collection-scoped: runs (ad-hoc + history) ----------
   fastify.post<{
     Params: { id: string };
@@ -303,6 +329,51 @@ const kapiRoutes: FastifyPluginAsync = async (fastify: FastifyInstance) => {
   );
 
   // ---------- Requests (nested under folder) ----------
+  fastify.get<{ Params: { id: string } }>(
+    '/folders/:id/sections',
+    folderIdGuard,
+    async (request, reply) => {
+      try {
+        const folder = await getFolderById(request.params.id);
+        if (!folder) return reply.status(404).send({ error: 'Folder not found' });
+        return { sections: await listSubfolders(folder.id) };
+      } catch (err) { return handleError(err, reply); }
+    }
+  );
+
+  fastify.post<{ Params: { id: string }; Body: { name: string } }>(
+    '/folders/:id/sections',
+    folderIdGuard,
+    async (request, reply) => {
+      try {
+        const folder = await getFolderById(request.params.id);
+        if (!folder) return reply.status(404).send({ error: 'Folder not found' });
+        return reply.status(201).send({ section: await createSubfolder(folder.id, request.body?.name) });
+      } catch (err) { return handleError(err, reply); }
+    }
+  );
+
+  const sectionIdGuard = { preHandler: uuidParam('section id') };
+  fastify.patch<{ Params: { id: string }; Body: { name: string } }>(
+    '/sections/:id',
+    sectionIdGuard,
+    async (request, reply) => {
+      try { return { section: await renameSubfolder(request.params.id, request.body?.name) }; }
+      catch (err) { return handleError(err, reply); }
+    }
+  );
+
+  fastify.delete<{ Params: { id: string } }>(
+    '/sections/:id',
+    sectionIdGuard,
+    async (request, reply) => {
+      try {
+        await deleteSubfolder(request.params.id);
+        return reply.status(204).send();
+      } catch (err) { return handleError(err, reply); }
+    }
+  );
+
   fastify.get<{ Params: { id: string } }>(
     '/folders/:id/requests',
     folderIdGuard,

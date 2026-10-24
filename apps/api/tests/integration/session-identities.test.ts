@@ -166,6 +166,9 @@ describe('session identities', () => {
     });
     expect(first.statusCode).toBe(200);
 
+    // An older handoff may leave the physical session's nickname stale.
+    await client.query(`UPDATE sessions SET nickname = 'original' WHERE id = $1`, [S2]);
+
     const second = await app.inject({
       method: 'POST',
       url: '/api/session-identities/hana/assume',
@@ -176,6 +179,10 @@ describe('session identities', () => {
     expect(body.previous_holder).toBeNull();
     expect(body.current_holder.session_id).toBe(s2DbId);
     expect(body.members).toHaveLength(1);
+    const nickname = await client.query<{ nickname: string }>(
+      `SELECT nickname FROM sessions WHERE id = $1`, [S2]
+    );
+    expect(nickname.rows[0].nickname).toBe('hana');
 
     const events = await client.query<{ count: string }>(
       `SELECT COUNT(*)::text AS count

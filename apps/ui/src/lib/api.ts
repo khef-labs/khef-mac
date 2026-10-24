@@ -839,6 +839,40 @@ export async function importAssistantConfig(id: string): Promise<AssistantConfig
   return res.config
 }
 
+// Agent context
+export interface AgentContextGlossary {
+  path: string
+  content: string
+  updated_at?: string
+  sync_results?: Array<{ target: string; action: string }>
+}
+
+export interface AgentContextFileStatus {
+  label: string
+  path: string
+  exists: boolean
+  updated_at?: string
+}
+
+export interface AgentContextStatusGroup {
+  key: 'glossary' | 'rules' | 'knowledge'
+  label: string
+  description: string
+  files: AgentContextFileStatus[]
+}
+
+export async function getAgentContextGlossary(): Promise<AgentContextGlossary> {
+  return client.get('agent-context/glossary').json<AgentContextGlossary>()
+}
+
+export async function updateAgentContextGlossary(content: string): Promise<AgentContextGlossary> {
+  return client.put('agent-context/glossary', { json: { content } }).json<AgentContextGlossary>()
+}
+
+export async function getAgentContextStatus(): Promise<{ groups: AgentContextStatusGroup[] }> {
+  return client.get('agent-context/status').json<{ groups: AgentContextStatusGroup[] }>()
+}
+
 // Config Snapshots
 export async function getConfigSnapshots(
   configId: string
@@ -977,6 +1011,10 @@ export async function syncProjectKnowledge(
 ): Promise<SyncKnowledgeResponse> {
   const body = location ? { location } : {}
   return client.post(`projects/${projectId}/knowledge/sync`, { json: body }).json<SyncKnowledgeResponse>()
+}
+
+export async function syncUserGlossary(): Promise<SyncKnowledgeResponse> {
+  return client.post('projects/user/knowledge/glossary/sync', { json: {} }).json<SyncKnowledgeResponse>()
 }
 
 export interface SyncMemoryKnowledgeResponse {
@@ -1342,11 +1380,12 @@ export async function getSessionTranscript(
 // Claude and Codex — the API resolves file_path from the sessions row.
 export async function getSessionRaw(
   sessionId: string,
-  params?: { limit?: number; offset?: number }
+  params?: { limit?: number; offset?: number; q?: string }
 ): Promise<SessionFileDetailResponse> {
   const searchParams = new URLSearchParams()
   if (params?.limit !== undefined) searchParams.set('limit', String(params.limit))
   if (params?.offset !== undefined) searchParams.set('offset', String(params.offset))
+  if (params?.q) searchParams.set('q', params.q)
   return client
     .get(`sessions/${encodeURIComponent(sessionId)}/raw`, { searchParams })
     .json()
@@ -1400,6 +1439,8 @@ export interface LiveMessage {
   content: string
   created_at: string
   nudge_text?: string
+  delivery_state?: 'queued' | 'sending' | 'notified' | 'failed'
+  delivery_error?: string
   read_at?: string
 }
 
@@ -1420,7 +1461,7 @@ export async function listLiveInboxes(): Promise<{ inboxes: LiveInbox[]; total_i
 export async function redeliverLiveMessage(
   sessionId: string,
   messageId: string,
-): Promise<{ delivered: boolean; delivery_method?: string; delivery_error?: string; message?: LiveMessage }> {
+): Promise<{ delivered: boolean; queued?: boolean; delivery_method?: string; delivery_error?: string; message?: LiveMessage }> {
   return client
     .post(`live-messages/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/redeliver`)
     .json()
@@ -2786,6 +2827,10 @@ export async function listKdagJobs(params?: {
   return client.get('kdag/jobs', { searchParams }).json()
 }
 
+export async function listKdagJobTypes(): Promise<{ job_types: import('../types').KdagJobType[] }> {
+  return client.get('kdag/jobs/types').json()
+}
+
 export async function deleteKdagJob(jobId: string): Promise<void> {
   await client.delete(`kdag/jobs/${jobId}`)
 }
@@ -2842,6 +2887,7 @@ export async function createJobDefinition(body: {
 export async function updateJobDefinition(key: string, body: {
   name?: string
   description?: string
+  is_favorite?: boolean
   steps?: import('../types').JobDefinitionStep[]
   inputs?: import('../types').JobDefinitionInput[]
 }): Promise<{ updated: boolean }> {
@@ -3031,6 +3077,32 @@ export async function getSessionCompactions(sessionId: string): Promise<import('
 
 export async function deleteSessionCompaction(sessionId: string, compactionId: string): Promise<void> {
   await client.delete(`sessions/${encodeURIComponent(sessionId)}/compactions/${encodeURIComponent(compactionId)}`)
+}
+
+export interface CompactSummaryOperation {
+  id: string
+  session_id: string
+  snapshot_id: string
+  phase: 'compacting' | 'loading' | 'ready' | 'failed'
+  started_at: string
+  error: string | null
+  waiting_for_input: boolean
+}
+
+export interface CompactSummaryStatus {
+  operation: CompactSummaryOperation | null
+  available: boolean
+  reason: string | null
+}
+
+export function getCompactSummaryStatus(sessionId: string): Promise<CompactSummaryStatus> {
+  return client.get(`sessions/${encodeURIComponent(sessionId)}/compact-summary`).json()
+}
+
+export function compactAndLoadSummary(sessionId: string, snapshotId: string): Promise<{ operation: CompactSummaryOperation }> {
+  return client.post(`sessions/${encodeURIComponent(sessionId)}/compact-summary`, {
+    json: { snapshot_id: snapshotId },
+  }).json()
 }
 
 // ============ kvec (Vector Collections) API ============
@@ -3687,6 +3759,24 @@ export interface ListImagesResponse {
   truncated: boolean
 }
 
+export interface ImageFolder {
+  path: string
+  parent: string | null
+  name: string
+}
+
+export async function listImageBrowserFolders(dirPath: string): Promise<{ root: string; folders: ImageFolder[]; truncated: boolean }> {
+  return client.get('image-browser/folders', { searchParams: { path: dirPath } }).json()
+}
+
+export async function shrinkImageBrowserImage(
+  filePath: string,
+  mode: 'optimize' | '1600' | '1200',
+  disposition: 'copy' | 'replace',
+): Promise<{ path: string; originalSize: number; size: number; trashedPath: string | null }> {
+  return client.post('image-browser/shrink', { json: { path: filePath, mode, disposition } }).json()
+}
+
 export interface SaveAsMemoryResponse {
   memory: {
     id: string
@@ -3721,6 +3811,10 @@ export async function getImageBrowserMetadata(filePath: string): Promise<ImageMe
 /** Returns the URL the <img> tag should hit for the given filesystem path. */
 export function imageBrowserFileUrl(filePath: string): string {
   return `${API_BASE}/image-browser/file?path=${encodeURIComponent(filePath)}`
+}
+
+export function imageBrowserThumbnailUrl(filePath: string): string {
+  return `${imageBrowserFileUrl(filePath)}&thumb=1`
 }
 
 export async function saveImageAsMemory(
@@ -3840,4 +3934,36 @@ export function openAgentQuestionStream(
     onEvent(delta as AgentQuestionEvent)
   })
   return { close: unsubscribe }
+}
+
+
+export interface SessionSummaryAction {
+  id: string
+  session_id: string
+  compact: boolean
+  phase: 'starting' | 'queued' | 'summarizing' | 'summarized' | 'compacting' | 'loading' | 'ready' | 'failed'
+  job_id: string | null
+  snapshot_id: string | null
+  error: string | null
+  waiting_for_input: boolean
+  started_at: string
+}
+
+export function getSessionSummaryActions(): Promise<{ actions: SessionSummaryAction[] }> {
+  return client.get('sessions/summary-actions').json()
+}
+
+/** Whether a summary action would update the summary, create the first one, or has nothing new to read. */
+export function getSessionSummaryActionAvailability(sessionId: string, assistant: string): Promise<
+  { available: true; mode: 'incremental' | 'full'; reason: null } | { available: false; mode: null; reason: string }
+> {
+  return client.get('sessions/' + encodeURIComponent(sessionId) + '/summary-action/availability', {
+    searchParams: { assistant_handle: assistant },
+  }).json()
+}
+
+export function startSessionSummaryAction(sessionId: string, assistant: string, compact: boolean): Promise<{ action: SessionSummaryAction }> {
+  return client.post('sessions/' + encodeURIComponent(sessionId) + '/summary-action', {
+    json: { assistant_handle: assistant, compact },
+  }).json()
 }

@@ -80,9 +80,12 @@ export function LiveMessagesPage() {
       const res = await redeliverLiveMessage(sessionId, messageId)
       if (res.delivered) {
         showToast(`Re-delivered via ${res.delivery_method ?? 'terminal'}`)
+      } else if (res.queued) {
+        showToast('Queued — will deliver when the prompt is clear')
       } else {
         showToast(res.delivery_error ?? 'Recipient not reachable — copy and relay manually', undefined, { variant: 'error' })
       }
+      await fetchList()
     } catch (err: any) {
       showToast(err?.message ?? 'Re-deliver failed', undefined, { variant: 'error' })
     } finally {
@@ -135,7 +138,7 @@ export function LiveMessagesPage() {
       <div class={styles.header}>
         <div class={styles.headerIntro}>
           <h1 class={styles.title} data-testid="live-messages--title">Live Messages</h1>
-          <p class={styles.subtitle}>Pending inter-session messages queued in Redis. View, copy to relay, re-deliver, or dismiss.</p>
+          <p class={styles.subtitle}>Messages deliver automatically when the recipient finishes responding and clears their prompt. View, copy, re-deliver, or dismiss.</p>
         </div>
         <button class={styles.refreshBtn} onClick={fetchList} title="Refresh">
           <RefreshCw size={14} /> Refresh
@@ -210,6 +213,12 @@ export function LiveMessagesPage() {
                           <span class={styles.fromLabel}>from {m.from_session_id.slice(0, 8)}…</span>
                           <span class={styles.ts}>{formatRelativeTime(m.created_at)}</span>
                         </div>
+                        {m.delivery_state && <div class={styles.messageMeta} title={m.delivery_error}>
+                          {m.delivery_state === 'queued' ? 'Queued — waiting for a clear prompt'
+                            : m.delivery_state === 'notified' ? 'Delivered — awaiting read'
+                            : m.delivery_state === 'sending' ? 'Delivery in progress or unconfirmed'
+                            : 'Delivery unconfirmed — check recipient before retrying'}
+                        </div>}
                         <div class={styles.messageBody}>{m.content}</div>
                         <div class={styles.messageActions}>
                           <button onClick={() => handleCopy(m.content)} title="Copy message content">

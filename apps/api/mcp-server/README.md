@@ -156,6 +156,10 @@ npm run dev
 
 ## Available Tools
 
+### Kapi request sections
+
+Kapi collections contain service folders. A folder can contain named sections that group its saved requests. Use `list_kapi_sections(folder_id)`, `create_kapi_section(folder_id, name)`, `rename_kapi_section(id, name)`, and `delete_kapi_section(id)`. Pass a section ID as `subfolder_id` to `add_kapi_request` or `update_kapi_request`; pass `null` on update to ungroup a request. Deleting a section leaves its requests in the folder, ungrouped. The full Kapi workflow is in `apps/api/lib/skills/kapi/SKILL.md`.
+
 ### `get_project`
 Get a project by name. Returns project details including the project_id needed for other operations.
 

@@ -3,6 +3,7 @@ import { AssistantLayout, DEFAULT_SECTION, sectionKeysFor } from './AssistantLay
 import { ConfigsSection } from './ConfigsSection'
 import { McpSection } from './McpSection'
 import { SkillsSection } from './SkillsSection'
+import { OutputStylesSection } from './OutputStylesSection'
 import { AgentsSection } from './AgentsSection'
 import { CommandsSection } from './CommandsSection'
 import { SessionsSection, ReposSection } from './SessionsSection'
@@ -24,6 +25,7 @@ const SECTION_MAP: Record<string, (props: { handle: string }) => any> = {
   skills: SkillsSection,
   agents: AgentsSection,
   commands: CommandsSection,
+  'output-styles': OutputStylesSection,
   sessions: SessionsSection,
   nicknames: () => <NicknamesSection />,
   repos: ReposSection,

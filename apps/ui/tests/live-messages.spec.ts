@@ -45,3 +45,17 @@ test.describe('Live Messages page', () => {
     await expectNoVisibleErrors(page)
   })
 })
+
+test('shows queued delivery and keeps manual retry queued while the prompt is busy', async ({ page }) => {
+  const message = { id: 'waiting-message', from_session_id: 'sender-session', to_session_id: 'target-session', content: 'Review when ready', created_at: new Date().toISOString(), delivery_state: 'queued', delivery_error: 'Waiting for clear prompt.' }
+  await page.route('**/api/live-messages', route => route.fulfill({ json: {
+    inboxes: [{ to_session_id: 'target-session', to_nickname: 'recipient', to_active: true, to_project_handle: 'khef', count: 1, messages: [message], read: [] }], total_inboxes: 1,
+  } }))
+  await page.route('**/api/live-messages/target-session/messages/waiting-message/redeliver', route => route.fulfill({ json: { delivered: false, queued: true, delivery_error: 'Waiting for clear prompt.', message } }))
+  await page.goto('/sessions/live-messages')
+  await dismissSplash(page)
+  await expect(page.getByText('Queued — waiting for a clear prompt', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Re-deliver', exact: true }).click()
+  await expect(page.getByText('Queued — will deliver when the prompt is clear', { exact: true })).toBeVisible()
+  await expectNoVisibleErrors(page)
+})

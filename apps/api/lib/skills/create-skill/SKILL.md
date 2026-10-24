@@ -1,11 +1,11 @@
 ---
 name: create-skill
-description: This skill should be used when the user asks to "create a skill", "add a skill", "new skill", "make a skill", "build a skill", or needs to scaffold a Claude Code skill with proper structure, frontmatter, and placement.
+description: This skill should be used when the user asks to "create a skill", "add a skill", "new skill", "make a skill", "build a skill", or needs to scaffold a Claude Code or Codex skill with proper structure, frontmatter, and placement.
 ---
 
 # Create Skill
 
-Scaffold a new Claude Code skill with correct structure, frontmatter, and placement.
+Scaffold a new Claude Code or Codex skill with correct structure, frontmatter, and placement.
 
 ## Gather Requirements
 
@@ -14,9 +14,9 @@ Before writing anything, determine:
 1. **Name** — kebab-case identifier (e.g., `review-python`, `extract-video-frames`)
 2. **Purpose** — what the skill does in one sentence
 3. **Trigger phrases** — 3-6 phrases a user would say to invoke it
-4. **Behavior** — auto-trigger on intent, or explicit `/name` invocation only?
+4. **Behavior** — auto-trigger on intent, or explicit invocation only (`/name` in Claude Code, `$name` in Codex)?
 
-If `$ARGUMENTS` contains a skill name or description, use it. Otherwise ask.
+If the current request contains a skill name or description, use it. Otherwise ask.
 
 ## Directory Structure
 
@@ -40,15 +40,18 @@ apps/api/lib/skills/<name>/SKILL.md
 ```
 
 - **Source of truth** for skills managed by the khef project
-- Synced to `~/.claude/skills/<name>/SKILL.md` via `npm run db:seed:sync`
-- Also synced via API: `POST /api/assistants/claude-code/commands/sync`
+- Synced to `~/.claude/skills/<name>/SKILL.md` via `npm run skills:sync`
+- Portable skills explicitly enabled for Codex are also synced to `~/.codex/skills/<name>/SKILL.md`
+- Enable a portable built-in for Codex in the allowlist inside `syncBuiltInSkills()`; do not expose Claude-specific skills without reviewing their tools and workflow
+- Also synced via API: `POST /api/assistants/<assistant-handle>/commands/sync`
 - Use this for any skill that is part of the khef system (search, video, kdag, etc.)
-- After creating or editing, run `npm run db:seed:sync` to deploy
+- After creating or editing, run `npm run skills:sync` to deploy without seeding the database or syncing projects
 
 ### User-Level (cross-project, immediate)
 
 ```
 ~/.claude/skills/<name>/SKILL.md
+~/.codex/skills/<name>/SKILL.md
 ```
 
 - Available in all projects immediately after creating
@@ -60,6 +63,7 @@ apps/api/lib/skills/<name>/SKILL.md
 
 ```
 <project>/.claude/skills/<name>/SKILL.md
+<project>/.codex/skills/<name>/SKILL.md
 ```
 
 - Only active when working inside that project
@@ -81,7 +85,7 @@ description: This skill should be used when the user asks to "phrase 1", "phrase
 - `name` — matches the directory name
 - `description` — third-person sentence starting with "This skill should be used when..." listing trigger phrases in quotes
 
-**Optional fields:**
+**Claude Code-specific optional fields:**
 
 | Field | Default | Purpose |
 |-------|---------|---------|
@@ -99,13 +103,13 @@ Structure with clear headings:
 
 1. **Title** — `# Skill Display Name` (sentence case)
 2. **One-line summary** — what this skill does
-3. **Workflow/Steps** — numbered steps Claude follows when the skill triggers
+3. **Workflow/Steps** — numbered steps the assistant follows when the skill triggers
 4. **Reference tables** — options, parameters, patterns as needed
 5. **Tips** — edge cases, gotchas, common mistakes
 
 ### Description Writing
 
-The description determines how Claude matches user intent:
+The description determines how the assistant matches user intent:
 
 ```
 This skill should be used when the user asks to "phrase 1", "phrase 2", "phrase 3", or needs help with X.
@@ -115,24 +119,13 @@ This skill should be used when the user asks to "phrase 1", "phrase 2", "phrase 
 - End with a general capability clause ("or needs help with...")
 - Keep under 200 characters if possible
 
-## Dynamic Context
+## Claude Code Dynamic Context
 
-Inject live data with backtick-wrapped commands:
+Claude Code can inject a shell command's output into a skill when it loads. Use this only when live data is necessary and the command works in every directory where the skill may run. For example, branch and working-tree information requires a Git repository; omit that context from a skill that may run outside one. Codex skills do not use this Claude Code feature.
 
-```markdown
-- Current branch: !`git branch --show-current`
-- Status: !`git status --short`
-```
+## Claude Code Arguments
 
-These execute at skill load time and inject the output inline.
-
-## Arguments
-
-`$ARGUMENTS` captures everything after the slash command:
-
-```
-/create-skill api-reviewer  →  $ARGUMENTS = "api-reviewer"
-```
+Claude Code provides an argument variable, written as a dollar sign followed by the word ARGUMENTS. It contains everything after the slash command. For example, invoking create-skill with `api-reviewer` after the command name makes the variable contain `api-reviewer`. Describe the variable in words here because Claude Code replaces its literal spelling throughout a skill when it loads. Codex skills do not use this variable; read any skill arguments from the current user request.
 
 ## Workflow
 
@@ -140,11 +133,13 @@ These execute at skill load time and inject the output inline.
 
 2. **Create the directory** and write `SKILL.md` with frontmatter and body following the format above.
 
-3. **Sync if built-in** — for khef built-in skills, run `npm run db:seed:sync` to deploy to `~/.claude/skills/`.
+3. **Enable the intended assistants** — Claude receives built-in skills by default. Add a reviewed portable skill to the Codex allowlist in `syncBuiltInSkills()` when it uses tools and instructions available in Codex.
 
-4. **Restart Claude Code** so the new skill loads into context.
+4. **Sync if built-in** — run `npm run skills:sync` to deploy to the enabled assistant directories.
 
-5. **Test** by saying one of the trigger phrases in a fresh message.
+5. **Restart the target assistant** so the new skill loads into context.
+
+6. **Test** by saying one of the trigger phrases in a fresh message or invoking the skill explicitly.
 
 ## Quality Checklist
 
@@ -154,4 +149,5 @@ These execute at skill load time and inject the output inline.
 - [ ] Workflow steps are numbered and actionable
 - [ ] No unnecessary optional fields in frontmatter (omit defaults)
 - [ ] Only `SKILL.md` created (no empty optional directories)
-- [ ] If khef built-in: placed in `apps/api/lib/skills/<name>/` and synced with `npm run db:seed:sync`
+- [ ] If khef built-in: placed in `apps/api/lib/skills/<name>/` and synced with `npm run skills:sync`
+- [ ] If enabled for Codex: reviewed for portable tools/instructions and added to the Codex allowlist

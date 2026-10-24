@@ -6,12 +6,14 @@ class FakeClient extends KhefClient {
   instances: Array<{ id: string; last_seen_at: string }> = [];
   currentSession: { id: string; nickname: string } | null = { id: 'session-nonah', nickname: 'nonah' };
   sent: Array<{ instanceId: string; content: string; sourceSessionId: string }> = [];
+  requestedSessionIds: string[] = [];
 
   constructor() {
     super('http://unused');
   }
 
-  override async getActiveSessionBySessionId() {
+  override async getActiveSessionBySessionId(sessionId: string) {
+    this.requestedSessionIds.push(sessionId);
     if (!this.currentSession) throw new Error('not registered');
     return { session: this.currentSession };
   }
@@ -59,6 +61,17 @@ describe('say_to_voice MCP tool', () => {
       content,
       sourceSessionId: 'session-nonah',
     }]);
+  });
+
+  it('attributes delivery to the hook-injected Codex caller', async () => {
+    delete process.env.KHEF_SESSION_ID;
+    client.currentSession = { id: 'session-darla', nickname: 'darla' };
+    client.instances = [{ id: 'instance-1', last_seen_at: '2026-09-18T00:00:00.000Z' }];
+
+    await call({ content: 'hello', caller_session_id: 'session-darla' });
+
+    expect(client.requestedSessionIds).toEqual(['session-darla']);
+    expect(client.sent[0].sourceSessionId).toBe('session-darla');
   });
 
   it('returns structured candidates instead of guessing among multiple instances', async () => {

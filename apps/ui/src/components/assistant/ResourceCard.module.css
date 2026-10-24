@@ -19,6 +19,9 @@
 .card[data-kind='config'] {
   --kind-accent: var(--warning);
 }
+.card[data-kind='output-style'] {
+  --kind-accent: var(--node-pattern);
+}
 
 .card:hover {
   border-color: var(--kind-accent);

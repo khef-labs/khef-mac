@@ -1,6 +1,7 @@
 import { spawn, IPty } from 'node-pty';
 import { AUGMENTED_PATH, getSpawnFailureMessage, NODE_PTY_SPAWN_HELPER, ensureNodePtySpawnHelperExecutable, ptyRuntimeLogger } from './pty-runtime';
 import type { PtyAttachResult, PtyDaemonRequest, PtyDaemonResponse } from './pty-daemon-types';
+import { emptyPtyInputState, observePtyInput, type PtyInputState } from './pty-input-state';
 
 ensureNodePtySpawnHelperExecutable();
 
@@ -10,6 +11,7 @@ interface ManagedPty {
   id: string;
   key: string;
   pty: IPty;
+  input: PtyInputState;
 }
 
 const ptysById = new Map<string, ManagedPty>();
@@ -23,7 +25,7 @@ function send(msg: PtyDaemonResponse): void {
 
 function registerPty(key: string, pty: IPty): ManagedPty {
   const id = key;
-  const managed: ManagedPty = { id, key, pty };
+  const managed: ManagedPty = { id, key, pty, input: emptyPtyInputState() };
   ptysById.set(id, managed);
   ptyIdsByKey.set(key, id);
 
@@ -140,8 +142,18 @@ function handleRequest(request: PtyDaemonRequest): void {
       case 'write': {
         const managed = ptysById.get(request.ptyId);
         if (!managed) throw new Error(`PTY not found: ${request.ptyId}`);
+        if (request.requireEmptyInput && managed.input.inputPending) {
+          throw new Error('Clear the terminal input before compacting or loading a summary.');
+        }
+        observePtyInput(managed.input, request.data);
         managed.pty.write(request.data);
         send({ type: 'response', requestId: request.requestId, ok: true });
+        return;
+      }
+      case 'input_pending': {
+        const managed = ptysById.get(request.ptyId);
+        if (!managed) throw new Error(`PTY not found: ${request.ptyId}`);
+        send({ type: 'response', requestId: request.requestId, ok: true, data: managed.input.inputPending });
         return;
       }
       case 'resize': {

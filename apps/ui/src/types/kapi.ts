@@ -68,6 +68,16 @@ export interface KapiFolder {
   updated_at: string
 }
 
+export interface KapiSection {
+  id: string
+  folder_id: string
+  parent_id: string | null
+  name: string
+  order_index: number
+  created_at: string
+  updated_at: string
+}
+
 export type KapiScriptLanguage = 'javascript' | 'shell'
 
 export interface KapiRequest {
@@ -106,6 +116,7 @@ export interface KapiEnvironment {
   handle: string
   name: string
   is_active: boolean
+  sort_order: number | null
   created_at: string
   updated_at: string
 }

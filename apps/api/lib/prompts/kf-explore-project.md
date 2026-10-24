@@ -1,3 +1,8 @@
+---
+name: kf-explore-project
+description: Explore a project's structure and persist useful operational knowledge in Khef.
+---
+
 # Explore Project
 
 Discover and document operational knowledge about a project. Scan configs, scripts, schemas, and structure to build a knowledge base that persists across sessions and prevents re-exploration.

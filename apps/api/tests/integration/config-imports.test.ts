@@ -203,6 +203,21 @@ describe('Config Import Discovery', () => {
     expect(importConfigs).toHaveLength(1);
   });
 
+  it('should prune missing global configs and imports when listing configs', async () => {
+    await app.inject({ method: 'POST', url: '/api/assistants/claude-code/discover' });
+
+    fs.rmSync(importedFilePath);
+    let listRes = await app.inject({ method: 'GET', url: '/api/assistants/claude-code/configs' });
+    expect(listRes.statusCode).toBe(200);
+    expect(listRes.json().configs.some((config: any) => config.path === importedFilePath)).toBe(false);
+    expect(listRes.json().configs.some((config: any) => config.path === claudeMdPath)).toBe(true);
+
+    fs.rmSync(claudeMdPath);
+    listRes = await app.inject({ method: 'GET', url: '/api/assistants/claude-code/configs' });
+    expect(listRes.statusCode).toBe(200);
+    expect(listRes.json().configs.some((config: any) => config.path === claudeMdPath)).toBe(false);
+  });
+
   it('should lazily discover configs for an assistant when listing its configs', async () => {
     // Note: list-assistants (/api/assistants) gates on CLI binary presence,
     // so we verify lazy discovery via the configs endpoint instead — same

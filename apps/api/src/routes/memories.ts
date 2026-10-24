@@ -44,6 +44,8 @@ import {
   isUuidLike,
   buildFallbackPlan,
   outerFilterConditions,
+  externalUrlFilterCondition,
+  normalizeExternalUrlForSearch,
   shouldExpandSparseStrictQuery,
   FALLBACK_RANK_FACTOR,
 } from '../utils/memory-search-sql';
@@ -134,7 +136,9 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
     const rq = request.query as any;
     const filterHandle: string | undefined = rq.handle;
     const filterName: string | undefined = rq.name;
-    const externalUrlFilter = external_url?.trim() || undefined;
+    const externalUrlFilter = external_url?.trim()
+      ? normalizeExternalUrlForSearch(external_url)
+      : undefined;
     const pinnedFilter: string | undefined = rq.pinned;
 
     // id_prefix: resolve memories by a leading slice of their UUID. Agents often
@@ -575,13 +579,7 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
         params.push(idPrefix + '%');
       }
       if (externalUrlFilter) {
-        conditions.push(`EXISTS (
-          SELECT 1 FROM memory_metadata mm_url
-          INNER JOIN metadata md_url ON mm_url.metadata_id = md_url.id
-          WHERE mm_url.memory_id = m.id
-            AND md_url.field = 'external-source-url'
-            AND mm_url.value = $${params.length + 1}
-        )`);
+        conditions.push(externalUrlFilterCondition(params.length + 1));
         params.push(externalUrlFilter);
       }
 
@@ -915,13 +913,7 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
         countParams.push(idPrefix + '%');
       }
       if (externalUrlFilter) {
-        countConditions.push(`EXISTS (
-          SELECT 1 FROM memory_metadata mm_url
-          INNER JOIN metadata md_url ON mm_url.metadata_id = md_url.id
-          WHERE mm_url.memory_id = m.id
-            AND md_url.field = 'external-source-url'
-            AND mm_url.value = $${countParams.length + 1}
-        )`);
+        countConditions.push(externalUrlFilterCondition(countParams.length + 1));
         countParams.push(externalUrlFilter);
       }
 
@@ -1152,6 +1144,7 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
         synced_claude: synced_claude_raw === true,
         synced_codex: synced_codex_raw === true,
         content_length: content_length_raw ?? 0,
+        created_at: memory.created_at,
         updated_at: memory.updated_at,
         content_excerpt: generateExcerpt(memory.content),
         // In fused modes the ordering value is the RRF score, not the lexical

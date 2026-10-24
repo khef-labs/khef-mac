@@ -26,7 +26,7 @@ export function ProjectsPage() {
   const [createError, setCreateError] = useState<string | null>(null)
   const [isCreating, setIsCreating] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
-  const [favoriteOnly, setFavoriteOnly] = useState(false)
+  const [favoriteOnly] = useState(false)
   const [contextMenu, setContextMenu] = useState<{
     project: Project
     position: { x: number; y: number }
@@ -205,6 +205,49 @@ export function ProjectsPage() {
     })
   }
 
+  const favoriteProjects = filteredProjects.filter((project) => project.is_favorite)
+  const otherProjects = filteredProjects.filter((project) => !project.is_favorite)
+
+  const renderProjectCard = (project: Project) => {
+    const displayName = project.display_name || project.name || project.handle
+    return (
+      <div
+        key={project.id}
+        class={clsx(cardStyles.card, cardStyles.interactive, styles.projectCard)}
+        role="link"
+        tabIndex={0}
+        data-testid="project-card"
+        data-project-id={project.id}
+        onClick={() => handleProjectClick(project.id)}
+        onKeyDown={(event) => handleProjectKeyDown(event, project.id)}
+        onContextMenu={(event) => handleContextMenu(event, project)}
+      >
+        <div class={styles.projectMain}>
+          <div class={styles.projectName}>{displayName}</div>
+          <div class={styles.projectHandle}>{project.handle}</div>
+        </div>
+        <button
+          type="button"
+          class={clsx(
+            styles.favoriteButton,
+            project.is_favorite && styles.favoriteButtonActive
+          )}
+          aria-label={project.is_favorite ? 'Unfavorite project' : 'Favorite project'}
+          aria-pressed={project.is_favorite}
+          data-project-id={project.id}
+          data-favorite={project.is_favorite ? 'true' : 'false'}
+          onClick={(event) => {
+            event.preventDefault()
+            event.stopPropagation()
+            toggleFavorite(project)
+          }}
+        >
+          <Star size={14} fill={project.is_favorite ? 'currentColor' : 'none'} />
+        </button>
+      </div>
+    )
+  }
+
   return (
     <div class={styles.page}>
       <div class={styles.header}>
@@ -235,18 +278,20 @@ export function ProjectsPage() {
         placeholder="Search projects..."
       />
 
-      <div class={styles.filterRow}>
-        <button
-          class={clsx(styles.favoriteToggle, favoriteOnly && styles.favoriteToggleActive)}
-          type="button"
-          aria-pressed={favoriteOnly}
-          data-testid="favorite-filter"
-          onClick={() => setFavoriteOnly((prev) => !prev)}
-        >
-          <Star size={16} fill={favoriteOnly ? 'currentColor' : 'none'} />
-          {favoriteOnly ? 'Favorites only' : 'Show favorites'}
-        </button>
-      </div>
+      {/* Favorites already have their own section. Keep this control available
+          in case a favorites-only view becomes useful again. */}
+      {/* <div class={styles.filterRow}>
+          <button
+            class={clsx(styles.favoriteToggle, favoriteOnly && styles.favoriteToggleActive)}
+            type="button"
+            aria-pressed={favoriteOnly}
+            data-testid="favorite-filter"
+            onClick={() => setFavoriteOnly((prev) => !prev)}
+          >
+            <Star size={16} fill={favoriteOnly ? 'currentColor' : 'none'} />
+            {favoriteOnly ? 'Showing favorites only' : 'Favorites only'}
+          </button>
+        </div> */}
 
       {showCreate && (
         <>
@@ -349,61 +394,45 @@ export function ProjectsPage() {
 
       {error && <div class={styles.error}>{error}</div>}
 
-      <div class={styles.list}>
-        {filteredProjects.length > 0 ? (
-          filteredProjects.map((project) => {
-            const displayName = project.display_name || project.name || project.handle
-            return (
-              <div
-                key={project.id}
-                class={clsx(cardStyles.card, cardStyles.interactive, styles.projectCard)}
-                role="link"
-                tabIndex={0}
-                data-testid="project-card"
-                data-project-id={project.id}
-                onClick={() => handleProjectClick(project.id)}
-                onKeyDown={(event) => handleProjectKeyDown(event, project.id)}
-                onContextMenu={(event) => handleContextMenu(event, project)}
-              >
-                <div class={styles.projectMain}>
-                  <div class={styles.projectName}>{displayName}</div>
-                  <div class={styles.projectHandle}>{project.handle}</div>
-                </div>
-                <button
-                  type="button"
-                  class={clsx(
-                    styles.favoriteButton,
-                    project.is_favorite && styles.favoriteButtonActive
-                  )}
-                  aria-label={project.is_favorite ? 'Unfavorite project' : 'Favorite project'}
-                  aria-pressed={project.is_favorite}
-                  data-project-id={project.id}
-                  data-favorite={project.is_favorite ? 'true' : 'false'}
-                  onClick={(event) => {
-                    event.preventDefault()
-                    event.stopPropagation()
-                    toggleFavorite(project)
-                  }}
-                >
-                  <Star size={14} fill={project.is_favorite ? 'currentColor' : 'none'} />
-                </button>
+      {filteredProjects.length > 0 ? (
+        <div class={styles.projectSections}>
+          {favoriteProjects.length > 0 && (
+            <section class={styles.projectSection} data-testid="favorite-projects-section">
+              <div class={styles.sectionHeader}>
+                <h2 class={styles.sectionTitle}>Favorites</h2>
+                <span class={styles.sectionCount}>{favoriteProjects.length}</span>
               </div>
-            )
-          })
-        ) : (
-          <div class={styles.empty}>
-            {!projectsLoaded
-              ? 'Loading projects...'
-              : searchQuery
-                ? favoriteOnly
-                  ? 'No favorites match your search'
-                  : 'No projects match your search'
-                : favoriteOnly
-                  ? 'No favorites yet'
-                  : 'No projects yet'}
-          </div>
-        )}
-      </div>
+              <div class={styles.list}>
+                {favoriteProjects.map(renderProjectCard)}
+              </div>
+            </section>
+          )}
+
+          {!favoriteOnly && otherProjects.length > 0 && (
+            <section class={styles.projectSection} data-testid="other-projects-section">
+              <div class={styles.sectionHeader}>
+                <h2 class={styles.sectionTitle}>Other Projects</h2>
+                <span class={styles.sectionCount}>{otherProjects.length}</span>
+              </div>
+              <div class={styles.list}>
+                {otherProjects.map(renderProjectCard)}
+              </div>
+            </section>
+          )}
+        </div>
+      ) : (
+        <div class={styles.empty}>
+          {!projectsLoaded
+            ? 'Loading projects...'
+            : searchQuery
+              ? favoriteOnly
+                ? 'No favorites match your search'
+                : 'No projects match your search'
+              : favoriteOnly
+                ? 'No favorites yet'
+                : 'No projects yet'}
+        </div>
+      )}
 
       {contextMenu && (
         <ProjectContextMenu

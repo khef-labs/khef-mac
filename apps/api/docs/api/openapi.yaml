@@ -77,9 +77,15 @@ tags:
     description: Database seeding (memory types, statuses, definitions, memories)
   - name: dbx
     description: Database Explorer — connections, schema browsing, ad-hoc queries, saved queries with parameters and snapshots
+  - name: kapi
+    description: Saved API requests organized into service folders and sections
   - name: artifacts
     description: Claude Artifact classification and import
 paths:
+  /api/kapi/folders/{id}/sections:
+    $ref: paths/kapi.yaml#/FolderSections
+  /api/kapi/sections/{id}:
+    $ref: paths/kapi.yaml#/SectionById
   /health:
     $ref: paths/health.yaml#/Health
   /api/projects:
@@ -370,6 +376,10 @@ paths:
     $ref: paths/synced-sessions.yaml#/SyncedSessionContextBudget
   /api/sessions/{id}/summary:
     $ref: paths/synced-sessions.yaml#/SyncedSessionsByIdSummary
+  /api/sessions/{id}/compact-summary:
+    $ref: paths/compact-summary.yaml#/CompactSummary
+  /api/sessions/{id}/compactions/{eventAt}/summary:
+    $ref: paths/synced-sessions.yaml#/SyncedSessionCompactionSummary
   /api/sessions/{id}/summary/export:
     $ref: paths/synced-sessions.yaml#/SyncedSessionsByIdSummaryExport
   /api/sessions/{id}/summary/snapshots/{snapshotId}:

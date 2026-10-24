@@ -99,9 +99,49 @@ export function useContentSearch({
       !normalizedHeading.includes(normalizedQuery) &&
       /```|~~~/.test(hit.excerpt)
 
+    root.querySelectorAll<HTMLElement>('[data-memory-search-active="true"]').forEach((match) => {
+      delete match.dataset.memorySearchActive
+    })
+
+    const normalizedMatchText = hit && memory
+      ? memory.content.slice(hit.match_start, hit.match_end).trim().toLocaleLowerCase()
+      : ''
+
+    const findMarkedMatch = (anchor?: HTMLElement): HTMLElement | null => {
+      const marks = Array.from(root.querySelectorAll<HTMLElement>('[data-memory-search-match="true"]'))
+      if (marks.length === 0) return null
+
+      let candidates = marks
+      if (anchor?.matches(headingSelector)) {
+        const anchorLevel = Number(anchor.tagName.slice(1))
+        candidates = []
+        let current: Element | null = anchor
+        while (current) {
+          if (current !== anchor && current.matches(headingSelector)) {
+            const currentLevel = Number(current.tagName.slice(1))
+            if (currentLevel <= anchorLevel) break
+          }
+          if (current.matches('[data-memory-search-match="true"]')) {
+            candidates.push(current as HTMLElement)
+          }
+          candidates.push(...Array.from(
+            current.querySelectorAll<HTMLElement>('[data-memory-search-match="true"]')
+          ))
+          current = current.nextElementSibling
+        }
+      }
+
+      return candidates.find((mark) =>
+        !normalizedMatchText || mark.textContent?.trim().toLocaleLowerCase() === normalizedMatchText
+      ) ?? candidates[0] ?? null
+    }
+
     const scrollToElement = (el: HTMLElement, id?: string) => {
       tocClickActiveUntilRef.current = Date.now() + 1000
-      el.scrollIntoView({ block: 'start', behavior: 'smooth' })
+      const markedMatch = findMarkedMatch(el)
+      const scrollTarget = markedMatch ?? el
+      scrollTarget.scrollIntoView({ block: markedMatch ? 'center' : 'start', behavior: 'smooth' })
+      if (markedMatch) markedMatch.dataset.memorySearchActive = 'true'
       const activeId = id || el.id
       if (activeId) setActiveHeadingId(activeId)
     }
@@ -179,6 +219,13 @@ export function useContentSearch({
       return
     }
 
+    const markedMatch = findMarkedMatch()
+    if (markedMatch) {
+      markedMatch.scrollIntoView({ block: 'center', behavior: 'smooth' })
+      markedMatch.dataset.memorySearchActive = 'true'
+      return
+    }
+
     console.warn('[content-search] no scroll target', {
       memoryId: memory?.id,
       heading: section.heading,
@@ -192,7 +239,7 @@ export function useContentSearch({
     } else {
       container.scrollIntoView({ block: 'start', behavior: 'smooth' })
     }
-  }, [tocItems, contentRef, tocClickActiveUntilRef, setActiveHeadingId, memory?.id, contentSearchQuery])
+  }, [tocItems, contentRef, tocClickActiveUntilRef, setActiveHeadingId, memory, contentSearchQuery])
 
   return {
     isContentSearchOpen,

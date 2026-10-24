@@ -1,6 +1,6 @@
 ---
 name: search-khef
-description: This skill should be used when the user says "sss", "search khef", "search source code", "search commits", "search memories", "search sessions", "find in code", "find in khef", or needs to search across khef's indexed knowledge (source code, commits, memories, sessions, slack).
+description: This skill should be used when the user says "search khef", "search source code", "search commits", "search memories", "search sessions", "find in code", "find in khef", or needs to search across khef's indexed knowledge (source code, commits, memories, sessions, slack).
 ---
 
 # Search Khef

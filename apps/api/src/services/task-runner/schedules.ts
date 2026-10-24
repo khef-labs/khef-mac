@@ -19,7 +19,7 @@
 
 import { query, querySingle } from '../../db/client';
 import { logger } from '../../lib/logger';
-import { computeDueOccurrences, computeNext, MisfirePolicy } from './cron';
+import { computeDueOccurrences, computeNextAfterDue, MisfirePolicy } from './cron';
 import {
   createAndRunKdagJobFromRequest,
   KdagJobRequestBody,
@@ -67,7 +67,7 @@ const EMPTY: ProcessSchedulesResult = {
   firesFailedToRun: 0,
 };
 
-export async function processSchedules(): Promise<ProcessSchedulesResult> {
+export async function processSchedules(scheduleId?: string): Promise<ProcessSchedulesResult> {
   const result = { ...EMPTY };
   const now = new Date();
 
@@ -77,7 +77,9 @@ export async function processSchedules(): Promise<ProcessSchedulesResult> {
        FROM kdag.schedules
       WHERE enabled = true
         AND next_run_at <= NOW()
-      ORDER BY next_run_at ASC`
+        ${scheduleId ? 'AND id = $1' : ''}
+      ORDER BY next_run_at ASC`,
+    scheduleId ? [scheduleId] : []
   );
 
   result.schedulesExamined = due.length;
@@ -185,7 +187,7 @@ export async function processSchedules(): Promise<ProcessSchedulesResult> {
     // Advance next_run_at unconditionally. Failed fires are visible in the
     // ledger; they do not block future occurrences.
     try {
-      const newNext = computeNext(row.cron_expression, row.timezone, now);
+      const newNext = computeNextAfterDue(row.cron_expression, row.timezone, row.next_run_at, now);
       await query(`UPDATE kdag.schedules SET next_run_at = $2 WHERE id = $1`, [row.id, newNext]);
     } catch (err) {
       log.error(

@@ -888,7 +888,9 @@ export function StatsPage() {
       {activeTab === 'usage' && (
         <div class={styles.tabContent} data-testid="stats-page--usage-tab">
           <UsageAssistantSelector value={usageAssistant} onChange={handleUsageAssistantChange} />
-          {claude_usage && claude_usage.total_sessions > 0 ? (
+          {claude_usage && (claude_usage.total_sessions > 0 || claude_usage.total_input_tokens > 0 ||
+            claude_usage.total_output_tokens > 0 || claude_usage.total_cache_read_tokens > 0 ||
+            claude_usage.total_cache_creation_tokens > 0) ? (
             <>
               {/* KPI Row */}
               <div class={styles.cardGrid}>
@@ -962,10 +964,10 @@ export function StatsPage() {
                 {/* Model distribution */}
                 {claude_usage.by_model.length > 0 && (
                   <div class={styles.section}>
-                    <h2 class={styles.sectionTitle}>Model Distribution</h2>
+                    <h2 class={styles.sectionTitle}>Token Distribution by Model</h2>
                     {(() => {
-                      const models = claude_usage!.by_model.filter((m) => m.session_count > 0)
-                      const totalSessions = models.reduce((s, m) => s + m.session_count, 0)
+                      const models = claude_usage!.by_model.filter((m) => m.total_tokens > 0)
+                      const totalTokens = models.reduce((s, m) => s + m.total_tokens, 0)
                       // SVG donut
                       const size = 140
                       const cx = size / 2
@@ -979,7 +981,7 @@ export function StatsPage() {
                         <div class={styles.donutContainer}>
                           <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
                             {models.map((m) => {
-                              const pct = m.session_count / totalSessions
+                              const pct = m.total_tokens / totalTokens
                               const dash = pct * circumference
                               const gap = circumference - dash
                               const color = getModelColor(m.model)
@@ -1000,12 +1002,12 @@ export function StatsPage() {
                               offset += dash
                               return segment
                             })}
-                            <text x={cx} y={cy - 4} text-anchor="middle" class={styles.donutCenter}>{totalSessions}</text>
-                            <text x={cx} y={cy + 12} text-anchor="middle" class={styles.donutCenterSub}>sessions</text>
+                            <text x={cx} y={cy - 4} text-anchor="middle" class={styles.donutCenter}>{formatTokens(totalTokens)}</text>
+                            <text x={cx} y={cy + 12} text-anchor="middle" class={styles.donutCenterSub}>tokens</text>
                           </svg>
                           <div class={styles.donutLegend}>
                             {models.map((m) => {
-                              const pct = Math.round((m.session_count / totalSessions) * 100)
+                              const pct = Math.round((m.total_tokens / totalTokens) * 100)
                               return (
                                 <div key={m.model} class={styles.donutLegendItem}>
                                   <span class={styles.donutLegendDot} style={{ backgroundColor: getModelColor(m.model) }} />

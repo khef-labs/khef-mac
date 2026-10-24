@@ -45,6 +45,12 @@ export function TodayUsageCard({ usage }: TodayUsageCardProps) {
   const maxHour = Math.max(...usage.by_hour.map((entry) => entry.spend_usd), 0.01)
   const quota = usage.provider_quota?.primary ?? null
   const unpriced = new Set(usage.unpriced_models.map((model) => model.model))
+  const input = usage.by_model.reduce((total, model) => total + model.input_tokens, 0)
+  const cacheRead = usage.by_model.reduce((total, model) => total + model.cache_read_tokens, 0)
+  const cacheCreated = usage.by_model.reduce((total, model) => total + model.cache_creation_tokens, 0)
+  const cacheHitRate = input + cacheRead + cacheCreated > 0
+    ? `${Math.round((cacheRead / (input + cacheRead + cacheCreated)) * 100)}%`
+    : '—'
 
   return (
     <section class={styles.card} data-testid="stats-page--today-card">
@@ -115,6 +121,9 @@ export function TodayUsageCard({ usage }: TodayUsageCardProps) {
 
       <div class={styles.stats}>
         <div class={styles.stat}><span>Spend</span><strong>{money(usage.spend_usd)}</strong></div>
+        <div class={styles.stat} title="Cache reads divided by all input tokens, including cache writes">
+          <span>Cache hit rate</span><strong data-testid="stats-page--today-cache-hit-rate">{cacheHitRate}</strong>
+        </div>
         <div class={styles.stat}><span>Burn rate</span><strong>{money(usage.burn_rate_usd_per_hour)}/hr</strong></div>
         <div class={styles.stat}><span>Projected</span><strong>{money(usage.projected_usd)}</strong></div>
         <div class={styles.stat}><span>Local day resets in</span><strong>{formatCountdown(usage.seconds_until_reset)}</strong></div>
@@ -152,7 +161,14 @@ export function TodayUsageCard({ usage }: TodayUsageCardProps) {
           {usage.top_sessions.map((session) => (
             <div class={styles.modelRow} key={`${session.nickname}:${session.project ?? ''}`}>
               <span>{session.nickname}{session.project ? ` · ${session.project}` : ''}</span>
-              <strong>{money(session.spend_usd)}</strong>
+              <div class={styles.sessionMetrics}>
+                <span class={styles.sessionCacheRate} title="Today's cache reads divided by all input tokens, including cache writes">
+                  Cache {session.cache_hit_rate == null ? '—' : `${Math.round(session.cache_hit_rate * 100)}%`}
+                </span>
+                <strong title={session.estimated_cost_complete ? undefined : 'API-equivalent cost unavailable for this session’s model'}>
+                  {session.estimated_cost_complete ? money(session.spend_usd) : '—'}
+                </strong>
+              </div>
             </div>
           ))}
         </div>
@@ -166,9 +182,9 @@ export function TodayUsageCard({ usage }: TodayUsageCardProps) {
       )}
 
       <p class={styles.footnote}>
-        {usage.assistant_label} only, bucketed by per-turn timestamps in {usage.timezone}. Dollar figures use
-        published API token rates and may not match subscription accounting. The local-day totals ignore the
-        project and range filters above.
+        {usage.assistant_label} session turns{usage.assistant === 'claude-code' ? ' and recorded kdag Claude prompt calls' : ''} in {usage.timezone}. Dollar figures use
+        published API token rates and may not match subscription accounting. Top sessions lists sessions only.
+        The local-day totals ignore the project and range filters above.
       </p>
     </section>
   )

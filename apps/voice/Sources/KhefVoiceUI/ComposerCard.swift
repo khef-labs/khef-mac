@@ -238,6 +238,8 @@ struct ComposerCard: View {
             }
 
             TextEditor(text: $viewModel.transcript)
+                // Same as the reply list: no permanent scroller track with a mouse.
+                .scrollIndicators(.never)
                 .font(.system(size: 13))
                 .lineSpacing(6)
                 .scrollContentBackground(.hidden)
@@ -245,7 +247,8 @@ struct ComposerCard: View {
                 .foregroundStyle(Theme.Palette.textPrimary)
                 .padding(.horizontal, 9)
                 .padding(.vertical, 6)
-                .padding(.trailing, 20)
+                // Room for the Clear label so text never runs under it.
+                .padding(.trailing, 40)
 
             // On the box it acts on, top-right, where a field's clear control
             // belongs. In the button row it read as one more action among five
@@ -259,10 +262,12 @@ struct ComposerCard: View {
 
     private var clearButton: some View {
         Button(action: viewModel.clearTranscript) {
-            Image(systemName: "xmark.circle.fill")
-                .font(.system(size: 13))
+            // Same labeled control as the session filter's Clear button.
+            Text("Clear")
+                .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(Theme.Palette.textTertiary)
-                .frame(width: 22, height: 22)
+                .padding(.horizontal, 6)
+                .frame(height: 20)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

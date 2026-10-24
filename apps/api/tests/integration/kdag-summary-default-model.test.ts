@@ -64,6 +64,15 @@ describe('summary.defaultModel fallback on kdag run creation', () => {
     clearSettingsCache();
   }
 
+  async function setCodexDefaultModel(value: string) {
+    await client.query(
+      `INSERT INTO settings (key, value, value_type) VALUES ('summary.codexDefaultModel', $1, 'string')
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+      [value]
+    );
+    clearSettingsCache();
+  }
+
   /** Insert a session with two chunks so full-mode summary creation succeeds. */
   async function newSessionWithChunks(label: string): Promise<string> {
     const fileUuid = crypto.randomUUID();
@@ -160,11 +169,11 @@ describe('summary.defaultModel fallback on kdag run creation', () => {
     expect(await runJobAndGetModel(jobId, { model: 'claude-explicit-pick' })).toBe('claude-explicit-pick');
   });
 
-  it('preserves CLI-default behavior when the setting is blank', async () => {
+  it('uses Sonnet when the setting is blank', async () => {
     await setSummaryDefaultModel('');
     const sessionDbId = await newSessionWithChunks('blank');
     const jobId = await createSummaryJob(sessionDbId);
-    expect(await runJobAndGetModel(jobId, {})).toBeUndefined();
+    expect(await runJobAndGetModel(jobId, {})).toBe('sonnet');
   });
 
   it('does not apply the setting to non-summary jobs', async () => {
@@ -180,19 +189,27 @@ describe('summary.defaultModel fallback on kdag run creation', () => {
     await client.query('DELETE FROM kdag.jobs WHERE id = $1', [jobId]);
   });
 
-  it('does not apply the setting when the job assistant is not claude-code', async () => {
+  it('uses the Codex default for Codex summary jobs', async () => {
     expect(codexExists).toBe(true); // codex-cli is seeded by migrations
     await setSummaryDefaultModel(SETTING_MODEL);
+    await setCodexDefaultModel('gpt-6-astra');
     const sessionDbId = await newSessionWithChunks('codex');
     const jobId = await createSummaryJob(sessionDbId, { assistant_handle: 'codex-cli' });
-    expect(await runJobAndGetModel(jobId, {})).toBeUndefined();
+    expect(await runJobAndGetModel(jobId, {})).toBe('gpt-6-astra');
   });
 
-  it('resolveSummaryModelFallback trims whitespace-only settings to undefined', async () => {
+  it('lets an explicit Codex model win over the Codex default', async () => {
+    await setCodexDefaultModel('gpt-6.1-sol');
+    const sessionDbId = await newSessionWithChunks('codex-explicit');
+    const jobId = await createSummaryJob(sessionDbId, { assistant_handle: 'codex-cli' });
+    expect(await runJobAndGetModel(jobId, { model: 'gpt-6-astra' })).toBe('gpt-6-astra');
+  });
+
+  it('resolveSummaryModelFallback uses Sonnet for whitespace-only settings', async () => {
     await setSummaryDefaultModel('   ');
     const sessionDbId = await newSessionWithChunks('whitespace');
     const jobId = await createSummaryJob(sessionDbId);
-    expect(await resolveSummaryModelFallback(jobId)).toBeUndefined();
+    expect(await resolveSummaryModelFallback(jobId)).toBe('sonnet');
   });
 
   it('applies the setting on the createAndRun path and persists it on the run row', async () => {

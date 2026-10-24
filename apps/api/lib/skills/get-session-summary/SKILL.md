@@ -1,6 +1,6 @@
 ---
 name: get-session-summary
-description: This skill should be used when the user asks for the "session summary", "get session summary", "fetch the summary", "/get-session-summary", or wants the archived summary snapshot of the current session (or another session by nickname) loaded into context. It always requires a get_session_summary tool call. Never answer from context, and never from a /compact continuation summary. Reply with a short acknowledgement, not the summary text.
+description: Use when the user asks for the "session summary", "get session summary", "fetch the summary", invokes /get-session-summary or $get-session-summary, or wants an archived session summary snapshot loaded into context. Always call get_session_summary; never answer from context or a compaction continuation.
 ---
 
 # Get Session Summary
@@ -11,11 +11,11 @@ The point of the call is to load the snapshot into your context so you can conti
 
 ## Read this first: the compaction trap
 
-This command is usually run right after `/compact`. At that moment your context holds a compaction summary, a continuation note Claude Code wrote so you could keep working. It is NOT what this skill returns.
+This skill is often run just after context compaction. At that moment your context may hold a continuation note written during compaction. It is NOT what this skill returns.
 
 | | Compaction summary | Session summary snapshot |
 |---|---|---|
-| Written by | Claude Code during /compact | The `session_summary` kdag job |
+| Written by | The assistant during compaction | The `session_summary` kdag job |
 | Lives in | Your context window | `session_summary_snapshots` in Postgres |
 | Shown at | Nowhere in the UI | `/sessions/:id/summaries`, top row, `current` badge |
 
@@ -24,9 +24,11 @@ Answering from the compaction summary is the exact failure this skill exists to 
 ## Steps
 
 1. Call `get_session_summary` before writing any prose.
-   - No `$ARGUMENTS`: `get_session_summary()` (auto-resolves the current session).
-   - Nickname in `$ARGUMENTS` (e.g. `lotti`): `get_session_summary(nickname: "lotti")`.
-2. Read the whole result. It is now your source of truth for what happened earlier in the session; prefer it over the compaction summary when they disagree.
+   - No session identifier in the current request: `get_session_summary()` (auto-resolves the current session).
+   - A nickname in the current request (e.g. `lotti`): `get_session_summary(nickname: "lotti")`.
+2. Read the whole snapshot. It is now your source of truth for what happened earlier in the session; prefer it over the compaction summary when they disagree.
+   - If the tool result is too large and gives you a saved file path, read that file in successive chunks through its final line before replying. Reading its opening and handoff sections, or grepping its headings, does not count as reading the snapshot.
+   - If the full snapshot is unavailable, say that it was not fully loaded instead of claiming you read it.
 3. Reply with a short acknowledgement, at most five lines, copied from the tool result:
    - the snapshot id, generated date, and snapshot count from the header
    - one line naming the last item under "Current State / Handoff" or "Next Steps", so the user can see you read the right snapshot

@@ -915,27 +915,76 @@ async function gatherUsage(f: ResolvedFilters, assistant: UsageAssistant = 'clau
       LIMIT 10`, params),
   ]);
 
-  const totalInput = parseInt(totals?.total_input || '0', 10);
-  const totalOutput = parseInt(totals?.total_output || '0', 10);
-  const totalCacheCreation = parseInt(totals?.total_cache_creation || '0', 10);
-  const totalCacheRead = parseInt(totals?.total_cache_read || '0', 10);
+  const kdagFilters = ['u.assistant_handle = $1'];
+  const kdagParams: (string | Date)[] = [assistant];
+  if (projectId) {
+    kdagParams.push(projectId);
+    kdagFilters.push(`u.project_id = $${kdagParams.length}`);
+  }
+  if (since) {
+    kdagParams.push(since);
+    kdagFilters.push(`u.recorded_at >= $${kdagParams.length}`);
+  }
+  if (until) {
+    kdagParams.push(until);
+    kdagFilters.push(`u.recorded_at <= $${kdagParams.length}`);
+  }
+  const kdagWhere = `WHERE ${kdagFilters.join(' AND ')}`;
+  type KdagUsageRow = {
+    project_id: string | null; project_handle: string; project_name: string;
+    model: string; total_input: string; total_output: string;
+    total_cache_creation: string; total_cache_read: string;
+  };
+  const [kdagUsage, kdagWeekly] = await Promise.all([
+    query<KdagUsageRow>(`
+      SELECT u.project_id::text, COALESCE(p.handle, 'unlinked') AS project_handle,
+        COALESCE(p.display_name, p.name, 'Unlinked') AS project_name, u.model,
+        SUM(u.input_tokens)::text AS total_input,
+        SUM(u.output_tokens)::text AS total_output,
+        SUM(u.cache_creation_tokens)::text AS total_cache_creation,
+        SUM(u.cache_read_tokens)::text AS total_cache_read
+      FROM kdag.prompt_usage u
+      LEFT JOIN projects p ON p.id = u.project_id
+      ${kdagWhere}
+      GROUP BY u.project_id, p.handle, p.display_name, p.name, u.model`, kdagParams),
+    query<{ week: string; input_tokens: string; output_tokens: string; cache_read_tokens: string }>(`
+      SELECT date_trunc('week', u.recorded_at)::date::text AS week,
+        SUM(u.input_tokens)::text AS input_tokens,
+        SUM(u.output_tokens)::text AS output_tokens,
+        SUM(u.cache_read_tokens)::text AS cache_read_tokens
+      FROM kdag.prompt_usage u
+      ${kdagWhere} AND u.recorded_at >= NOW() - INTERVAL '12 weeks'
+      GROUP BY date_trunc('week', u.recorded_at)`, kdagParams),
+  ]);
 
-  const cacheHitRate = (totalCacheRead + totalCacheCreation) > 0
-    ? totalCacheRead / (totalCacheRead + totalCacheCreation)
+  const totalInput = parseInt(totals?.total_input || '0', 10) + kdagUsage.reduce((sum, r) => sum + parseInt(r.total_input, 10), 0);
+  const totalOutput = parseInt(totals?.total_output || '0', 10) + kdagUsage.reduce((sum, r) => sum + parseInt(r.total_output, 10), 0);
+  const totalCacheCreation = parseInt(totals?.total_cache_creation || '0', 10) + kdagUsage.reduce((sum, r) => sum + parseInt(r.total_cache_creation, 10), 0);
+  const totalCacheRead = parseInt(totals?.total_cache_read || '0', 10) + kdagUsage.reduce((sum, r) => sum + parseInt(r.total_cache_read, 10), 0);
+
+  const cacheHitRate = (totalInput + totalCacheRead + totalCacheCreation) > 0
+    ? totalCacheRead / (totalInput + totalCacheRead + totalCacheCreation)
     : 0;
 
   const unpriced = new Map<string, UnpricedUsageModel>();
   let estimatedCost = 0;
-  const modelRows = byModel.map((r) => {
-    const input = parseInt(r.total_input, 10);
-    const output = parseInt(r.total_output, 10);
-    const cacheRead = parseInt(r.total_cache_read, 10);
-    const cacheCreate = parseInt(r.total_cache_creation, 10);
-    const estimate = estimateCostWithStatus(r.model, input, output, cacheRead, cacheCreate);
+  const modelTotals = new Map<string, { session_count: number; input: number; output: number; cacheRead: number; cacheCreate: number }>();
+  for (const r of [...byModel, ...kdagUsage]) {
+    const current = modelTotals.get(r.model) ?? { session_count: 0, input: 0, output: 0, cacheRead: 0, cacheCreate: 0 };
+    current.session_count += 'session_count' in r ? parseInt(r.session_count, 10) : 0;
+    current.input += parseInt(r.total_input, 10);
+    current.output += parseInt(r.total_output, 10);
+    current.cacheRead += parseInt(r.total_cache_read, 10);
+    current.cacheCreate += parseInt(r.total_cache_creation, 10);
+    modelTotals.set(r.model, current);
+  }
+  const modelRows = [...modelTotals].map(([model, counts]) => {
+    const { input, output, cacheRead, cacheCreate } = counts;
+    const estimate = estimateCostWithStatus(model, input, output, cacheRead, cacheCreate);
     estimatedCost += estimate.cost;
     if (!estimate.priced) {
-      unpriced.set(r.model, {
-        model: r.model,
+      unpriced.set(model, {
+        model,
         input_tokens: input,
         output_tokens: output,
         cache_read_tokens: cacheRead,
@@ -943,9 +992,9 @@ async function gatherUsage(f: ResolvedFilters, assistant: UsageAssistant = 'clau
       });
     }
     return {
-      model: r.model,
-      session_count: parseInt(r.session_count, 10),
-      total_tokens: parseInt(r.total_tokens, 10),
+      model,
+      session_count: counts.session_count,
+      total_tokens: input + output,
       estimated_cost: Math.round(estimate.cost * 100) / 100,
       priced: estimate.priced,
     };
@@ -982,6 +1031,35 @@ async function gatherUsage(f: ResolvedFilters, assistant: UsageAssistant = 'clau
     project.estimated_cost_complete &&= estimate.priced;
     projects.set(key, project);
   }
+  for (const row of kdagUsage) {
+    const key = row.project_id ?? 'unlinked';
+    const project = projects.get(key) ?? {
+      id: row.project_id,
+      project: row.project_handle,
+      name: row.project_name,
+      session_count: 0,
+      total_tokens: 0,
+      estimated_cost: 0,
+      estimated_cost_complete: true,
+    };
+    const input = parseInt(row.total_input, 10);
+    const output = parseInt(row.total_output, 10);
+    const cacheRead = parseInt(row.total_cache_read, 10);
+    const cacheCreate = parseInt(row.total_cache_creation, 10);
+    const estimate = estimateCostWithStatus(row.model, input, output, cacheRead, cacheCreate);
+    project.total_tokens += input + output;
+    project.estimated_cost += estimate.cost;
+    project.estimated_cost_complete &&= estimate.priced;
+    projects.set(key, project);
+  }
+  const weeklyTotals = new Map<string, { week: string; input_tokens: number; output_tokens: number; cache_read_tokens: number }>();
+  for (const row of [...weeklyUsage, ...kdagWeekly]) {
+    const week = weeklyTotals.get(row.week) ?? { week: row.week, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0 };
+    week.input_tokens += parseInt(row.input_tokens, 10);
+    week.output_tokens += parseInt(row.output_tokens, 10);
+    week.cache_read_tokens += parseInt(row.cache_read_tokens, 10);
+    weeklyTotals.set(row.week, week);
+  }
 
   return {
     assistant,
@@ -1000,12 +1078,7 @@ async function gatherUsage(f: ResolvedFilters, assistant: UsageAssistant = 'clau
       .map((project) => ({ ...project, estimated_cost: Math.round(project.estimated_cost * 100) / 100 }))
       .sort((a, b) => b.total_tokens - a.total_tokens)
       .slice(0, 10),
-    weekly_usage: weeklyUsage.map((r) => ({
-      week: r.week,
-      input_tokens: parseInt(r.input_tokens, 10),
-      output_tokens: parseInt(r.output_tokens, 10),
-      cache_read_tokens: parseInt(r.cache_read_tokens, 10),
-    })),
+    weekly_usage: [...weeklyTotals.values()].sort((a, b) => a.week.localeCompare(b.week)),
     recent_sessions: recentSessions.map((r) => ({
       nickname: r.nickname,
       project: r.project_handle,

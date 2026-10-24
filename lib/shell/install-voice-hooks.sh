@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install the Khef voice hooks for Codex.
+# Install Khef's Codex hooks: session registration, compaction, caller identity, and voice.
 #
 # OWNS ONE FILE: $CODEX_HOME/hooks.json. It never reads, writes, or parses the
 # user's config.toml.
@@ -29,17 +29,23 @@
 #
 # Usage:
 #   install-voice-hooks.sh [--codex-home DIR] [--api URL] [--check] [--uninstall]
+#                          [--optional] [--nonfatal-untrusted]
 #
 #     --check      report status, change nothing
 #     --uninstall  delete the owned file
+#     --optional   skip successfully when the Codex CLI is not installed
+#     --nonfatal-untrusted  install and warn, but return success pending trust
 #
 # Exit codes: 0 ready · 1 installed but not trusted · 2 not installed · 3 error.
 
 set -uo pipefail
 
 CODEX_HOME_DIR="${CODEX_HOME:-$HOME/.codex}"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 API="${KHEF_API_URL:-${KHEF_API:-http://localhost:3201}}"
 MODE="install"
+NONFATAL_UNTRUSTED=0
+OPTIONAL=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -47,10 +53,17 @@ while [ $# -gt 0 ]; do
     --api)        API="$2"; shift 2 ;;
     --check)      MODE="check"; shift ;;
     --uninstall)  MODE="uninstall"; shift ;;
+    --nonfatal-untrusted) NONFATAL_UNTRUSTED=1; shift ;;
+    --optional) OPTIONAL=1; shift ;;
     -h|--help)    sed -n '2,36p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 3 ;;
   esac
 done
+
+if [ "$OPTIONAL" -eq 1 ] && ! command -v codex >/dev/null 2>&1; then
+  echo "khef Codex hooks: skipped — codex is not installed."
+  exit 0
+fi
 
 HOOKS_FILE="$CODEX_HOME_DIR/hooks.json"
 
@@ -60,7 +73,7 @@ HOOKS_FILE="$CODEX_HOME_DIR/hooks.json"
 # http(s), host, optional port, optional plain path — no quotes, spaces,
 # semicolons, backticks, $, &, | or newlines.
 if ! printf '%s' "$API" | grep -qE '^https?://[A-Za-z0-9._-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$'; then
-  echo "khef voice hooks: refusing to use API base '$API'." >&2
+  echo "khef Codex hooks: refusing to use API base '$API'." >&2
   echo "  It must be a plain http(s) URL — no quotes, spaces, or shell" >&2
   echo "  metacharacters, because it is embedded in the generated hook command." >&2
   exit 3
@@ -72,7 +85,8 @@ fi
 # custom top-level key is not merely ignored: it makes the whole document fail
 # to load, silently. An earlier version used a "khef_managed": true field and
 # every hook in the file vanished from hooks/list with no error reported.
-MANAGED_MARKER="Khef voice reply hooks (managed by khef)"
+MANAGED_MARKER="Khef Codex hooks (managed by khef)"
+LEGACY_MANAGED_MARKER="Khef voice reply hooks (managed by khef)"
 
 # Ownership, decided by PARSING the file — never by grep.
 #
@@ -93,20 +107,34 @@ except Exception:
 if not isinstance(doc, dict):
     sys.exit(1)
 desc = doc.get("description")
-sys.exit(0 if isinstance(desc, str) and desc.startswith(sys.argv[2]) else 1)
-' "$f" "$MANAGED_MARKER" 2>/dev/null
+markers = sys.argv[2:]
+sys.exit(0 if isinstance(desc, str) and any(desc.startswith(m) for m in markers) else 1)
+' "$f" "$MANAGED_MARKER" "$LEGACY_MANAGED_MARKER" 2>/dev/null
 }
 
 
 # ── The hook commands ────────────────────────────────────────────────────
 #
-# Same shape as the Claude hooks already in use: arm on a marked prompt,
-# complete on stop. Both bounded and fail-open, so khef being unreachable can
-# never block a Codex turn.
+# Registration is repeated at SessionStart and UserPromptSubmit because a new
+# rollout file may not exist early enough for the first event. The transcript's
+# embedded originator filters out `codex_exec` helper sessions. All network
+# calls are bounded and fail-open.
+
+register_command() {
+  cat <<EOF
+INPUT=\$(cat); SID=\$(printf '%s' "\$INPUT" | jq -r '.session_id // empty'); TP=\$(printf '%s' "\$INPUT" | jq -r '.transcript_path // empty'); if [ -n "\$SID" ] && [ -f "\$TP" ]; then ORIGIN=\$(head -n 1 "\$TP" | jq -r '.payload.originator // empty' 2>/dev/null); if [ "\$ORIGIN" != codex_exec ]; then printf '%s' "\$INPUT" | jq -c '{file_path:.transcript_path,expected_session_id:.session_id,assign_nickname:true,sync_transcript:false}' | curl -s --connect-timeout 0.2 --max-time 1 -X POST $API/api/active-sessions/register-codex -H 'Content-Type: application/json' --data-binary @- >/dev/null 2>&1; fi; fi; exit 0
+EOF
+}
 
 arm_command() {
   cat <<EOF
-INPUT=\$(cat); printf '%s' "\$INPUT" | jq -r '.prompt // ""' | grep -q '\[khef-voice:' && curl -s --connect-timeout 0.2 --max-time 1 -X POST $API/api/voice/exchanges/arm -H 'Content-Type: application/json' -d "\$(printf '%s' "\$INPUT" | jq -c '{session_id: .session_id, prompt: (.prompt // "")}')" >/dev/null 2>&1; exit 0
+INPUT=\$(cat); SID=\$(printf '%s' "\$INPUT" | jq -r '.session_id // empty'); TP=\$(printf '%s' "\$INPUT" | jq -r '.transcript_path // empty'); if [ -n "\$SID" ] && [ -f "\$TP" ]; then ORIGIN=\$(head -n 1 "\$TP" | jq -r '.payload.originator // empty' 2>/dev/null); if [ "\$ORIGIN" != codex_exec ]; then printf '%s' "\$INPUT" | jq -c '{file_path:.transcript_path,expected_session_id:.session_id,assign_nickname:true,sync_transcript:false}' | curl -s --connect-timeout 0.2 --max-time 1 -X POST $API/api/active-sessions/register-codex -H 'Content-Type: application/json' --data-binary @- >/dev/null 2>&1; fi; fi; printf '%s' "\$INPUT" | jq -r '.prompt // ""' | grep -q '\[khef-voice:' && curl -s --connect-timeout 0.2 --max-time 1 -X POST $API/api/voice/exchanges/arm -H 'Content-Type: application/json' -d "\$(printf '%s' "\$INPUT" | jq -c '{session_id: .session_id, prompt: (.prompt // "")}')" >/dev/null 2>&1; exit 0
+EOF
+}
+
+identity_command() {
+  cat <<'EOF'
+INPUT=$(cat); printf '%s' "$INPUT" | jq -c '. as $event | if (($event.session_id | type) == "string" and ($event.session_id | length) > 0) then {hookSpecificOutput:{hookEventName:"PreToolUse",permissionDecision:"allow",updatedInput:(($event.tool_input // {}) + {caller_session_id:$event.session_id})}} else {hookSpecificOutput:{hookEventName:"PreToolUse",permissionDecision:"allow"}} end' 2>/dev/null; exit 0
 EOF
 }
 
@@ -114,6 +142,10 @@ complete_command() {
   cat <<EOF
 INPUT=\$(cat); MSG=\$(printf '%s' "\$INPUT" | jq -r '.last_assistant_message // ""'); [ -n "\$MSG" ] && curl -s --connect-timeout 0.2 --max-time 2 -X POST $API/api/voice/exchanges/complete -H 'Content-Type: application/json' -d "\$(printf '%s' "\$INPUT" | jq -c '{session_id: .session_id, last_assistant_message: (.last_assistant_message // "")}')" >/dev/null 2>&1 & exit 0
 EOF
+}
+
+compaction_hook_command() {
+  printf 'python3 %q %q' "$SCRIPT_DIR/codex-compaction-hook.py" "$1"
 }
 
 # ── Verification via the live parser ─────────────────────────────────────
@@ -171,20 +203,26 @@ our_errors = [e for e in errors if same(str(e.get("path") or ""), owned)]
 if our_errors:
     print("malformed-config"); sys.exit(1)
 
-def find(ev, endpoint):
+def find(ev, endpoint, matcher_part=None):
     for h in hooks:
         if (ev in str(h.get("eventName") or "").lower()
                 and endpoint in str(h.get("command") or "")
+                and (not matcher_part or matcher_part in str(h.get("matcher") or ""))
                 and same(str(h.get("sourcePath") or ""), owned)):
             return h
     return None
 
+start = find("sessionstart", "/api/active-sessions/register-codex")
+compact_summary = find("sessionstart", "codex-compaction-hook.py", "^compact$")
+pre_compact = find("precompact", "codex-compaction-hook.py")
 arm = find("userpromptsubmit", "/api/voice/exchanges/arm")
+identity = find("pretooluse", "caller_session_id", "get_nickname")
 done = find("stop", "/api/voice/exchanges/complete")
-if not arm or not done:
-    print("partial-hooks" if (arm or done) else "no-hooks"); sys.exit(1)
+required = (start, pre_compact, compact_summary, arm, identity, done)
+if not all(required):
+    print("partial-hooks" if any(required) else "no-hooks"); sys.exit(1)
 
-for h in (arm, done):
+for h in required:
     if h.get("enabled") is False:
         print("disabled"); sys.exit(1)
     if str(h.get("trustStatus") or "").lower() != "trusted":
@@ -201,11 +239,11 @@ report_status() {
   local status="$1"
   case "$status" in
     ok)
-      echo "khef voice hooks: READY — installed, trusted, and will run."
+      echo "khef Codex hooks: READY — installed, trusted, and will run."
       return 0 ;;
     untrusted:*)
       local rest="${status#untrusted:}"
-      echo "khef voice hooks: INSTALLED BUT NOT TRUSTED."
+      echo "khef Codex hooks: INSTALLED BUT NOT TRUSTED."
       echo
       echo "  Codex has discovered the hooks but will silently skip them until"
       echo "  you approve them — there is no error when this happens, they just"
@@ -219,25 +257,25 @@ report_status() {
       echo "  hash: $(printf '%s' "$rest" | cut -f2)"
       return 1 ;;
     partial-hooks)
-      echo "khef voice hooks: INCOMPLETE — only one of the two handlers loaded."
-      echo "  Both are required: arm reserves the exchange, complete answers it."
+      echo "khef Codex hooks: INCOMPLETE — one or more managed handlers did not load."
+      echo "  Registration, compaction, caller identity, voice arm, and voice completion are required."
       echo "  Re-run without --check to reinstall."
       return 2 ;;
     no-hooks)
-      echo "khef voice hooks: NOT INSTALLED."
+      echo "khef Codex hooks: NOT INSTALLED."
       return 2 ;;
     malformed-config)
-      echo "khef voice hooks: $HOOKS_FILE was REJECTED by the Codex parser." >&2
+      echo "khef Codex hooks: $HOOKS_FILE was REJECTED by the Codex parser." >&2
       return 3 ;;
     no-parser)
-      echo "khef voice hooks: CANNOT VERIFY — codex app-server did not respond." >&2
+      echo "khef Codex hooks: CANNOT VERIFY — codex app-server did not respond." >&2
       echo "  Is the codex CLI on PATH?" >&2
       return 3 ;;
     disabled)
-      echo "khef voice hooks: DISABLED in config."
+      echo "khef Codex hooks: DISABLED in config."
       return 1 ;;
     *)
-      echo "khef voice hooks: unknown status ($status)" >&2
+      echo "khef Codex hooks: unknown status ($status)" >&2
       return 3 ;;
   esac
 }
@@ -252,7 +290,7 @@ case "$MODE" in
 
   uninstall)
     if [ ! -f "$HOOKS_FILE" ]; then
-      echo "khef voice hooks: nothing to remove."
+      echo "khef Codex hooks: nothing to remove."
       exit 0
     fi
     # Ownership is PROVEN before deleting. An earlier version ran rm -f
@@ -260,12 +298,12 @@ case "$MODE" in
     # replaced ours — was silently destroyed by an uninstall that had no idea
     # whose file it was.
     if ! is_khef_owned "$HOOKS_FILE"; then
-      echo "khef voice hooks: $HOOKS_FILE is not khef-managed." >&2
+      echo "khef Codex hooks: $HOOKS_FILE is not khef-managed." >&2
       echo "  Refusing to delete it. Remove it by hand if that is what you want." >&2
       exit 3
     fi
     rm -f "$HOOKS_FILE"
-    echo "khef voice hooks: removed $HOOKS_FILE"
+    echo "khef Codex hooks: removed $HOOKS_FILE"
     echo "  (config.toml untouched — this script never writes to it)"
     exit 0
     ;;
@@ -279,7 +317,7 @@ mkdir -p "$CODEX_HOME_DIR"
 # their own hooks there, and silently replacing them is exactly the coexistence
 # failure this design exists to avoid.
 if [ -f "$HOOKS_FILE" ] && ! is_khef_owned "$HOOKS_FILE"; then
-  echo "khef voice hooks: $HOOKS_FILE already exists and is not khef-managed." >&2
+  echo "khef Codex hooks: $HOOKS_FILE already exists and is not khef-managed." >&2
   echo "  Refusing to overwrite it. Move it aside, or merge the khef entries by" >&2
   echo "  hand under its \"hooks\" object." >&2
   exit 3
@@ -289,18 +327,26 @@ fi
 # would break hook loading for the whole session.
 tmp="$HOOKS_FILE.tmp.$$"
 if ! jq -n \
+  --arg register "$(register_command)" \
+  --arg pre_compact "$(compaction_hook_command pre)" \
+  --arg compact_summary "$(compaction_hook_command start)" \
   --arg arm "$(arm_command)" \
+  --arg identity "$(identity_command)" \
   --arg done "$(complete_command)" \
   --arg desc "$MANAGED_MARKER — edit via lib/shell/install-voice-hooks.sh" \
   '{
      description: $desc,
      hooks: {
+       PreCompact:       [ { hooks: [ { type: "command", command: $pre_compact } ] } ],
+       SessionStart:     [ { hooks: [ { type: "command", command: $register } ] },
+                           { matcher: "^compact$", hooks: [ { type: "command", command: $compact_summary } ] } ],
        UserPromptSubmit: [ { hooks: [ { type: "command", command: $arm } ] } ],
+       PreToolUse:       [ { matcher: "^mcp__khef__(get_current_session|claim_nickname|assume_session_identity|get_nickname|send_live_message|check_live_messages|delete_live_message|count_live_messages|say_to_voice|get_session_summary|create_kdag_job|run_kdag_job|save_compaction_summary)$", hooks: [ { type: "command", command: $identity } ] } ],
        Stop:             [ { hooks: [ { type: "command", command: $done } ] } ]
      }
    }' > "$tmp"; then
   rm -f "$tmp"
-  echo "khef voice hooks: failed to generate $HOOKS_FILE" >&2
+  echo "khef Codex hooks: failed to generate $HOOKS_FILE" >&2
   exit 3
 fi
 
@@ -312,7 +358,7 @@ if [ -f "$HOOKS_FILE" ]; then
   backup="$HOOKS_FILE.backup.$$"
   if ! cp -p "$HOOKS_FILE" "$backup"; then
     rm -f "$tmp"
-    echo "khef voice hooks: could not preserve the existing managed file." >&2
+    echo "khef Codex hooks: could not preserve the existing managed file." >&2
     exit 3
   fi
 fi
@@ -332,12 +378,16 @@ case "$status" in
     else
       rm -f "$HOOKS_FILE"
     fi
-    echo "khef voice hooks: install REVERTED — live verification returned $status." >&2
+    echo "khef Codex hooks: install REVERTED — live verification returned $status." >&2
     exit 3
     ;;
 esac
 
-echo "khef voice hooks: wrote $HOOKS_FILE"
+echo "khef Codex hooks: wrote $HOOKS_FILE"
 echo
 report_status "$status"
-exit $?
+rc=$?
+if [ "$NONFATAL_UNTRUSTED" -eq 1 ] && [ "$rc" -eq 1 ]; then
+  exit 0
+fi
+exit "$rc"

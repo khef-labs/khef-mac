@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'preact/hooks'
 import { useLocation, Link } from 'wouter-preact'
-import { FolderOpen, Plus, Pencil, X, Repeat, Bot, Network, FileText, ScrollText, ClipboardList, Copy, Check, GitBranch, ChevronLeft, ChevronRight, FileUp, FileSpreadsheet, Brain, Layers, Paperclip } from 'lucide-preact'
+import { FolderOpen, Plus, Pencil, X, Repeat, Bot, Network, FileText, ScrollText, ClipboardList, Copy, Check, GitBranch, ChevronLeft, ChevronRight, FileUp, FileSpreadsheet, Brain, Layers, Paperclip, Pin } from 'lucide-preact'
 import clsx from 'clsx'
 import { SearchBar } from '../components/search'
 import { ProjectFiltersPanel, type ProjectFilterValues } from '../components/project'
@@ -46,6 +46,7 @@ interface Props {
 }
 
 const PAGE_SIZE_OPTIONS = [20, 50, 100]
+const RECENT_PINNED_LIMIT = 5
 
 const DEFAULT_PROJECT_FILTERS: ProjectFilterValues = {
   type: '',
@@ -106,6 +107,12 @@ function parseMemoryIdQuery(value: string): string[] | null {
   return tokens
 }
 
+function formatMemoryCreatedDate(value: string | undefined): string | null {
+  if (!value) return null
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? null : date.toLocaleDateString()
+}
+
 export function ProjectPage({ projectId }: Props) {
   const [, setLocation] = useLocation()
   const { showToast } = useToast()
@@ -136,6 +143,7 @@ export function ProjectPage({ projectId }: Props) {
 
   // Memory list state
   const [memories, setMemories] = useState<Memory[]>([])
+  const [recentPinnedMemories, setRecentPinnedMemories] = useState<Memory[]>([])
   const [pagination, setPagination] = useState<Pagination | null>(null)
   const [isLoadingMemories, setIsLoadingMemories] = useState(true)
   const [memoriesError, setMemoriesError] = useState<string | null>(null)
@@ -151,6 +159,24 @@ export function ProjectPage({ projectId }: Props) {
   const [activeSummary, setActiveSummary] = useState<{ title: string; memories: Memory[] } | null>(
     null
   )
+
+  useEffect(() => {
+    let cancelled = false
+    setRecentPinnedMemories([])
+    searchMemories({
+      project_id: projectId,
+      pinned: true,
+      sort: 'created_at',
+      order: 'desc',
+      compact: true,
+      limit: RECENT_PINNED_LIMIT,
+    }).then((response) => {
+      if (!cancelled) setRecentPinnedMemories(response.memories)
+    }).catch((error) => {
+      if (!cancelled) console.error('Failed to load pinned memories:', error)
+    })
+    return () => { cancelled = true }
+  }, [projectId, refreshKey])
 
   // Create memory state
   const [showCreate, setShowCreate] = useState(false)
@@ -1494,6 +1520,35 @@ export function ProjectPage({ projectId }: Props) {
           </div>
         </div>
       ) : null}
+
+      {recentPinnedMemories.length > 0 && (
+        <section class={styles.recentPinned} aria-label="Recent pinned memories" data-testid="project-page--recent-pinned">
+          <div class={styles.recentPinnedHeader}>
+            <span class={styles.recentPinnedHeading}><Pin size={14} /> Recent pinned</span>
+          </div>
+          <div class={styles.recentPinnedGrid}>
+            {recentPinnedMemories.map((memory) => {
+              const createdDate = formatMemoryCreatedDate(memory.created_at)
+              return (
+                <button
+                  key={memory.id}
+                  type="button"
+                  class={styles.recentPinnedCard}
+                  onClick={() => handleSummaryNavigate(memory.id)}
+                  aria-label={`Open pinned memory: ${memory.title || memory.handle || 'Untitled memory'}`}
+                  title={memory.title || memory.handle || 'Untitled memory'}
+                >
+                  <span class={styles.recentPinnedTitle}>{memory.title || memory.handle || 'Untitled memory'}</span>
+                  <span class={styles.recentPinnedMeta}>
+                    <span>{getTypeLabel(memory.type)}</span>
+                    {createdDate && <time dateTime={memory.created_at}>{createdDate}</time>}
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+        </section>
+      )}
 
       {/* Search and Filters */}
       <div class={styles.searchSection}>

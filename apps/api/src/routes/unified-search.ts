@@ -1,6 +1,7 @@
 /**
  * Unified search route.
- * Single endpoint that fans out to all search backends in parallel
+ * Single endpoint that fans out to memories, source code, commits, sessions,
+ * and docs in parallel
  * and returns consolidated, grouped results.
  */
 
@@ -33,7 +34,6 @@ import {
   getSourceCollection,
   getCommitsCollection,
   getOrCreateDocsCollection,
-  getOrCreateSlackCollection,
   getSessionsCollection,
 } from '../services/kvec-service';
 
@@ -120,20 +120,12 @@ interface DocResult {
   project_handle: string | null;
 }
 
-interface SlackResult {
-  content: string;
-  score: number;
-  document_id: string;
-  channel?: string;
-}
-
 interface UnifiedSearchResult {
   memories: MemoryResult[];
   source_code: SourceResult[];
   commits: CommitResult[];
   sessions: SessionResult[];
   docs: DocResult[];
-  slack: SlackResult[];
   meta: {
     query: string;
     duration_ms: number;
@@ -761,37 +753,6 @@ async function searchDocs(
     });
 }
 
-/**
- * Search Slack messages (semantic only).
- */
-async function searchSlack(
-  q: string,
-  opts: { channel?: string; limit: number; embedding?: number[] },
-): Promise<SlackResult[]> {
-  const collection = await getOrCreateSlackCollection();
-
-  const filter: Record<string, unknown> = {};
-  if (opts.channel) filter.channel = opts.channel;
-
-  const vecOpts = {
-    limit: opts.limit,
-    filter: Object.keys(filter).length > 0 ? filter : undefined,
-  };
-  const results = opts.embedding
-    ? await collection.queryWithEmbedding(opts.embedding, vecOpts)
-    : await collection.query(q, vecOpts);
-
-  return results.map(r => {
-    const meta = (r.metadata ?? {}) as Record<string, unknown>;
-    return {
-      content: r.content,
-      score: r.score,
-      document_id: r.filePath,
-      channel: (meta.channel as string) ?? undefined,
-    };
-  });
-}
-
 // ---------------------------------------------------------------------------
 // Route
 // ---------------------------------------------------------------------------
@@ -799,7 +760,7 @@ async function searchSlack(
 const unifiedSearch: FastifyPluginAsync = async (fastify) => {
   /**
    * GET /api/search
-   * Unified search across all backends.
+   * Unified search across the five supported backends.
    */
   fastify.get<{
     Querystring: {
@@ -807,7 +768,7 @@ const unifiedSearch: FastifyPluginAsync = async (fastify) => {
       project?: string;
       repo?: string;
       limit?: number | string;
-      backends?: string; // comma-separated: memories,source,commits,sessions,docs,slack
+      backends?: string; // comma-separated: memories,source,commits,sessions,docs
       exclude_session_id?: string;
     };
   }>('/', async (request, reply) => {
@@ -822,7 +783,12 @@ const unifiedSearch: FastifyPluginAsync = async (fastify) => {
 
     const requestedBackends = request.query.backends
       ? new Set(request.query.backends.split(',').map(b => b.trim()))
-      : new Set(['memories', 'source', 'commits', 'sessions', 'docs', 'slack']);
+      : new Set(['memories', 'source', 'commits', 'sessions', 'docs']);
+    const supportedBackends = new Set(['memories', 'source', 'commits', 'sessions', 'docs']);
+    const unsupported = [...requestedBackends].filter(b => !supportedBackends.has(b));
+    if (unsupported.length > 0) {
+      return reply.status(400).send({ error: `Unsupported search backend: ${unsupported.join(', ')}` });
+    }
 
     const start = Date.now();
     const errors: string[] = [];
@@ -851,7 +817,7 @@ const unifiedSearch: FastifyPluginAsync = async (fastify) => {
     //
     // Only a memories-ONLY request has to know the verdict before deciding,
     // because there the memory leg is the sole possible consumer.
-    const otherVectorBackends = ['source', 'commits', 'sessions', 'docs', 'slack']
+    const otherVectorBackends = ['source', 'commits', 'sessions', 'docs']
       .some(b => requestedBackends.has(b));
 
     const embedNow = async (): Promise<void> => {
@@ -951,12 +917,6 @@ const unifiedSearch: FastifyPluginAsync = async (fastify) => {
         .catch(err => { errors.push(`docs: ${err.message}`); return []; });
     }
 
-    if (requestedBackends.has('slack')) {
-      activeBackends.push('slack');
-      promises.slack = searchSlack(q, { limit, embedding })
-        .catch(err => { errors.push(`slack: ${err.message}`); return []; });
-    }
-
     // Execute all in parallel
     const keys = Object.keys(promises);
     const values = await Promise.all(Object.values(promises));
@@ -971,7 +931,6 @@ const unifiedSearch: FastifyPluginAsync = async (fastify) => {
       commits: (results.commits as CommitResult[]) ?? [],
       sessions: (results.sessions as SessionResult[]) ?? [],
       docs: (results.docs as DocResult[]) ?? [],
-      slack: (results.slack as SlackResult[]) ?? [],
       meta: {
         query: q,
         duration_ms: duration,

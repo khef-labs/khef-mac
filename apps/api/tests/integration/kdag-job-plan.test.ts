@@ -31,6 +31,42 @@ describe('POST /api/kdag/job/plan', () => {
   const createdPromptHandles: string[] = [];
   let weCreatedDefinitionStub = false;
   let weCreatedStepStub = false;
+  let weCreatedVerifyStub = false;
+  let verifyMaxInputChars = 0;
+
+  /**
+   * Make sure the definition has a size-gated prompt step after the map_reduce
+   * step (the seeded `verify` step, or a stub shaped like it). Records its cap
+   * so the size-gate tests can pick transcript sizes on either side of it.
+   */
+  async function ensureSizeGatedVerifyStep() {
+    const def = await client.query<{ id: string }>(
+      `SELECT id FROM kdag.job_definitions WHERE key = 'session-summary' LIMIT 1`
+    );
+    const defId = def.rows[0].id;
+    const existing = await client.query<{ config: Record<string, unknown> }>(
+      `SELECT config FROM kdag.job_definition_steps
+        WHERE definition_id = $1 AND step_type = 'prompt' AND (config->>'max_input_chars') IS NOT NULL
+        ORDER BY step_index LIMIT 1`,
+      [defId]
+    );
+    if (existing.rowCount && typeof existing.rows[0].config.max_input_chars === 'number') {
+      verifyMaxInputChars = existing.rows[0].config.max_input_chars as number;
+      return;
+    }
+    verifyMaxInputChars = 150_000;
+    await client.query(
+      `INSERT INTO kdag.job_definition_steps
+         (definition_id, step_index, key, name, step_type, prompt_handle, input_source, input_config, config)
+       VALUES ($1, 1, 'verify', 'Verify', 'prompt', 'verify-session-summary', 'template', $2::jsonb, $3::jsonb)`,
+      [
+        defId,
+        JSON.stringify({ template: '<previous_summary>\n{{job_input.existing_summary}}\n</previous_summary>\n\n<transcript>\n{{job_input.transcript}}\n</transcript>\n\n<draft_summary>\n{{step.summarize}}\n</draft_summary>' }),
+        JSON.stringify({ max_input_chars: verifyMaxInputChars, passthrough_step: 'summarize' }),
+      ]
+    );
+    weCreatedVerifyStub = true;
+  }
 
   async function ensurePrompt(handle: string) {
     const existing = await client.query(`SELECT 1 FROM prompts WHERE handle = $1 LIMIT 1`, [handle]);
@@ -92,7 +128,10 @@ describe('POST /api/kdag/job/plan', () => {
   }
 
   /** Land a live current snapshot covering `chunkCount` chunks. */
-  async function insertCurrentSnapshot(sessionId: string, chunkCount: number) {
+  // Incremental mode rejects an incomplete current snapshot, so the default
+  // content passes validateSessionSummaryOutput.
+  const COMPLETE_SUMMARY = 'Session coverage: unknown\n### Nickname / Date\ntest\n### Primary Request & Intent\nprevious summary body\n### Current State / Handoff\nprevious summary body\n### Next Steps\nContinue testing.\n### Files Modified\nNone.';
+  async function insertCurrentSnapshot(sessionId: string, chunkCount: number, content = COMPLETE_SUMMARY) {
     const job = await client.query<{ id: string }>(
       `INSERT INTO kdag.jobs (job_type_id, assistant_id, requested_by) VALUES ($1, $2, 'test') RETURNING id`,
       [jobTypeId, assistantId]
@@ -103,8 +142,8 @@ describe('POST /api/kdag/job/plan', () => {
     );
     const snap = await client.query<{ id: string }>(
       `INSERT INTO session_summary_snapshots (session_id, job_run_id, content, chunk_count)
-       VALUES ($1, $2, 'previous summary body', $3) RETURNING id`,
-      [sessionId, run.rows[0].id, chunkCount]
+       VALUES ($1, $2, $3, $4) RETURNING id`,
+      [sessionId, run.rows[0].id, content, chunkCount]
     );
     await client.query(
       `INSERT INTO session_summaries (session_id, current_snapshot_id)
@@ -134,10 +173,11 @@ describe('POST /api/kdag/job/plan', () => {
     const jt = await client.query<{ id: number }>("SELECT id FROM kdag.job_types WHERE key = 'session_summary'");
     jobTypeId = jt.rows[0].id;
 
-    for (const h of ['summarize-session', 'update-session-summary', 'summarize-session-chunk']) {
+    for (const h of ['summarize-session', 'update-session-summary', 'summarize-session-chunk', 'verify-session-summary']) {
       await ensurePrompt(h);
     }
     await ensureDefinitionWithMapReduceStep();
+    await ensureSizeGatedVerifyStep();
 
     app = Fastify();
     await app.register(kdagJobsRoutes, { prefix: '/api/kdag' });
@@ -151,6 +191,12 @@ describe('POST /api/kdag/job/plan', () => {
     if (createdPromptHandles.length > 0) {
       await client.query('DELETE FROM prompts WHERE handle = ANY($1::text[])', [createdPromptHandles]);
     }
+    if (weCreatedVerifyStub) {
+      await client.query(
+        `DELETE FROM kdag.job_definition_steps WHERE key = 'verify'
+           AND definition_id = (SELECT id FROM kdag.job_definitions WHERE key = 'session-summary')`
+      );
+    }
     if (weCreatedStepStub) {
       await client.query(
         `DELETE FROM kdag.job_definition_steps WHERE key = 'summarize'
@@ -162,6 +208,25 @@ describe('POST /api/kdag/job/plan', () => {
     }
     await app.close();
     await client.end();
+  });
+
+  it('reports the exact current-summary validation failures during preflight', async () => {
+    const sid = await newSession('invalid-summary');
+    await addChunks(sid, ['first exchange', 'second exchange']);
+    await insertCurrentSnapshot(sid, 1);
+    await client.query('UPDATE session_summary_snapshots SET content = $1 WHERE session_id = $2', ['Old summary body', sid]);
+    const before = await countJobs();
+
+    const res = await plan({ job_type: 'session_summary', session_id: sid, mode: 'incremental' });
+    expect(res.statusCode).toBe(409);
+    const { error } = res.json();
+    expect(error).toContain('missing the required "Session coverage:" coverage line at the start');
+    expect(error).toContain('missing "Current State / Handoff" section');
+    expect(error).toContain('missing "Next Steps" section');
+    expect(error).toContain('missing "Files Modified" section');
+    expect(error).toContain('saved snapshots checked (1, newest first, up to 30)');
+    expect(error).toContain('generate a full summary');
+    expect(await countJobs()).toBe(before);
   });
 
   it('full mode on a short session: all chunks, one single-pass call, no job created', async () => {
@@ -194,6 +259,40 @@ describe('POST /api/kdag/job/plan', () => {
     );
 
     expect(await countJobs()).toBe(before);
+  });
+
+  it('reports the size-gated verify step as runnable on a short session', async () => {
+    const sid = await newSession('gate-short');
+    await addChunks(sid, ['a short exchange']);
+
+    const res = await plan({ job_type: 'session_summary', session_id: sid, mode: 'full' });
+    expect(res.statusCode).toBe(200);
+    const { plan: p } = JSON.parse(res.payload);
+
+    const gate = p.size_gated_steps.find((s: { step_key: string }) => s.step_key === 'verify');
+    expect(gate).toBeDefined();
+    expect(gate.max_input_chars).toBe(verifyMaxInputChars);
+    expect(gate.passthrough_step).toBe('summarize');
+    expect(gate.would_skip).toBe(false);
+    // The rendered template is the transcript plus the fixed tag scaffolding;
+    // it must be at least as long as the transcript itself.
+    expect(gate.known_input_chars).toBeGreaterThanOrEqual(p.transcript_chars);
+    expect(gate.known_input_chars).toBeLessThanOrEqual(gate.max_input_chars);
+  });
+
+  it('flags the size-gated verify step as skipped when the transcript alone exceeds its cap', async () => {
+    const sid = await newSession('gate-long');
+    const chunk = 'x'.repeat(50_000);
+    await addChunks(sid, Array.from({ length: Math.ceil(verifyMaxInputChars / 50_000) + 1 }, () => chunk));
+
+    const res = await plan({ job_type: 'session_summary', session_id: sid, mode: 'full' });
+    expect(res.statusCode).toBe(200);
+    const { plan: p } = JSON.parse(res.payload);
+
+    const gate = p.size_gated_steps.find((s: { step_key: string }) => s.step_key === 'verify');
+    expect(gate).toBeDefined();
+    expect(gate.known_input_chars).toBeGreaterThan(gate.max_input_chars);
+    expect(gate.would_skip).toBe(true);
   });
 
   it('full mode on a long session reports the fan-out batch count', async () => {
@@ -252,6 +351,8 @@ describe('POST /api/kdag/job/plan', () => {
     const res = await plan({ job_type: 'session_summary', session_id: sid, mode: 'incremental' });
     expect(res.statusCode).toBe(400);
     expect(JSON.parse(res.payload).error).toMatch(/No new session content/);
+    // The sessions menu disables summary actions on this code.
+    expect(JSON.parse(res.payload).code).toBe('no_new_content');
     expect(await countJobs()).toBe(before);
   });
 
@@ -262,6 +363,8 @@ describe('POST /api/kdag/job/plan', () => {
     const res = await plan({ job_type: 'session_summary', session_id: sid, mode: 'incremental' });
     expect(res.statusCode).toBe(400);
     expect(JSON.parse(res.payload).error).toMatch(/No existing summary/);
+    // Summary actions fall back to a full run only on this code.
+    expect(JSON.parse(res.payload).code).toBe('no_existing_summary');
   });
 
   it('rejects a body with neither job_type nor definition_key', async () => {

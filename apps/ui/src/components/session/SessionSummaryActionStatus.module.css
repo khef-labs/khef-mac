@@ -1,0 +1,17 @@
+.status {
+  display: inline-block;
+  font-size: 11px;
+  color: var(--muted);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.status[data-phase="starting"],
+.status[data-phase="queued"],
+.status[data-phase="summarizing"],
+.status[data-phase="compacting"],
+.status[data-phase="loading"] { color: var(--accent); }
+.status[data-phase="ready"],
+.status[data-phase="summarized"] { color: var(--success); }
+.status[data-phase="failed"],
+.status[data-phase="unknown"] { color: var(--error); }

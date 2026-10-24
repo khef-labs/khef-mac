@@ -1307,6 +1307,7 @@ AssistantCommand:
         - command
         - skill
         - prompt
+        - output-style
     scope:
       type: string
       enum:
@@ -1351,6 +1352,7 @@ AssistantCommandCreate:
         - command
         - skill
         - prompt
+        - output-style
       description: command/skill for claude-code, prompt for codex-cli
     project:
       type: string
@@ -3387,6 +3389,9 @@ JobDefinitionSummary:
     is_system:
       type: boolean
       description: System definitions cannot be deleted
+    is_favorite:
+      type: boolean
+      description: Whether the definition is shown in the Favorites section
     step_count:
       type: integer
     job_count:
@@ -3402,6 +3407,7 @@ JobDefinitionSummary:
     - key
     - name
     - is_system
+    - is_favorite
     - step_count
     - job_count
     - created_at
@@ -3503,6 +3509,8 @@ JobDefinitionDetail:
           nullable: true
         is_system:
           type: boolean
+        is_favorite:
+          type: boolean
         created_at:
           type: string
           format: date-time
@@ -3514,6 +3522,7 @@ JobDefinitionDetail:
         - key
         - name
         - is_system
+        - is_favorite
         - created_at
         - updated_at
     steps:
@@ -3608,6 +3617,9 @@ UpdateJobDefinitionBody:
       type: string
     description:
       type: string
+    is_favorite:
+      type: boolean
+      description: Show or remove the definition from the Favorites section
     steps:
       type: array
       minItems: 1
@@ -3898,6 +3910,26 @@ KdagJobPlan:
         llm_calls:
           type: integer
           description: batch_count plus one synthesis call when fan-out happens.
+    size_gated_steps:
+      type: array
+      description: Prompt steps whose config carries max_input_chars (e.g. the session-summary verify step). known_input_chars is a lower bound computed from job inputs only; prior step outputs are unknown before the run.
+      items:
+        type: object
+        properties:
+          step_key:
+            type: string
+          max_input_chars:
+            type: integer
+          known_input_chars:
+            type: integer
+            description: Step input rendered from job inputs alone, with prior-step placeholders empty.
+          would_skip:
+            type: boolean
+            description: True when known_input_chars already exceeds max_input_chars, so the step is certain to be skipped.
+          passthrough_step:
+            type: string
+            nullable: true
+            description: Step whose output stands in for the skipped step's output.
 CreateKdagJobBody:
   type: object
   description: Create a kdag job for a pipeline definition
@@ -4164,6 +4196,15 @@ KdagJobRun:
   type: object
   description: A single execution run of a job
   properties:
+    summary_snapshot_id:
+      type: string
+      format: uuid
+      nullable: true
+      description: Non-deleted archived session-summary snapshot produced by this exact run
+    summary_session_id:
+      type: string
+      nullable: true
+      description: Physical source session of the run's archived summary snapshot
     id:
       type: string
       format: uuid

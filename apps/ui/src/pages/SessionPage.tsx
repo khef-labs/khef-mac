@@ -1,8 +1,8 @@
 import { useState, useEffect, useMemo, useRef, useCallback } from 'preact/hooks'
 import { Link, useLocation } from 'wouter-preact'
-import { Clock, FileText, User, Bot, X, ChevronLeft, ChevronRight, Sparkles, ChevronDown, ChevronUp, Loader, AlertTriangle, Pencil, Check, Copy, MessageSquareText, Code, Square, Play, Trash2, Archive } from 'lucide-preact'
+import { Clock, FileText, User, Bot, X, ChevronLeft, ChevronRight, Sparkles, ChevronDown, ChevronUp, Loader, AlertTriangle, Pencil, Check, Copy, MessageSquareText, Code, Square, Play, Trash2, Archive, ExternalLink, Save } from 'lucide-preact'
 import { InfoPopover } from '../components/ui'
-import { getSession, getSessionContextBudget, getActiveSessions, terminateActiveSession, getSessionSummary, getSessionSummarySnapshot, createKdagJob, runKdagJob, retryKdagJob, getKdagJob, updateSessionSummary, exportSessionSummary, deleteSessionSummarySnapshot, deleteSessionSummary, patchSession, bulkDeleteSessions, sendLiveMessage, triggerSessionSync, getSessionRaw, getSessionLiveMemory, planSessionSummary, type SessionLiveMemory } from '../lib/api'
+import { getSession, getSessionContextBudget, getActiveSessions, terminateActiveSession, getSessionSummary, getSessionSummarySnapshot, createKdagJob, runKdagJob, retryKdagJob, getKdagJob, updateSessionSummary, exportSessionSummary, deleteSessionSummarySnapshot, deleteSessionSummary, patchSession, bulkDeleteSessions, sendLiveMessage, triggerSessionSync, getSessionRaw, getSessionLiveMemory, planSessionSummary, createMemory, getProjects, getMemoryTypes, type SessionLiveMemory, type MemoryTypeListItem } from '../lib/api'
 import { CodeEditor } from '../components/editor/CodeEditor'
 import { renderMarkdown } from '../lib/markdown'
 import { normalizeRawEntries, toolResultText } from '../lib/sessionRawNormalize'
@@ -16,14 +16,18 @@ import {
 import { loadSession, saveSession } from '../lib/store'
 import { getSettings } from '../lib/settings'
 import { AssistantBadge, CopyButton, ConfirmModal, useToast, LoadingMessage, VirtualList } from '../components/ui'
-import { useDocumentTitle } from '../hooks'
+import { useDebounce, useDocumentTitle } from '../hooks'
 import { ArchiveBadge, ChatInput, SessionTerminal, SessionToolbar, ContextBudgetPanel } from '../components/session'
+import { CompactSummaryButton } from '../components/session/CompactSummaryButton'
 import type { ViewMode, SortOrder } from '../components/session'
 import { useKdagBackends } from '../hooks/useKdagBackends'
+import { CODEX_FAMILY_MODELS, ModelSelectOptions, modelDisplayName } from '../components/ui/ModelSelectOptions'
 import { useLiveUpdates } from '../hooks/useLiveUpdates'
 import { SessionContextMenu } from '../components/shared/SessionContextMenu'
+import { buildTypeHierarchy, getTypeLabel } from '../lib/memoryTypes'
+import { getContextUsageLevel } from '../lib/contextUsage'
 import clsx from 'clsx'
-import type { SessionDetail, SessionChunk, SessionSummaryResponse, KdagJobStatus, KdagJobPlan, SessionEntry, SessionContentBlock } from '../types'
+import type { SessionDetail, SessionChunk, SessionSummaryResponse, KdagJobStatus, KdagJobPlan, SessionEntry, SessionContentBlock, Project, MemoryType } from '../types'
 import styles from './SessionPage.module.css'
 
 interface SessionPageProps {
@@ -135,6 +139,94 @@ function parseChunkContent(content: string, chunkId: string): ParsedSegment[] {
   return segments
 }
 
+function getSearchTerms(query: string): string[] {
+  return Array.from(new Set(
+    query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean)
+  ))
+}
+
+function matchesSearchTerms(text: string, terms: string[]): boolean {
+  if (terms.length === 0) return true
+  const haystack = text.toLocaleLowerCase()
+  return terms.every(term => haystack.includes(term))
+}
+
+function rawEntrySearchText(entry: SessionEntry, showThinking = true, showTools = true): string {
+  if (!entry.message) return ''
+  const content = entry.message.content
+  const blocks = typeof content === 'string' ? [{ type: 'text', text: content }] : (content || [])
+  const parts = [entry.type, entry.message.role, entry.message.model || '']
+  for (const block of blocks as SessionContentBlock[]) {
+    if (block.type === 'thinking' && !showThinking) continue
+    if ((block.type === 'tool_use' || block.type === 'tool_result' || block.type === 'compaction') && !showTools) continue
+    parts.push(block.type || '')
+    if (block.text) parts.push(block.text)
+    if (block.thinking) parts.push(block.thinking)
+    if (block.name) parts.push(block.name)
+    if (block.input) parts.push(JSON.stringify(block.input))
+    if (block.type === 'tool_result') parts.push(toolResultText(block.content))
+  }
+  return parts.join('\n')
+}
+
+function rawEntryKey(entry: SessionEntry): string {
+  return entry.uuid
+    || entry.leafUuid
+    || entry.timestamp
+    || `${entry.type}-${entry.message?.role || 'entry'}-${rawEntrySearchText(entry).slice(0, 160)}`
+}
+
+function memoryTitleFromChunk(text: string): string {
+  const firstLine = text.split('\n').map(line => line.trim()).find(Boolean) || 'Session excerpt'
+  return firstLine.length > 90 ? `${firstLine.slice(0, 87).trimEnd()}...` : firstLine
+}
+
+function memoryHandleFromTitle(title: string): string {
+  return title.toLocaleLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
+}
+
+function searchExcerpt(text: string, terms: string[]): string {
+  if (terms.length === 0 || text.length <= 420) return text
+  const lower = text.toLocaleLowerCase()
+  const windows = terms
+    .map(term => {
+      const index = lower.indexOf(term)
+      return index < 0 ? null : {
+        start: Math.max(0, index - 100),
+        end: Math.min(text.length, index + term.length + 180),
+      }
+    })
+    .filter((window): window is { start: number; end: number } => window !== null)
+    .sort((a, b) => a.start - b.start)
+
+  if (windows.length === 0) return text.slice(0, 420) + (text.length > 420 ? '…' : '')
+
+  const merged: Array<{ start: number; end: number }> = []
+  for (const window of windows) {
+    const previous = merged[merged.length - 1]
+    if (previous && window.start <= previous.end + 40) previous.end = Math.max(previous.end, window.end)
+    else merged.push({ ...window })
+  }
+
+  return merged.slice(0, 4).map(window => {
+    const excerpt = text.slice(window.start, window.end).trim()
+    return `${window.start > 0 ? '…' : ''}${excerpt}${window.end < text.length ? '…' : ''}`
+  }).join('\n\n')
+}
+
+function highlightedSearchText(text: string, terms: string[]) {
+  if (terms.length === 0) return text
+  const escaped = [...terms]
+    .sort((a, b) => b.length - a.length)
+    .map(term => term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  const parts = text.split(new RegExp(`(${escaped.join('|')})`, 'gi'))
+  const termSet = new Set(terms.map(term => term.toLocaleLowerCase()))
+  return parts.map((part, index) => termSet.has(part.toLocaleLowerCase())
+    ? <mark key={index} class={styles.searchHighlight}>{part}</mark>
+    : part
+  )
+}
+
 /** Map model ID to max context window size in tokens */
 function getContextWindowSize(model: string | null): number | null {
   if (!model) return null
@@ -167,6 +259,10 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
   const [isLoading, setIsLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [searchQuery, setSearchQuery] = useState('')
+  const [searchContextTarget, setSearchContextTarget] = useState<{
+    viewMode: 'parsed' | 'raw'
+    key: string
+  } | null>(null)
   const [sortOrder, setSortOrder] = useState<SortOrder>('desc')
   const [isActive, setIsActive] = useState(false)
   const [isTerminating, setIsTerminating] = useState(false)
@@ -179,6 +275,17 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
     text: string
     position: { x: number; y: number }
   } | null>(null)
+  const [memoryDraft, setMemoryDraft] = useState<{ chunkId: string; content: string } | null>(null)
+  const [memoryProjects, setMemoryProjects] = useState<Project[]>([])
+  const [memoryTypes, setMemoryTypes] = useState<MemoryTypeListItem[]>([])
+  const [memoryTypeHierarchy, setMemoryTypeHierarchy] = useState<Record<string, string[]>>({})
+  const [memoryProjectId, setMemoryProjectId] = useState('')
+  const [memoryTitle, setMemoryTitle] = useState('')
+  const [memoryHandle, setMemoryHandle] = useState('')
+  const [memoryType, setMemoryType] = useState('project-note')
+  const [memorySubtype, setMemorySubtype] = useState('')
+  const [memoryTags, setMemoryTags] = useState('')
+  const [savingMemory, setSavingMemory] = useState(false)
   const sessionTitleLabel = session?.nickname || session?.name || session?.summary
   useDocumentTitle(sessionTitleLabel ? `Session - ${sessionTitleLabel}` : 'Session - Loading')
 
@@ -192,6 +299,9 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
   const [rawLoadedAll, setRawLoadedAll] = useState(false)
   const [rawLoadingMore, setRawLoadingMore] = useState(false)
   const [rawError, setRawError] = useState<string | null>(null)
+  const [rawSearchEntries, setRawSearchEntries] = useState<SessionEntry[]>([])
+  const [rawSearchLoading, setRawSearchLoading] = useState(false)
+  const [rawSearchFor, setRawSearchFor] = useState('')
   const [toggledBlocks, setToggledBlocks] = useState<Set<string>>(new Set())
   const [allExpanded, setAllExpanded] = useState<boolean | null>(true) // null = per-block defaults; true = expand all
   const [showTools, setShowTools] = useState(true)
@@ -202,6 +312,16 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
   const [showUser, setShowUser] = useState(true)
   const [showAssistant, setShowAssistant] = useState(true)
   const [showThinking, setShowThinking] = useState(false)
+  const searchTerms = useMemo(() => getSearchTerms(searchQuery), [searchQuery])
+  const debouncedSearchQuery = useDebounce(searchQuery.trim(), 250)
+  const handleSearchChange = useCallback((value: string) => {
+    setSearchQuery(value)
+    setSearchContextTarget(null)
+  }, [])
+  const handleViewModeChange = useCallback((mode: ViewMode) => {
+    setViewMode(mode)
+    setSearchContextTarget(null)
+  }, [])
 
   // Assistant and model selection for summarization
   const { backends, isLoading: backendsLoading } = useKdagBackends()
@@ -209,6 +329,11 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
   const [selectedAssistant, setSelectedAssistant] = useState('claude-code')
   const [selectedModel, setSelectedModel] = useState('')
   const selectedBackend = useMemo(() => backends.find(b => b.key === selectedAssistant), [backends, selectedAssistant])
+  const selectedDefaultModel = selectedAssistant === 'claude-code'
+    ? getSettings().summary.defaultModel || 'sonnet'
+    : selectedAssistant === 'codex-cli'
+      ? getSettings().summary.codexDefaultModel
+      : ''
 
   // Short summary label (inline edit)
   const [editingLabel, setEditingLabel] = useState(false)
@@ -475,6 +600,41 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
     return () => { mounted = false }
   }, [viewMode, session?.id])
 
+  // Raw browsing intentionally loads only the newest page, but find must scan
+  // the whole transcript. The API streams the JSONL and returns only matching
+  // entries, including matches inside tool inputs and tool-result payloads.
+  useEffect(() => {
+    if (viewMode !== 'raw' || !session?.id || !debouncedSearchQuery) {
+      setRawSearchEntries([])
+      setRawSearchFor('')
+      setRawSearchLoading(false)
+      return
+    }
+
+    let mounted = true
+    setRawSearchLoading(true)
+    getSessionRaw(session.id, {
+      q: debouncedSearchQuery,
+      limit: Math.max(rawTotalCount, RAW_PAGE_SIZE),
+      offset: 0,
+    })
+      .then(data => {
+        if (!mounted) return
+        setRawSearchEntries(normalizeRawEntries(data.session?.entries || [], session.assistant?.handle))
+        setRawSearchFor(debouncedSearchQuery)
+      })
+      .catch(() => {
+        if (!mounted) return
+        setRawSearchEntries([])
+        setRawSearchFor(debouncedSearchQuery)
+      })
+      .finally(() => {
+        if (mounted) setRawSearchLoading(false)
+      })
+
+    return () => { mounted = false }
+  }, [viewMode, session?.id, session?.assistant?.handle, debouncedSearchQuery, rawTotalCount])
+
   // Refresh raw entries tail — append new entries that appeared since last load.
   // Triggered by SSE `session.updated` deltas so the Raw view stays live like Parsed.
   const refreshRawTail = useCallback(async () => {
@@ -521,20 +681,46 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
     }
   }, [session?.id, rawEntries.length, rawTotalCount, rawLoadedAll, rawLoadingMore])
 
+  const openRawResultContext = useCallback(async (entry: SessionEntry) => {
+    if (!session?.id) return
+    const target = { viewMode: 'raw' as const, key: rawEntryKey(entry) }
+    setAllExpanded(true)
+    setToggledBlocks(new Set())
+    if (rawLoadedAll) {
+      setSearchContextTarget(target)
+      return
+    }
+
+    setRawLoading(true)
+    try {
+      const data = await getSessionRaw(session.id, {
+        limit: Math.max(rawTotalCount, RAW_PAGE_SIZE),
+        offset: 0,
+      })
+      setRawEntries(normalizeRawEntries(data.session?.entries || [], session.assistant?.handle))
+      setRawLoadedAll(true)
+      setSearchContextTarget(target)
+    } catch (err: any) {
+      showToast(err?.message || 'Could not load transcript context', undefined, { variant: 'error' })
+    } finally {
+      setRawLoading(false)
+    }
+  }, [session?.id, session?.assistant?.handle, rawLoadedAll, rawTotalCount, showToast])
+
   // Pre-filter and sort raw entries for virtualized rendering
+  const rawContextOpen = searchContextTarget?.viewMode === 'raw'
   const filteredRawEntries = useMemo(() => {
-    const sorted = sortOrder === 'desc' ? [...rawEntries].reverse() : rawEntries
+    const sourceEntries = rawContextOpen
+      ? rawEntries
+      : searchTerms.length > 0 ? rawSearchEntries : rawEntries
+    const sorted = sortOrder === 'desc' ? [...sourceEntries].reverse() : sourceEntries
     return sorted.filter(entry => {
       if (!entry.message) return false
       if (!showUser && entry.type === 'user') return false
       if (!showAssistant && entry.type === 'assistant') return false
-      if (searchQuery) {
-        const text = typeof entry.message.content === 'string'
-          ? entry.message.content
-          : (entry.message.content || []).map((b: SessionContentBlock) =>
-              b.text || b.thinking || b.name || ''
-            ).join(' ')
-        if (!text.toLowerCase().includes(searchQuery.toLowerCase())) return false
+      if (searchTerms.length > 0 && !rawContextOpen) {
+        const text = rawEntrySearchText(entry, showThinking, showTools)
+        if (!matchesSearchTerms(text, searchTerms)) return false
       }
       if (showBashOnly) {
         if (entry.type !== 'assistant') return false
@@ -562,7 +748,11 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
       }
       return true
     })
-  }, [rawEntries, sortOrder, showUser, showAssistant, showThinking, showTools, showBashOnly, showCommandsOnly, searchQuery])
+  }, [rawEntries, rawSearchEntries, rawContextOpen, searchTerms, sortOrder, showUser, showAssistant, showThinking, showTools, showBashOnly, showCommandsOnly])
+
+  const rawSearchPending = viewMode === 'raw' && searchTerms.length > 0 && (
+    rawSearchLoading || rawSearchFor !== debouncedSearchQuery || debouncedSearchQuery !== searchQuery.trim()
+  )
 
   // Auto-refresh session data while active (poll every 10s)
   useEffect(() => {
@@ -1089,6 +1279,55 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
     }
   }, [session, projectId, setLocation, showToast])
 
+  const openSaveToMemory = useCallback((chunkId: string, content: string) => {
+    setMemoryDraft({ chunkId, content })
+    setMemoryTitle(memoryTitleFromChunk(content))
+    setMemoryHandle('')
+    setMemoryType('project-note')
+    setMemorySubtype('')
+    setMemoryTags('')
+    setMemoryProjectId(session?.project?.id || '')
+
+    if (memoryProjects.length === 0) {
+      void getProjects().then(projects => {
+        const sorted = [...projects].sort((a, b) => a.name.localeCompare(b.name))
+        setMemoryProjects(sorted)
+        setMemoryProjectId(current => current || session?.project?.id || sorted[0]?.id || '')
+      }).catch(() => showToast('Could not load projects'))
+    }
+    if (memoryTypes.length === 0) {
+      void getMemoryTypes().then(types => {
+        setMemoryTypes(types)
+        setMemoryTypeHierarchy(buildTypeHierarchy(types).hierarchy)
+      }).catch(() => showToast('Could not load memory types'))
+    }
+  }, [memoryProjects.length, memoryTypes.length, session?.project?.id, showToast])
+
+  const handleSaveToMemory = useCallback(async () => {
+    if (!memoryDraft || !memoryProjectId || !memoryTitle.trim()) return
+    setSavingMemory(true)
+    try {
+      const effectiveType = (memorySubtype || memoryType) as MemoryType
+      const memory = await createMemory(memoryProjectId, {
+        handle: memoryHandle.trim() || memoryHandleFromTitle(memoryTitle),
+        title: memoryTitle.trim(),
+        content: memoryDraft.content,
+        type: effectiveType,
+        parent_type: memorySubtype ? memoryType : null,
+        tags: memoryTags.split(',').map(tag => tag.trim()).filter(Boolean),
+      })
+      setMemoryDraft(null)
+      showToast('Saved to memory', {
+        label: 'View',
+        onClick: () => setLocation(`/memories/${memory.id}`),
+      }, { persistent: true })
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to save memory', undefined, { variant: 'error' })
+    } finally {
+      setSavingMemory(false)
+    }
+  }, [memoryDraft, memoryProjectId, memoryTitle, memoryHandle, memorySubtype, memoryType, memoryTags, setLocation, showToast])
+
   // Summarize modal state
   const [showSummarizeModal, setShowSummarizeModal] = useState(false)
   // Which summarize flow the modal will run on confirm. 'full' = regenerate
@@ -1165,8 +1404,10 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
     return `${mins}m`
   }
 
-  // Parse all chunks into segments, apply role filters, search filter, and sort
-  const allSegments = useMemo(() => {
+  // Parse all chunks into segments, apply role filters, and sort. Search
+  // results are derived separately so clicking one can restore this complete
+  // list without clearing the query or its highlights.
+  const visibleSegments = useMemo(() => {
     const parsed = chunks
       .flatMap(chunk => parseChunkContent(chunk.content, chunk.id))
       .filter(segment => segment.content.trim().length > 0)
@@ -1191,15 +1432,19 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
 
     const sorted = sortOrder === 'desc' ? [...filtered].reverse() : filtered
 
-    if (!searchQuery.trim()) return sorted
+    return sorted
+  }, [chunks, sortOrder, showUser, showAssistant, showThinking, showTools, showBashOnly, showCommandsOnly])
 
-    const query = searchQuery.toLowerCase()
-    return sorted.filter(segment =>
-      segment.content.toLowerCase().includes(query) ||
-      segment.role.toLowerCase().includes(query) ||
-      (segment.toolName?.toLowerCase().includes(query) ?? false)
-    )
-  }, [chunks, searchQuery, sortOrder, showUser, showAssistant, showThinking, showTools, showBashOnly, showCommandsOnly])
+  const matchingSegments = useMemo(() => {
+    if (searchTerms.length === 0) return visibleSegments
+    return visibleSegments.filter(segment => matchesSearchTerms(
+      [segment.content, segment.role, segment.toolName || ''].join('\n'),
+      searchTerms
+    ))
+  }, [visibleSegments, searchTerms])
+
+  const parsedContextOpen = searchContextTarget?.viewMode === 'parsed'
+  const displayedSegments = parsedContextOpen ? visibleSegments : matchingSegments
 
   // Parsed view only: pre-render markdown for prose segments (user, assistant,
   // thinking) into an HTML map. Tool blocks stay as raw <pre> — markdown would
@@ -1208,7 +1453,7 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
   useEffect(() => {
     if (viewMode !== 'parsed') return
     let active = true
-    const pending = allSegments.filter(
+    const pending = displayedSegments.filter(
       seg =>
         (seg.role === 'user' || seg.role === 'assistant' || seg.role === 'thinking') &&
         !parsedHtml.has(seg.content)
@@ -1231,7 +1476,7 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
       })
     })
     return () => { active = false }
-  }, [viewMode, allSegments, parsedHtml])
+  }, [viewMode, displayedSegments, parsedHtml])
 
   if (isLoading) {
     return (
@@ -1274,6 +1519,7 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
     const maxTokens = getContextWindowSize(session.model)
     const pct = maxTokens ? Math.round((ctxTokens / maxTokens) * 100) : null
     const overThreshold = ctxTokens >= ADVISE_SUMMARIZE_TOKENS
+    const contextLevel = getContextUsageLevel(ctxTokens)
     // Composition split: what part of the window a summary can see vs tool
     // results (stripped from session chunks) vs everything else (system prompt,
     // rules, knowledge). Chars → tokens at ~4 chars/token, so an estimate. The
@@ -1310,7 +1556,15 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
     // The native title lives on the bar+numbers span only, so hovering the
     // info icon shows just its popover and not a second tooltip on top.
     return (
-      <span class={`${styles.contextUsage}${overThreshold ? ` ${styles.contextUsageHot}` : ''}`}>
+      <span
+        class={clsx(
+          styles.contextUsage,
+          contextLevel === 'warning' && styles.contextUsageWarning,
+          contextLevel === 'critical' && styles.contextUsageCritical,
+        )}
+        data-testid="session-page--context-usage"
+        data-context-level={contextLevel}
+      >
         <span
           class={styles.contextReading}
           title={`Context: ${formatTokenCount(ctxTokens)}${maxTokens ? ` / ${formatTokenCount(maxTokens)}` : ''} tokens (last turn)${overThreshold ? ` — past the ${formatTokenCount(ADVISE_SUMMARIZE_TOKENS)} summarize threshold` : ''}`}
@@ -1557,9 +1811,13 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
       <SessionToolbar
         class={styles.toolbar}
         searchQuery={searchQuery}
-        onSearchChange={setSearchQuery}
+        onSearchChange={handleSearchChange}
+        searchResultCount={searchTerms.length > 0
+          ? (viewMode === 'raw' ? rawSearchEntries.length : matchingSegments.length)
+          : undefined}
+        searchLoading={rawSearchPending}
         viewMode={viewMode}
-        onViewModeChange={setViewMode}
+        onViewModeChange={handleViewModeChange}
         showTerminalToggle={true}
         showUser={showUser}
         onShowUserChange={setShowUser}
@@ -1622,6 +1880,12 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
           </>
         }
       />
+      {searchContextTarget?.viewMode === viewMode && (
+        <div class={styles.searchContextBar}>
+          <span>Viewing a match in transcript context</span>
+          <button type="button" onClick={() => setSearchContextTarget(null)}>Back to matches</button>
+        </div>
+      )}
       </div>
 
       {/* AI Summary panel — rendered outside stickyTop so a long summary
@@ -1784,6 +2048,13 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
                 floats it to the far right of the bar in every state, collapsed
                 or expanded. */}
             <div class={styles.summaryHeaderRight} onClick={(e) => e.stopPropagation()}>
+                {summaryData?.summary?.id && ['claude-code', 'codex-cli'].includes(session.assistant.handle) && (
+                  <CompactSummaryButton
+                    sessionId={session.id}
+                    snapshotId={summaryData.summary.id}
+                    disabled={jobActive || summaryEditing || deletingSummary || isViewingOldSnapshot}
+                  />
+                )}
               {jobActive && (
                 <span class={styles.summaryStatus}>
                   <Loader size={12} class={styles.spinning} />
@@ -1865,6 +2136,21 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
                   )}
                 </button>
               )}
+              {summaryData?.job?.id && (
+                <a
+                  class={styles.summaryJobLink}
+                  href={`/kdag/jobs/${summaryData.job.id}`}
+                  onClick={(event) => {
+                    event.preventDefault()
+                    setLocation(`/kdag/jobs/${summaryData.job!.id}`)
+                  }}
+                  title={jobActive ? 'Open the running summary job' : 'Open the latest summary job'}
+                  data-testid="session-page--summary-job-link"
+                >
+                  <ExternalLink size={12} />
+                  {jobActive ? 'Running job' : 'Latest job'}
+                </a>
+              )}
               {contextUsageChip}
             </div>
           </div>
@@ -1911,18 +2197,29 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
           </div>
         )}
         {viewMode === 'terminal' ? null : viewMode === 'parsed' ? (
+          searchTerms.length > 0 && matchingSegments.length === 0 ? (
+            <div class={styles.noSearchResults}>No visible messages match all search terms.</div>
+          ) : (
           <VirtualList
-            items={allSegments}
+            items={displayedSegments}
             containerRef={conversationRef}
             estimateHeight={120}
-            identity={`${id}-parsed`}
+            identity={`${id}-parsed-${parsedContextOpen ? 'context' : 'matches'}`}
             getItemKey={(segment) => segment.key}
+            scrollToKey={parsedContextOpen ? searchContextTarget?.key : null}
             renderItem={(segment) => {
               if (segment.role === 'tool_use') {
                 const isCommand = segment.toolName === 'Bash'
                 return (
                   <div
-                    class={styles.toolBlock}
+                    class={clsx(
+                      styles.toolBlock,
+                      searchTerms.length > 0 && !parsedContextOpen && styles.searchResultClickable,
+                      parsedContextOpen && searchContextTarget?.key === segment.key && styles.searchContextTarget,
+                    )}
+                    onClick={searchTerms.length > 0 && !parsedContextOpen
+                      ? () => setSearchContextTarget({ viewMode: 'parsed', key: segment.key })
+                      : undefined}
                     onContextMenu={(e: MouseEvent) => {
                       e.preventDefault()
                       setContextMenu({ chunkId: segment.chunkId, text: segment.content, position: { x: e.clientX, y: e.clientY } })
@@ -1935,14 +2232,25 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
                       <Code size={12} />
                       <span>Tool: {segment.toolName || 'unknown'}</span>
                     </div>
-                    <pre class={styles.toolBody}>{segment.content}</pre>
+                    <pre class={styles.toolBody}>
+                      {searchTerms.length > 0
+                        ? highlightedSearchText(parsedContextOpen ? segment.content : searchExcerpt(segment.content, searchTerms), searchTerms)
+                        : segment.content}
+                    </pre>
                   </div>
                 )
               }
               if (segment.role === 'tool_result') {
                 return (
                   <div
-                    class={styles.toolBlock}
+                    class={clsx(
+                      styles.toolBlock,
+                      searchTerms.length > 0 && !parsedContextOpen && styles.searchResultClickable,
+                      parsedContextOpen && searchContextTarget?.key === segment.key && styles.searchContextTarget,
+                    )}
+                    onClick={searchTerms.length > 0 && !parsedContextOpen
+                      ? () => setSearchContextTarget({ viewMode: 'parsed', key: segment.key })
+                      : undefined}
                     onContextMenu={(e: MouseEvent) => {
                       e.preventDefault()
                       setContextMenu({ chunkId: segment.chunkId, text: segment.content, position: { x: e.clientX, y: e.clientY } })
@@ -1952,13 +2260,25 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
                       <Code size={12} />
                       <span>Tool Result: {segment.toolName || 'unknown'}</span>
                     </div>
-                    <pre class={styles.toolBody}>{segment.content}</pre>
+                    <pre class={styles.toolBody}>
+                      {searchTerms.length > 0
+                        ? highlightedSearchText(parsedContextOpen ? segment.content : searchExcerpt(segment.content, searchTerms), searchTerms)
+                        : segment.content}
+                    </pre>
                   </div>
                 )
               }
               return (
                 <div
-                  class={`${styles.segment} ${styles[segment.role]}`}
+                  class={clsx(
+                    styles.segment,
+                    styles[segment.role],
+                    searchTerms.length > 0 && !parsedContextOpen && styles.searchResultClickable,
+                    parsedContextOpen && searchContextTarget?.key === segment.key && styles.searchContextTarget,
+                  )}
+                  onClick={searchTerms.length > 0 && !parsedContextOpen
+                    ? () => setSearchContextTarget({ viewMode: 'parsed', key: segment.key })
+                    : undefined}
                   onContextMenu={(e: MouseEvent) => {
                     e.preventDefault()
                     setContextMenu({ chunkId: segment.chunkId, text: segment.content, position: { x: e.clientX, y: e.clientY } })
@@ -1982,7 +2302,11 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
                       </>
                     )}
                   </div>
-                  {parsedHtml.has(segment.content) ? (
+                  {searchTerms.length > 0 ? (
+                    <div class={`${styles.segmentContent} ${styles.searchExcerpt}`}>
+                      {highlightedSearchText(parsedContextOpen ? segment.content : searchExcerpt(segment.content, searchTerms), searchTerms)}
+                    </div>
+                  ) : parsedHtml.has(segment.content) ? (
                     <div
                       class={clsx('khef-content', styles.segmentContent, styles.segmentMarkdown)}
                       dangerouslySetInnerHTML={{ __html: parsedHtml.get(segment.content)! }}
@@ -1994,7 +2318,8 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
               )
             }}
           />
-        ) : rawLoading ? (
+          )
+        ) : rawLoading || rawSearchPending ? (
           <LoadingMessage stableKey={id} />
         ) : rawError ? (
           <div class={styles.rawError}>
@@ -2007,7 +2332,10 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
           {rawSource === 'backup' && (
             <ArchiveBadge class={styles.archiveBadge} />
           )}
-          {sortOrder === 'asc' && !rawLoadedAll && (
+          {searchTerms.length > 0 && filteredRawEntries.length === 0 && (
+            <div class={styles.noSearchResults}>No visible raw entries match all search terms.</div>
+          )}
+          {searchTerms.length === 0 && sortOrder === 'asc' && !rawLoadedAll && (
             <button class={styles.loadMoreButton} onClick={loadMoreRaw} disabled={rawLoadingMore}>
               {rawLoadingMore ? 'Loading...' : `Load older entries (${rawEntries.length} of ${rawTotalCount})`}
             </button>
@@ -2016,15 +2344,38 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
             items={filteredRawEntries}
             containerRef={conversationRef}
             estimateHeight={80}
-            identity={`${id}-raw`}
-            getItemKey={(entry, index) => entry.uuid || entry.leafUuid || entry.timestamp || `${entry.type}-${index}`}
+            identity={`${id}-raw-${rawContextOpen ? 'context' : 'matches'}`}
+            getItemKey={(entry) => rawEntryKey(entry)}
+            scrollToKey={rawContextOpen ? searchContextTarget?.key : null}
             renderItem={(entry, i) => {
               const blocks: SessionContentBlock[] = typeof entry.message?.content === 'string'
                 ? [{ type: 'text', text: entry.message.content }]
                 : (entry.message?.content || [])
 
+              if (searchTerms.length > 0 && !rawContextOpen) {
+                const resultText = searchExcerpt(rawEntrySearchText(entry, showThinking, showTools), searchTerms)
+                return (
+                  <div
+                    class={clsx(styles.segment, styles[entry.type] || '', styles.searchResultClickable)}
+                    onClick={() => void openRawResultContext(entry)}
+                  >
+                    <div class={styles.segmentHeader}>
+                      {entry.type === 'user' ? <><User size={14} /> <span>User</span></> : <><Bot size={14} /> <span>Assistant</span></>}
+                      {entry.message?.model && <span class={styles.modelBadge}>{entry.message.model}</span>}
+                    </div>
+                    <div class={`${styles.segmentContent} ${styles.searchExcerpt}`}>
+                      {highlightedSearchText(resultText, searchTerms)}
+                    </div>
+                  </div>
+                )
+              }
+
               return (
-                <div class={`${styles.segment} ${styles[entry.type] || ''}`}>
+                <div class={clsx(
+                  styles.segment,
+                  styles[entry.type] || '',
+                  rawContextOpen && searchContextTarget?.key === rawEntryKey(entry) && styles.searchContextTarget,
+                )}>
                   <div class={styles.segmentHeader}>
                     {entry.type === 'user' ? <><User size={14} /> <span>User</span></> : <><Bot size={14} /> <span>Assistant</span></>}
                     {entry.message?.model && <span class={styles.modelBadge}>{entry.message.model}</span>}
@@ -2033,7 +2384,11 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
                     const blockKey = `${i}-${bi}`
 
                     if (block.type === 'text' && block.text) {
-                      return <div key={blockKey} class={styles.segmentContent}>{block.text}</div>
+                      return (
+                        <div key={blockKey} class={styles.segmentContent}>
+                          {searchTerms.length > 0 ? highlightedSearchText(block.text, searchTerms) : block.text}
+                        </div>
+                      )
                     }
 
                     if (block.type === 'thinking' && block.thinking) {
@@ -2041,7 +2396,9 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
                       return (
                         <div key={blockKey} class={`${styles.segment} ${styles.thinking}`} style={{ marginTop: '4px' }}>
                           <div class={styles.segmentHeader}><Bot size={12} /> <span>Thinking</span></div>
-                          <div class={styles.segmentContent}>{block.thinking}</div>
+                          <div class={styles.segmentContent}>
+                            {searchTerms.length > 0 ? highlightedSearchText(block.thinking, searchTerms) : block.thinking}
+                          </div>
                         </div>
                       )
                     }
@@ -2067,7 +2424,11 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
                             <span>Tool: {block.name || 'unknown'}</span>
                           </button>
                           {isExpanded && (
-                            <pre class={styles.toolBody}>{block.input ? JSON.stringify(block.input, null, 2) : '(no input)'}</pre>
+                            <pre class={styles.toolBody}>
+                              {searchTerms.length > 0
+                                ? highlightedSearchText(block.input ? JSON.stringify(block.input, null, 2) : '(no input)', searchTerms)
+                                : block.input ? JSON.stringify(block.input, null, 2) : '(no input)'}
+                            </pre>
                           )}
                         </div>
                       )
@@ -2091,7 +2452,9 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
                             <span>Tool Result</span>
                           </button>
                           {isExpanded && (
-                            <pre class={styles.toolBody}>{resultStr}</pre>
+                            <pre class={styles.toolBody}>
+                              {searchTerms.length > 0 ? highlightedSearchText(resultStr, searchTerms) : resultStr}
+                            </pre>
                           )}
                         </div>
                       )
@@ -2115,7 +2478,11 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
                             <span>Compaction</span>
                           </button>
                           {isExpanded && (
-                            <pre class={styles.toolBody}>{block.text || 'Codex compacted prior context.'}</pre>
+                            <pre class={styles.toolBody}>
+                              {searchTerms.length > 0
+                                ? highlightedSearchText(block.text || 'Codex compacted prior context.', searchTerms)
+                                : block.text || 'Codex compacted prior context.'}
+                            </pre>
                           )}
                         </div>
                       )
@@ -2127,7 +2494,7 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
               )
             }}
           />
-          {sortOrder === 'desc' && !rawLoadedAll && (
+          {searchTerms.length === 0 && sortOrder === 'desc' && !rawLoadedAll && (
             <button class={styles.loadMoreButton} onClick={loadMoreRaw} disabled={rawLoadingMore}>
               {rawLoadingMore ? 'Loading...' : `Load older entries (${rawEntries.length} of ${rawTotalCount})`}
             </button>
@@ -2246,6 +2613,7 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
               <label class={styles.modalLabel}>Assistant</label>
               <select
                 class={styles.modalSelect}
+                data-testid="session-page--summary-assistant"
                 value={selectedAssistant}
                 onChange={(e) => {
                   setSelectedAssistant((e.target as HTMLSelectElement).value)
@@ -2261,20 +2629,27 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
               <label class={styles.modalLabel}>Model</label>
               <select
                 class={styles.modalSelect}
+                data-testid="session-page--summary-model"
                 value={selectedModel}
                 onChange={(e) => setSelectedModel((e.target as HTMLSelectElement).value)}
               >
-                {/* summary.defaultModel is applied API-side for claude-code jobs
-                    launched without an explicit model — reflect it in the label
-                    so "Default" is not a mystery. Explicit picks always win. */}
-                <option value="">
-                  {selectedAssistant === 'claude-code' && getSettings().summary.defaultModel
-                    ? `Default (${getSettings().summary.defaultModel})`
-                    : 'Default'}
-                </option>
-                {(selectedBackend?.models || []).map(m => (
-                  <option key={m} value={m}>{m}</option>
-                ))}
+                {/* An empty value lets the API apply the configured default.
+                    Show its model name and omit the duplicate explicit choice. */}
+                <option value="">{selectedDefaultModel ? modelDisplayName(selectedAssistant, selectedDefaultModel) : 'Default'}</option>
+                <ModelSelectOptions
+                  backend={selectedAssistant}
+                  models={selectedAssistant === 'claude-code'
+                    ? ['opus', 'sonnet', 'haiku', 'fable', ...getSettings().claude.models]
+                    : selectedAssistant === 'codex-cli'
+                      ? getSettings().codex.models
+                      : selectedBackend?.models ?? []}
+                  excludeModels={selectedDefaultModel ? [selectedDefaultModel] : []}
+                  customModels={selectedAssistant === 'claude-code'
+                    ? getSettings().claude.models
+                    : selectedAssistant === 'codex-cli'
+                      ? getSettings().codex.models.filter(model => !CODEX_FAMILY_MODELS.includes(model))
+                      : []}
+                />
               </select>
             </div>
             <div class={styles.modalActions}>
@@ -2351,6 +2726,163 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
         />
       )}
 
+      {memoryDraft && (
+        <div
+          class={styles.modalOverlay}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="save-memory-title"
+          onClick={(event) => {
+            if (event.target === event.currentTarget && !savingMemory) setMemoryDraft(null)
+          }}
+        >
+          <form
+            class={`${styles.modal} ${styles.memoryModal}`}
+            onSubmit={(event) => {
+              event.preventDefault()
+              void handleSaveToMemory()
+            }}
+          >
+            <div class={styles.memoryModalHeader}>
+              <div>
+                <h3 id="save-memory-title" class={styles.modalTitle}>Save to memory</h3>
+                <p class={styles.modalSummaryNote}>From chunk {memoryDraft.chunkId.slice(0, 8)}…</p>
+              </div>
+              <button
+                type="button"
+                class={styles.memoryModalClose}
+                onClick={() => setMemoryDraft(null)}
+                aria-label="Close"
+                disabled={savingMemory}
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div class={styles.modalField}>
+              <label class={styles.modalLabel} for="save-memory-project">Project</label>
+              <select
+                id="save-memory-project"
+                class={styles.modalSelect}
+                value={memoryProjectId}
+                onChange={(event) => setMemoryProjectId((event.target as HTMLSelectElement).value)}
+                disabled={savingMemory}
+              >
+                {memoryProjects.map(project => (
+                  <option key={project.id} value={project.id}>{project.display_name || project.name}</option>
+                ))}
+              </select>
+            </div>
+
+            <div class={styles.modalField}>
+              <label class={styles.modalLabel} for="save-memory-title-input">Title</label>
+              <input
+                id="save-memory-title-input"
+                class={styles.modalInput}
+                value={memoryTitle}
+                onInput={(event) => setMemoryTitle((event.target as HTMLInputElement).value)}
+                autoFocus
+                disabled={savingMemory}
+              />
+            </div>
+
+            <div class={styles.modalField}>
+              <label class={styles.modalLabel} for="save-memory-handle">Handle</label>
+              <input
+                id="save-memory-handle"
+                class={styles.modalInput}
+                value={memoryHandle}
+                onInput={(event) => setMemoryHandle((event.target as HTMLInputElement).value)}
+                placeholder="Optional (generated from title)"
+                disabled={savingMemory}
+              />
+            </div>
+
+            <div class={styles.memoryTypeRow}>
+              <div class={styles.modalField}>
+                <label class={styles.modalLabel} for="save-memory-type">Type</label>
+                <select
+                  id="save-memory-type"
+                  class={styles.modalSelect}
+                  value={memoryType}
+                  onChange={(event) => {
+                    const type = (event.target as HTMLSelectElement).value
+                    setMemoryType(type)
+                    setMemorySubtype(memoryTypeHierarchy[type]?.[0] || '')
+                  }}
+                  disabled={savingMemory}
+                >
+                  {(() => {
+                    const { childTypes } = buildTypeHierarchy(memoryTypes)
+                    return memoryTypes.filter(type => !childTypes.has(type.type)).map(type => (
+                      <option key={type.type} value={type.type}>
+                        {getTypeLabel(type.type)}{memoryTypeHierarchy[type.type] ? ' ▸' : ''}
+                      </option>
+                    ))
+                  })()}
+                </select>
+              </div>
+              {(memoryTypeHierarchy[memoryType]?.length ?? 0) > 0 && (
+                <div class={styles.modalField}>
+                  <label class={styles.modalLabel} for="save-memory-subtype">Subtype</label>
+                  <select
+                    id="save-memory-subtype"
+                    class={styles.modalSelect}
+                    value={memorySubtype}
+                    onChange={(event) => setMemorySubtype((event.target as HTMLSelectElement).value)}
+                    disabled={savingMemory}
+                  >
+                    {memoryTypeHierarchy[memoryType].map(type => (
+                      <option key={type} value={type}>{getTypeLabel(type)}</option>
+                    ))}
+                  </select>
+                </div>
+              )}
+            </div>
+
+            <div class={styles.modalField}>
+              <label class={styles.modalLabel} for="save-memory-content">Content</label>
+              <textarea
+                id="save-memory-content"
+                class={styles.modalTextarea}
+                value={memoryDraft.content}
+                onInput={(event) => setMemoryDraft(current => current && ({
+                  ...current,
+                  content: (event.target as HTMLTextAreaElement).value,
+                }))}
+                disabled={savingMemory}
+              />
+            </div>
+
+            <div class={styles.modalField}>
+              <label class={styles.modalLabel} for="save-memory-tags">Tags</label>
+              <input
+                id="save-memory-tags"
+                class={styles.modalInput}
+                value={memoryTags}
+                onInput={(event) => setMemoryTags((event.target as HTMLInputElement).value)}
+                placeholder="Comma separated"
+                disabled={savingMemory}
+              />
+            </div>
+
+            <div class={styles.modalActions}>
+              <button type="button" class={styles.modalCancel} onClick={() => setMemoryDraft(null)} disabled={savingMemory}>
+                Cancel
+              </button>
+              <button
+                type="submit"
+                class={styles.modalConfirm}
+                disabled={savingMemory || !memoryProjectId || !memoryTitle.trim() || !memoryDraft.content.trim()}
+              >
+                {savingMemory ? <Loader size={14} class={styles.spinning} /> : <Save size={14} />}
+                {savingMemory ? 'Saving…' : 'Save'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {contextMenu && (
         <SessionContextMenu
           sessionId={contextMenu.chunkId}
@@ -2360,6 +2892,7 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
           position={contextMenu.position}
           onClose={() => setContextMenu(null)}
           onShowToast={showToast}
+          onSaveToMemory={(text) => openSaveToMemory(contextMenu.chunkId, text)}
         />
       )}
     </div>

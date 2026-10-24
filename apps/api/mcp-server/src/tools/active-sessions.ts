@@ -3,7 +3,11 @@ import type { KhefClient } from "../clients/khef-client.js";
 import type { DbClient } from "../clients/db-client.js";
 import type { ToolResult } from "../types.js";
 import { formatActiveSessionsList, formatCurrentSession } from "../formatters/active-sessions.js";
-import { resolveCurrentSession } from "../lib/current-session.js";
+import {
+  callerSessionIdProperty,
+  getCallerSessionId,
+  resolveCurrentSession,
+} from "../lib/current-session.js";
 
 function formatAssumeIdentityError(err: unknown): string {
   const message = String((err as any)?.message ?? err);
@@ -74,7 +78,7 @@ export const tools: Tool[] = [
   {
   name: "get_current_session",
   description:
-    "Look up the current session, or a specific session by its session id. If session_id is omitted, resolves from KHEF_SESSION_ID or the iTerm2 terminal session ID.",
+    "Look up the current session, or a specific session by its session id. If session_id is omitted, resolves from KHEF_SESSION_ID, the calling MCP process ancestry, or the iTerm2 terminal session ID.",
   inputSchema: {
     type: "object",
     properties: {
@@ -82,6 +86,7 @@ export const tools: Tool[] = [
         type: "string",
         description: "Optional session file UUID. Omit to resolve the current session automatically.",
       },
+      caller_session_id: callerSessionIdProperty,
     },
     required: [],
   },
@@ -107,12 +112,13 @@ export const tools: Tool[] = [
     properties: {
       session_id: {
         type: "string",
-        description: "Optional current session ID. Omit to resolve from KHEF_SESSION_ID or the iTerm2 terminal session ID.",
+        description: "Optional current session ID. Omit to resolve from KHEF_SESSION_ID, the calling MCP process ancestry, or the iTerm2 terminal session ID.",
       },
       nickname: {
         type: "string",
         description: "The nickname to claim (e.g., 'dulci', 'ridge')",
       },
+      caller_session_id: callerSessionIdProperty,
     },
     required: ["nickname"],
   },
@@ -141,6 +147,7 @@ export const tools: Tool[] = [
         type: "boolean",
         description: "Set false to skip reading the latest inherited summary after the identity is assumed. Defaults to true.",
       },
+      caller_session_id: callerSessionIdProperty,
     },
     required: ["name"],
   },
@@ -149,7 +156,7 @@ export const tools: Tool[] = [
   {
   name: "get_nickname",
   description:
-    "Get the nickname assigned to the current session, or a specific session. Returns the short human-friendly name (e.g., 'jasper', 'lark').",
+    "Get the current session's named identity when it is the active holder, otherwise its assigned nickname. Accepts a specific session ID or resolves the calling session.",
   inputSchema: {
     type: "object",
     properties: {
@@ -157,6 +164,7 @@ export const tools: Tool[] = [
         type: "string",
         description: "Optional session file UUID. Omit to resolve the current session automatically.",
       },
+      caller_session_id: callerSessionIdProperty,
     },
     required: [],
   },
@@ -187,7 +195,7 @@ export async function handleTool(
     case "get_current_session": {
       const result = args.session_id
         ? await client.getActiveSessionBySessionId(args.session_id as string)
-        : { session: (await resolveCurrentSession(client)).session };
+        : { session: (await resolveCurrentSession(client, getCallerSessionId(args))).session };
       return {
         content: [{ type: "text", text: formatCurrentSession(result) }],
       };
@@ -228,7 +236,7 @@ export async function handleTool(
     case "claim_nickname": {
       const sessionId = args.session_id
         ? args.session_id as string
-        : (await resolveCurrentSession(client)).session?.id;
+        : (await resolveCurrentSession(client, getCallerSessionId(args))).session?.id;
       if (!sessionId) {
         return {
           content: [{ type: "text", text: "Could not resolve the current session. Provide session_id explicitly or make sure the session heartbeat is registered." }],
@@ -248,7 +256,7 @@ export async function handleTool(
     case "assume_session_identity": {
       const sessionId = args.session_id
         ? args.session_id as string
-        : (await resolveCurrentSession(client)).session?.id;
+        : (await resolveCurrentSession(client, getCallerSessionId(args))).session?.id;
       if (!sessionId) {
         return {
           content: [{ type: "text", text: "Could not resolve the current session. Provide session_id explicitly or make sure the session heartbeat is registered." }],
@@ -290,6 +298,9 @@ export async function handleTool(
       if (previous?.session_id && previous.session_id !== current?.session_id) {
         lines.push(`Previous holder: ${previous.session_id}`);
       }
+      if (Array.isArray((result as any)?.members)) {
+        lines.push(`Members: ${(result as any).members.length}`);
+      }
       if (counts) {
         lines.push(`Artifacts: ${counts.summaries ?? 0} summaries, ${counts.compactions ?? 0} compactions`);
       }
@@ -302,8 +313,20 @@ export async function handleTool(
     case "get_nickname": {
       const session = args.session_id
         ? (await client.getActiveSessionBySessionId(args.session_id as string))?.session
-        : (await resolveCurrentSession(client)).session;
-      const nickname = session?.nickname || null;
+        : (await resolveCurrentSession(client, getCallerSessionId(args))).session;
+      let nickname = session?.nickname || null;
+      if (session?.id) {
+        try {
+          const result: any = await client.getSessionIdentityBySession(session.id);
+          if (result?.identity?.current_session_id === session.id) {
+            nickname = result.identity.name;
+          }
+        } catch (err) {
+          // A session without a named identity gets a 404. Other API failures
+          // should not prevent callers from reading its assigned nickname.
+          if (!String((err as any)?.message ?? err).includes('failed: 404')) throw err;
+        }
+      }
       return {
         content: [{ type: "text", text: nickname ? `Your nickname is **${nickname}**` : 'No nickname assigned to this session.' }],
       };

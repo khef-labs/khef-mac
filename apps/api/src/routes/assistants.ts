@@ -60,7 +60,7 @@ interface ConfigRow {
 }
 
 const COMMAND_SCOPES = new Set(['user', 'project', 'all']);
-const COMMAND_TYPES = new Set(['command', 'skill', 'prompt']);
+const COMMAND_TYPES = new Set(['command', 'skill', 'prompt', 'output-style']);
 
 function toAssistantConfig(row: ConfigRow): AssistantConfig {
   return {
@@ -166,16 +166,9 @@ const assistantRoutes: FastifyPluginAsync = async (fastify) => {
       return reply.code(404).send({ error: 'Assistant not found' });
     }
 
-    // Auto-discover global configs if none exist
-    const existingCount = await query<{ count: string }>(
-      `SELECT COUNT(*) as count FROM assistant_configs ac
-       JOIN assistants a ON a.id = ac.assistant_id
-       WHERE a.handle = $1`,
-      [handle]
-    );
-    if (parseInt(existingCount[0].count) === 0) {
+      // Refresh disk-backed configs on every list so moved or deleted files
+      // are updated and stale discovery records are pruned.
       await discoverAndImportGlobalConfigs(handle);
-    }
 
     let sql = assistantConfigQuery + ' WHERE a.handle = $1';
     const params: string[] = [handle];

@@ -45,9 +45,16 @@ export interface Settings {
   }
   /** Session-summary job defaults. defaultModel: model passed to session_summary /
    *  consolidate jobs launched without an explicit pick (claude-code only;
-   *  blank = the claude CLI resolves its own default). */
+   *  blank = Sonnet). */
   summary: {
     defaultModel: string
+    codexDefaultModel: string
+  }
+  claude: {
+    models: string[]
+  }
+  codex: {
+    models: string[]
   }
   kdag: {
     maxConcurrency: number
@@ -168,7 +175,14 @@ const DEFAULT_SETTINGS: Settings = {
     backupIntervalMinutes: 10,
   },
   summary: {
-    defaultModel: '',
+    defaultModel: 'sonnet',
+    codexDefaultModel: 'gpt-6.1-sol',
+  },
+  claude: {
+    models: [],
+  },
+  codex: {
+    models: ['gpt-6.1-sol', 'gpt-6-astra', 'gpt-6-luna'],
   },
   kdag: {
     maxConcurrency: 3,
@@ -360,6 +374,29 @@ function flatToNested(
     },
     summary: {
       defaultModel: getStringValue('summary.defaultModel', DEFAULT_SETTINGS.summary.defaultModel),
+      codexDefaultModel: getStringValue('summary.codexDefaultModel', DEFAULT_SETTINGS.summary.codexDefaultModel),
+    },
+    claude: {
+      models: (() => {
+        try {
+          const parsed = JSON.parse(flat['claude.models'] ?? '[]')
+          return Array.isArray(parsed)
+            ? parsed.map((value) => typeof value === 'string' ? value : value?.id)
+                .filter((value): value is string => typeof value === 'string' && !!value.trim())
+            : []
+        } catch { return [] }
+      })(),
+    },
+    codex: {
+      models: (() => {
+        try {
+          const parsed = JSON.parse(flat['codex.models'] ?? JSON.stringify(DEFAULT_SETTINGS.codex.models))
+          return Array.isArray(parsed)
+            ? parsed.map((value) => typeof value === 'string' ? value : value?.id)
+                .filter((value): value is string => typeof value === 'string' && !!value.trim())
+            : DEFAULT_SETTINGS.codex.models
+        } catch { return DEFAULT_SETTINGS.codex.models }
+      })(),
     },
     kdag: {
       maxConcurrency: getTypedValue('kdag.maxConcurrency', DEFAULT_SETTINGS.kdag.maxConcurrency),
@@ -557,6 +594,15 @@ function nestedToFlat(settings: Partial<Settings>): Record<string, string> {
   }
   if (settings.summary?.defaultModel !== undefined) {
     flat['summary.defaultModel'] = settings.summary.defaultModel
+  }
+  if (settings.summary?.codexDefaultModel !== undefined) {
+    flat['summary.codexDefaultModel'] = settings.summary.codexDefaultModel
+  }
+  if (settings.claude?.models !== undefined) {
+    flat['claude.models'] = JSON.stringify(settings.claude.models)
+  }
+  if (settings.codex?.models !== undefined) {
+    flat['codex.models'] = JSON.stringify(settings.codex.models)
   }
   if (settings.kdag?.maxConcurrency !== undefined) {
     flat['kdag.maxConcurrency'] = String(settings.kdag.maxConcurrency)

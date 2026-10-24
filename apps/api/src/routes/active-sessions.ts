@@ -115,6 +115,7 @@ export default async function activeSessionRoutes(fastify: FastifyInstance) {
   fastify.post('/register-codex', async (
     request: FastifyRequest<{ Body: {
       file_path: string;
+      expected_session_id?: string;
       pid?: number;
       terminal_session_id?: string;
       assign_nickname?: boolean;
@@ -123,7 +124,7 @@ export default async function activeSessionRoutes(fastify: FastifyInstance) {
     reply: FastifyReply
   ) => {
     const body = request.body ?? ({} as any);
-    const { file_path, pid, terminal_session_id, assign_nickname, sync_transcript } = body;
+    const { file_path, expected_session_id, pid, terminal_session_id, assign_nickname, sync_transcript } = body;
 
     if (!file_path) {
       return reply.status(400).send({ error: 'file_path is required' });
@@ -138,6 +139,7 @@ export default async function activeSessionRoutes(fastify: FastifyInstance) {
 
     try {
       const result = await registerCodexSessionFile(resolved, {
+        expectedSessionId: expected_session_id,
         pid,
         terminalSessionId: terminal_session_id,
         assignNickname: assign_nickname,
@@ -229,11 +231,11 @@ export default async function activeSessionRoutes(fastify: FastifyInstance) {
   /**
    * GET /api/active-sessions/by-pid/:pid - Lookup by OS PID
    *
-   * Used by the MCP server's current-session resolver as a fallback when
-   * neither KHEF_SESSION_ID nor the iTerm2 terminal session ID identify the
-   * caller. The MCP server walks its own ancestor PIDs (process.ppid, ppid of
-   * ppid, ...) and asks this endpoint to match each one. Returns the most
-   * recently-seen active session attached to that PID.
+   * Used by the MCP server's current-session resolver after KHEF_SESSION_ID
+   * and before the weaker iTerm2 terminal-session fallback. The MCP server
+   * walks its own ancestor PIDs (process.ppid, ppid of ppid, ...) and asks this
+   * endpoint to match each one. Returns the most recently-seen active session
+   * attached to that PID.
    */
   fastify.get('/by-pid/:pid', async (
     request: FastifyRequest<{ Params: { pid: string } }>,

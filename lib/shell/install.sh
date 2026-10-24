@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Install khef shell helpers into the user's shell profile. Sourcing `khef.sh`
 # brings in the assistant-agnostic helpers (kfr, kf, kv, clearname, kcr) and
-# transitively the assistant-specific siblings (claude.sh → cr, codex.sh → cdr)
+# transitively the assistant-specific siblings (claude.sh → cr, codex.sh → cdr,
+# codeks500, codeks1m)
 # when present.
 #
 # Idempotent — safe to run multiple times.
@@ -56,7 +57,7 @@ install_into() {
   fi
 
   echo "" >> "$profile"
-  echo "# khef shell helpers (kfr, kf, kv, kcr, clearname, cr, cdr)" >> "$profile"
+  echo "# khef shell helpers (kfr, kf, kv, kcr, clearname, cr, cdr, codeks500, codeks1m)" >> "$profile"
   echo "$source_line" >> "$profile"
   echo "khef shell helpers: installed in $profile"
   echo "  Run 'source $profile' or open a new terminal to activate."

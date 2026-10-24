@@ -2,7 +2,11 @@ import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import type { KhefClient } from '../clients/khef-client.js';
 import type { DbClient } from '../clients/db-client.js';
 import type { ToolResult } from '../types.js';
-import { resolveCurrentSession } from '../lib/current-session.js';
+import {
+  callerSessionIdProperty,
+  getCallerSessionId,
+  resolveCurrentSession,
+} from '../lib/current-session.js';
 
 const CONTENT_MAX_UTF16 = 20_000;
 
@@ -29,6 +33,7 @@ export const tools: Tool[] = [
           type: 'string',
           description: 'Optional live Voice app instance UUID. Omit when exactly one Voice app is running.',
         },
+        caller_session_id: callerSessionIdProperty,
       },
       required: ['content'],
     },
@@ -61,7 +66,7 @@ export async function handleTool(
 
   let current;
   try {
-    current = (await resolveCurrentSession(client)).session;
+    current = (await resolveCurrentSession(client, getCallerSessionId(args))).session;
   } catch (err) {
     return error(
       `Could not resolve the calling session; nothing was sent. ${err instanceof Error ? err.message : String(err)}`,

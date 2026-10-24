@@ -49,10 +49,28 @@ fi
 
 bash "$ROOT_DIR/scripts/bundle-app.sh"
 
+# Remember whether the app was running so it can be reopened after the
+# install. A fresh install, or one where the app was closed, stays closed.
+was_running=false
+if pgrep -x "$EXECUTABLE_NAME" >/dev/null 2>&1; then
+  was_running=true
+fi
+
 pkill -x "$EXECUTABLE_NAME" 2>/dev/null || true
+# Wait (up to ~5s) for the old process to exit so the relaunch below does not
+# attach to the instance being replaced.
+for _ in $(seq 1 50); do
+  pgrep -x "$EXECUTABLE_NAME" >/dev/null 2>&1 || break
+  sleep 0.1
+done
 mkdir -p "$INSTALL_DIR"
 rm -rf "$INSTALLED_APP"
 cp -R "$DIST_DIR/${APP_NAME}.app" "$INSTALLED_APP"
 
 echo "$current_hash" > "$INSTALLED_APP/Contents/Resources/.khef-build-hash"
 echo "Installed $INSTALLED_APP (hash: ${current_hash:0:12})"
+
+if [[ "$was_running" == true ]]; then
+  open "$INSTALLED_APP"
+  echo "Relaunched ${APP_NAME}."
+fi

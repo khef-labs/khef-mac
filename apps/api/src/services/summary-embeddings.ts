@@ -95,7 +95,7 @@ async function loadDesiredDocs(scope: string | 'all'): Promise<DesiredDoc[]> {
       WHERE sss.trashed_at IS NULL ${sessionFilter}
      UNION ALL
      SELECT 'compaction:' || sc.id AS doc_id,
-            sc.content,
+            COALESCE(cs.content, sc.content) AS content,
             'compaction' AS doc_type,
             s.id::text AS session_id,
             s.project_dir,
@@ -103,6 +103,8 @@ async function loadDesiredDocs(scope: string | 'all'): Promise<DesiredDoc[]> {
             COALESCE(explicit_identity.id, inferred_identity.id)::text AS identity_id,
             COALESCE(explicit_identity.normalized_name, inferred_identity.normalized_name) AS identity_name
        FROM session_compactions sc
+       LEFT JOIN session_compaction_summaries cs
+         ON cs.session_id = sc.session_id AND cs.event_at = sc.event_at
        JOIN sessions s ON s.id = sc.session_id
        LEFT JOIN assistants a ON a.id = s.assistant_id
        LEFT JOIN session_identities explicit_identity ON explicit_identity.id = sc.identity_id

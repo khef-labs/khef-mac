@@ -3,6 +3,11 @@ import type { KhefClient } from "../clients/khef-client.js";
 import type { DbClient } from "../clients/db-client.js";
 import type { ToolResult } from "../types.js";
 import { formatSourceResults, formatCommitSearchResults, formatSessionSummary, formatSourceFileView } from "../formatters/source-code.js";
+import {
+  callerSessionIdProperty,
+  getCallerSessionId,
+  resolveCurrentSession,
+} from "../lib/current-session.js";
 
 export const tools: Tool[] = [
   {
@@ -168,6 +173,7 @@ export const tools: Tool[] = [
         description:
           "Session ID (not always UUID-shaped — subagent transcripts use an agent-<hex> form)",
       },
+      caller_session_id: callerSessionIdProperty,
     },
   },
 },
@@ -274,8 +280,7 @@ export async function handleTool(
       if (!resolvedId) {
         // No explicit identifier — resolve the calling session.
         try {
-          const { resolveCurrentSession } = await import("../lib/current-session.js");
-          const resolved = await resolveCurrentSession(client);
+          const resolved = await resolveCurrentSession(client, getCallerSessionId(args));
           if (!resolved?.session?.id) {
             return {
               content: [{ type: "text", text: JSON.stringify({ error: "Could not resolve the current session. Pass nickname, id, or session_id." }) }],

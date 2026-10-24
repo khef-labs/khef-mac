@@ -1,4 +1,5 @@
 import type { RefObject } from 'preact'
+import { useMemo } from 'preact/hooks'
 import { Copy, Pencil, Search, X, ImagePlus, ListTree, MessageSquareText, Send, Save, Volume2, Pause, Play, Square } from 'lucide-preact'
 import { ContentStyleMenu } from './ContentStyleMenu'
 import clsx from 'clsx'
@@ -14,6 +15,64 @@ import type { useComments } from '../../hooks/useComments'
 import type { useSpeechSynthesis } from '../../hooks/useSpeechSynthesis'
 import type { Memory } from '../../types'
 import styles from '../MemoryPage.module.css'
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function highlightSearchMatches(
+  html: string,
+  content: string,
+  results: ReturnType<typeof useContentSearch>['contentSearchResults'],
+  className: string,
+): string {
+  if (!html || !results || typeof DOMParser === 'undefined') return html
+
+  const terms = Array.from(new Set(
+    results.sections.flatMap((section) =>
+      section.hits.map((hit) => content.slice(hit.match_start, hit.match_end))
+    )
+      .map((term) => term.trim())
+      .filter(Boolean)
+  )).sort((a, b) => b.length - a.length)
+
+  if (terms.length === 0) return html
+
+  const pattern = new RegExp(terms.map(escapeRegExp).join('|'), 'giu')
+  const doc = new DOMParser().parseFromString(`<body>${html}</body>`, 'text/html')
+  const nodes: Text[] = []
+  const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT)
+
+  while (walker.nextNode()) {
+    const node = walker.currentNode as Text
+    const parent = node.parentElement
+    if (!parent || parent.closest('script, style, svg, mark')) continue
+    pattern.lastIndex = 0
+    if (pattern.test(node.data)) nodes.push(node)
+  }
+
+  for (const node of nodes) {
+    const fragment = doc.createDocumentFragment()
+    let cursor = 0
+    pattern.lastIndex = 0
+
+    for (const match of node.data.matchAll(pattern)) {
+      const start = match.index ?? 0
+      if (start > cursor) fragment.append(node.data.slice(cursor, start))
+      const mark = doc.createElement('mark')
+      mark.className = className
+      mark.dataset.memorySearchMatch = 'true'
+      mark.textContent = match[0]
+      fragment.append(mark)
+      cursor = start + match[0].length
+    }
+
+    if (cursor < node.data.length) fragment.append(node.data.slice(cursor))
+    node.replaceWith(fragment)
+  }
+
+  return doc.body.innerHTML
+}
 
 interface Props {
   memory: Memory
@@ -91,6 +150,16 @@ export function MemoryContentSection({
   onMemoryChange,
   projectMetadata,
 }: Props) {
+  const renderedContentWithSearchMatches = useMemo(
+    () => highlightSearchMatches(
+      renderer.renderedContent,
+      memory.content || '',
+      contentSearch.contentSearchResults,
+      styles.contentSearchMatch,
+    ),
+    [renderer.renderedContent, memory.content, contentSearch.contentSearchResults],
+  )
+
   return (
     <div class={styles.sectionWrapper} data-testid="memory-page--content-section">
       <div class={clsx(styles.sectionHeader, isEditingContent && styles.sectionHeaderSticky)}>
@@ -451,7 +520,7 @@ export function MemoryContentSection({
               {renderer.renderedContent && (
                 <div
                   class={clsx(styles.contentMarkdown, renderer.contentStyleClass)}
-                  dangerouslySetInnerHTML={{ __html: renderer.renderedContent }}
+                  dangerouslySetInnerHTML={{ __html: renderedContentWithSearchMatches }}
                 />
               )}
             </>
@@ -465,7 +534,7 @@ export function MemoryContentSection({
           ) : (
             <div
               class={clsx(styles.contentMarkdown, renderer.contentStyleClass)}
-              dangerouslySetInnerHTML={{ __html: renderer.renderedContent }}
+              dangerouslySetInnerHTML={{ __html: renderedContentWithSearchMatches }}
               data-testid="memory-page--content-markdown"
               onClick={(e) => {
                 if (!tts.isSpeaking || !memory?.content) return

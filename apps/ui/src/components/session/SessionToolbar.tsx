@@ -12,6 +12,8 @@ export interface SessionToolbarProps {
   searchQuery?: string
   onSearchChange?: (value: string) => void
   searchPlaceholder?: string
+  searchResultCount?: number
+  searchLoading?: boolean
 
   // View mode toggle (optional)
   viewMode?: ViewMode
@@ -65,7 +67,7 @@ export interface SessionToolbarProps {
 
 export function SessionToolbar(props: SessionToolbarProps) {
   const {
-    searchQuery, onSearchChange, searchPlaceholder = 'Search messages...',
+    searchQuery, onSearchChange, searchPlaceholder = 'Search messages...', searchResultCount, searchLoading,
     viewMode, onViewModeChange, showTerminalToggle = false,
     showUser, onShowUserChange, showAssistant, onShowAssistantChange,
     showThinking, onShowThinkingChange,
@@ -109,6 +111,11 @@ export function SessionToolbar(props: SessionToolbarProps) {
               <button class={styles.searchClear} onClick={() => onSearchChange('')} title="Clear search">
                 <X size={12} />
               </button>
+            )}
+            {searchQuery?.trim() && (
+              <span class={styles.searchCount} aria-live="polite">
+                {searchLoading ? 'Searching…' : `${searchResultCount ?? 0} match${searchResultCount === 1 ? '' : 'es'}`}
+              </span>
             )}
           </div>
         )}

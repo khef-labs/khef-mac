@@ -35,7 +35,7 @@ final class SpeechTextTests: XCTestCase {
         let out = SpeechText.prepare(
             "Exchange 00000000-0000-7000-8000-000000000001 at https://example.com/x done."
         )
-        XCTAssertFalse(out.contains("00000000-0000-7000-8000-000000000001"))
+        XCTAssertFalse(out.contains("00000000"))
         XCTAssertFalse(out.contains("example.com"))
         XCTAssertTrue(out.contains("done"))
     }

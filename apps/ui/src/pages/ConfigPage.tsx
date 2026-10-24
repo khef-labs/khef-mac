@@ -107,6 +107,12 @@ export function ConfigPage({ assistantHandle, configId }: Props) {
     loadData()
   }, [loadData])
 
+  useEffect(() => {
+    if (config?.type === 'glossary') {
+      setLocation('/settings/agent-glossary')
+    }
+  }, [config?.type, setLocation])
+
   // Render content for main display
   useEffect(() => {
     if (!config) return

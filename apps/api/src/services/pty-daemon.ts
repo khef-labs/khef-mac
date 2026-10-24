@@ -247,6 +247,19 @@ export async function writeToPty(ptyId: string, data: string): Promise<void> {
   });
 }
 
+export async function ptyHasPendingInput(ptyId: string): Promise<boolean> {
+  return sendRequest<boolean>({ type: 'input_pending', requestId: makeRequestId(), ptyId });
+}
+
+export async function writeCommandToPty(ptyId: string, command: string): Promise<void> {
+  // Keep the paste envelope and Return in one guarded request, so another
+  // browser input write cannot land between typing the command and submitting.
+  await sendRequest({
+    type: 'write', requestId: makeRequestId(), ptyId,
+    data: `\x1b[200~${command}\x1b[201~\r`, requireEmptyInput: true,
+  });
+}
+
 export async function resizePty(ptyId: string, cols: number, rows: number): Promise<void> {
   await sendRequest({
     type: 'resize',

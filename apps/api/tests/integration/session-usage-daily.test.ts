@@ -20,11 +20,13 @@ import {
 import { clearSettingsCache } from '../../src/services/settings';
 import { checkDailyUsage } from '../../src/services/usage-watcher';
 import { getTodayUsage } from '../../src/services/usage';
+import { recordKdagPromptUsage } from '../../src/services/kdag-executor';
 import { clearNotification, getNotification, listNotifications, raiseNotification } from '../../src/services/notifications';
 
 const SESSION_UUID = 'd4110000-1111-4222-8333-444455556666';
 const OLD_SESSION_UUID = 'd4110000-1111-4222-8333-444455556667';
 const CODEX_SESSION_UUID = 'd4110000-1111-4222-8333-444455556668';
+const KDAG_USAGE_UUID = 'd4110000-1111-4222-8333-444455556669';
 
 function assistantTurn(timestamp: string, input: number, output: number): string {
   return JSON.stringify({
@@ -73,12 +75,14 @@ describe('session_usage_daily', () => {
     SESSION_PATHS['claude-code'].basePath = originalClaudePath;
     fs.rmSync(tempDir, { recursive: true, force: true });
     await client.query('DELETE FROM sessions WHERE id = ANY($1::text[])', [[SESSION_UUID, OLD_SESSION_UUID, CODEX_SESSION_UUID]]);
+    await client.query('DELETE FROM kdag.prompt_usage WHERE id = $1', [KDAG_USAGE_UUID]);
     await app.close();
     await client.end();
   });
 
   beforeEach(async () => {
     await client.query('DELETE FROM sessions WHERE id = ANY($1::text[])', [[SESSION_UUID, OLD_SESSION_UUID, CODEX_SESSION_UUID]]);
+    await client.query('DELETE FROM kdag.prompt_usage WHERE id = $1', [KDAG_USAGE_UUID]);
     fs.rmSync(path.join(tempDir, 'project'), { recursive: true, force: true });
     // Upsert rather than UPDATE: a plain UPDATE is a silent no-op when another
     // suite has truncated `settings`, leaving the seeded defaults in place and
@@ -153,9 +157,11 @@ describe('session_usage_daily', () => {
 
   it('normalizes Codex cached input and exposes the newest provider quota', async () => {
     // checkDailyUsage() below always checks against the real wall clock, so
-    // resets_at must stay in the future relative to real time regardless of
-    // when this test runs — a fixed past epoch would eventually go stale.
-    const providerResetsAt = Math.floor(Date.now() / 1000) + 30 * 24 * 60 * 60;
+    // resets_at must stay in the future relative to both real time and the
+    // fixed clock passed to getTodayUsage().
+    const usageNow = new Date('2026-08-25T13:00:00Z');
+    const providerResetsAt = Math.floor(Math.max(Date.now(), usageNow.getTime()) / 1000)
+      + 30 * 24 * 60 * 60;
     const codexPath = path.join(tempDir, `rollout-2026-08-25T12-00-00-${CODEX_SESSION_UUID}.jsonl`);
     fs.writeFileSync(codexPath, [
       JSON.stringify({
@@ -221,7 +227,7 @@ describe('session_usage_daily', () => {
       total_cache_creation_tokens: '7',
     });
 
-    const usage = await getTodayUsage(new Date('2026-08-25T13:00:00Z'), 'codex-cli');
+    const usage = await getTodayUsage(usageNow, 'codex-cli');
     expect(usage.assistant).toBe('codex-cli');
     expect(usage.provider_quota).toMatchObject({
       primary: { used_percent: 42.5, window_minutes: 10080 },
@@ -235,7 +241,17 @@ describe('session_usage_daily', () => {
         output_tokens: 85,
       }),
     ]);
+    expect(usage.top_sessions).toEqual(expect.arrayContaining([
+      expect.objectContaining({ cache_hit_rate: 11008 / (12271 + 11008 + 7), estimated_cost_complete: true }),
+    ]));
     expect(usage.estimated_cost_complete).toBe(true);
+
+    await client.query('UPDATE session_usage_daily SET model = $1 WHERE session_id = $2',
+      ['gpt-6-sol', CODEX_SESSION_UUID]);
+    const unpricedUsage = await getTodayUsage(usageNow, 'codex-cli');
+    expect(unpricedUsage.top_sessions).toEqual(expect.arrayContaining([
+      expect.objectContaining({ cache_hit_rate: 11008 / (12271 + 11008 + 7), estimated_cost_complete: false }),
+    ]));
 
     await client.query("UPDATE settings SET value = '40' WHERE key = 'usage.codex.quotaWarnPercent'");
     clearSettingsCache();
@@ -246,16 +262,81 @@ describe('session_usage_daily', () => {
     });
   });
 
+  it('includes KDAG prompt cache usage in daily and history totals without adding a session row', async () => {
+    await client.query(
+      `INSERT INTO kdag.prompt_usage
+         (id, assistant_handle, model, input_tokens, output_tokens, cache_creation_tokens,
+          cache_read_tokens, recorded_at)
+       VALUES ($1, 'claude-code', 'claude-sonnet-4-6', 5, 20, 10, 90, '2026-08-25T12:00:00Z')`,
+      [KDAG_USAGE_UUID],
+    );
+
+    const today = await getTodayUsage(new Date('2026-08-25T13:00:00Z'));
+    expect(today.by_model).toEqual([
+      expect.objectContaining({ model: 'claude-sonnet-4-6', cache_read_tokens: 90, cache_creation_tokens: 10 }),
+    ]);
+    expect(today.top_sessions).toEqual([]);
+
+    const response = await app.inject({
+      method: 'GET',
+      url: '/api/stats/usage?assistant=claude-code&since=2026-08-25T00:00:00Z&until=2026-08-26T00:00:00Z',
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({
+      total_sessions: 0,
+      total_cache_read_tokens: 90,
+      total_cache_creation_tokens: 10,
+      cache_hit_rate: 0.86,
+      by_model: [expect.objectContaining({ model: 'claude-sonnet-4-6' })],
+    });
+  });
+
+  it('records a KDAG Claude call once with its served model usage', async () => {
+    const job = await client.query<{ id: string }>(`
+      INSERT INTO kdag.jobs (job_type_id, assistant_id, definition_id)
+      SELECT jt.id, a.id, d.id
+      FROM kdag.job_types jt, assistants a, kdag.job_definitions d
+      WHERE jt.key = 'custom' AND a.handle = 'claude-code' AND d.key = 'custom'
+      RETURNING id
+    `);
+    const run = await client.query<{ id: string }>(
+      'INSERT INTO kdag.job_runs (job_id) VALUES ($1) RETURNING id', [job.rows[0].id],
+    );
+    try {
+      await recordKdagPromptUsage(run.rows[0].id, [{
+        model: 'claude-sonnet-4-6', input_tokens: 5, output_tokens: 20,
+        cache_creation_tokens: 10, cache_read_tokens: 90,
+      }]);
+      const usage = await client.query<{
+        assistant_handle: string; model: string; cache_creation_tokens: string; cache_read_tokens: string;
+      }>(
+        `SELECT assistant_handle, model, cache_creation_tokens::text, cache_read_tokens::text
+         FROM kdag.prompt_usage WHERE job_run_id = $1`, [run.rows[0].id],
+      );
+      expect(usage.rows).toEqual([{
+        assistant_handle: 'claude-code', model: 'claude-sonnet-4-6',
+        cache_creation_tokens: '10', cache_read_tokens: '90',
+      }]);
+    } finally {
+      await client.query('DELETE FROM kdag.jobs WHERE id = $1', [job.rows[0].id]);
+    }
+  });
+
   it('includes yesterday hour 23 in the midnight trailing-hour burn rate', async () => {
     fs.writeFileSync(filePath, [
       assistantTurn('2026-08-24T23:30:00Z', 0, 600_000), // $30
       assistantTurn('2026-08-25T00:05:00Z', 0, 40_000),  // $2
     ].join('\n') + '\n');
     await syncOneSessionFile(filePath, new Map());
+    await client.query(
+      `INSERT INTO kdag.prompt_usage (id, assistant_handle, model, output_tokens, recorded_at)
+       VALUES ($1, 'claude-code', 'claude-fable-5', 200000, '2026-08-24T23:40:00Z')`,
+      [KDAG_USAGE_UUID],
+    );
 
     const usage = await getTodayUsage(new Date('2026-08-25T00:10:00Z'));
     expect(usage.spend_usd).toBe(2);
-    expect(usage.burn_rate_usd_per_hour).toBe(27);
+    expect(usage.burn_rate_usd_per_hour).toBe(35.33);
     expect(usage.starts_at).toBe('2026-08-25T00:00:00+00:00');
     expect(usage.resets_at).toBe('2026-08-26T00:00:00+00:00');
   });

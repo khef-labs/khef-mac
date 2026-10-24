@@ -183,6 +183,22 @@ describe('unified_search memories leg — parity with the hybrid route', () => {
     await add(projectId, 'doohickey-ref', 'Doohickey reference', 'Reference for the apparatus.');
   });
 
+  describe('backend selection', () => {
+    it('excludes Slack from the default response', async () => {
+      const response = await app.inject({ method: 'GET', url: '/api/search?q=widget' });
+      expect(response.statusCode).toBe(200);
+      const body = JSON.parse(response.payload);
+      expect(body.meta.backends).toEqual(['memories', 'source_code', 'commits', 'sessions', 'docs']);
+      expect(body).not.toHaveProperty('slack');
+    });
+
+    it('rejects Slack as an explicit backend', async () => {
+      const response = await app.inject({ method: 'GET', url: '/api/search?q=widget&backends=slack' });
+      expect(response.statusCode).toBe(400);
+      expect(JSON.parse(response.payload).error).toContain('slack');
+    });
+  });
+
   describe('ordering parity', () => {
     it('returns identical ordering and scores for the same scope', async () => {
       stubChunks = [chunk('doohickey-ref', 0.80), chunk('widget-gamma', 0.60)];

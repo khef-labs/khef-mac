@@ -184,6 +184,7 @@ describe('Memory Pinning', () => {
 
       const body = JSON.parse(res.body);
       expect(body.memories[0].is_pinned).toBe(true);
+      expect(Number.isNaN(Date.parse(body.memories[0].created_at))).toBe(false);
     });
   });
 
@@ -250,6 +251,7 @@ describe('Memory Pinning', () => {
       const body = JSON.parse(res.body);
       const mem = body.memories.find((m: any) => m.id === id1);
       expect(mem.is_pinned).toBe(true);
+      expect(Number.isNaN(Date.parse(mem.created_at))).toBe(false);
     });
   });
 

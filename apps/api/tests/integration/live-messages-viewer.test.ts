@@ -188,6 +188,40 @@ describe('Live message viewer endpoints', () => {
     expect(await getRedis().llen(inboxKey(SESS_C))).toBe(0);
   });
 
+  it('POST send rejects nickname and partial-UUID sender identities', async () => {
+    await registerSession(client, SESS_A, 'alpha');
+
+    for (const fromSessionId of ['sender-name', SENDER.slice(0, 12)]) {
+      const res = await app.inject({
+        method: 'POST',
+        url: `/api/live-messages/${SESS_A}`,
+        payload: { from_session_id: fromSessionId, content: 'must not send' },
+      });
+
+      expect(res.statusCode).toBe(400);
+      expect(JSON.parse(res.payload).error).toMatch(/full session UUID/);
+    }
+
+    expect(await getRedis().llen(inboxKey(SESS_A))).toBe(0);
+  });
+
+  it('POST send accepts Khef UI and Voice app senders', async () => {
+    await registerSession(client, SESS_A, 'alpha');
+
+    for (const fromSessionId of ['khef-ui', 'khef:voice']) {
+      const res = await app.inject({
+        method: 'POST',
+        url: `/api/live-messages/${SESS_A}`,
+        payload: { from_session_id: fromSessionId, from_nickname: 'Roger', content: 'hello' },
+      });
+
+      expect(res.statusCode).toBe(201);
+      expect(JSON.parse(res.payload).messages[0].from_session_id).toBe(fromSessionId);
+    }
+
+    expect(await getRedis().llen(inboxKey(SESS_A))).toBe(2);
+  });
+
   it('POST send reports inactive current holder instead of legacy nickname fallback', async () => {
     await registerSession(client, SESS_A, 'hana~1');
     await registerSession(client, SESS_B, 'hana', { status: 'inactive' });
@@ -235,7 +269,7 @@ describe('Live message viewer endpoints', () => {
     const raw = await getRedis().lrange(inboxKey(SESS_A), 0, -1);
     const stored = raw.map((s) => JSON.parse(s)).find((m: any) => m.id === result.message.id);
     expect(stored.from_label).toBe(`catie (${SENDER})`);
-    expect(stored.nudge_text).toBe(`Live message from catie (${SENDER}): hello from nickname`);
+    expect(stored.nudge_text).toBe(`Live message from catie (${SENDER}): hello from nickname (use check_live_messages to read)`);
   });
 
   it('DELETE dismiss removes a queued message without requiring sender ownership spoofing', async () => {

@@ -10,7 +10,7 @@ import { computeContextBudget, resolveBudgetMemories } from '../services/context
 import { triggerSessionSync, getSessionSyncStatus } from '../services/session-worker';
 import { markdownToSlack } from '../services/markdown-to-slack';
 import { readSessionByFilePath } from '../services/sessions';
-import { SESSION_PATHS } from '../services/session-sync';
+import { SESSION_PATHS, loadSessionProjectMap, syncOneSessionFile } from '../services/session-sync';
 import { grepSessions, type GrepOptions } from '../services/session-grep';
 import { reconcileSessionDocsInBackground } from '../services/summary-embeddings';
 import { getHiddenProjectHandles } from '../utils/hidden-projects';
@@ -72,6 +72,7 @@ interface SessionListQuery {
   name_q?: string;
   nickname?: string;
   session_id?: string;
+  session_ids?: string;
   no_summary?: string;
   no_nickname?: string;
   max_messages?: string;
@@ -146,6 +147,7 @@ interface SessionSearchResult {
   summary: string | null;
   excerpt: string;
   chunk_index: number;
+  match_count: number;
   rank: number;
 }
 
@@ -297,7 +299,7 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
     request: FastifyRequest<{ Querystring: SessionListQuery }>,
     reply: FastifyReply
   ) => {
-    const { assistant, project, q, meta_q, name_q, nickname, session_id, no_summary, has_summary, no_nickname, max_messages, limit = '50', offset = '0', sort: rawSort = 'started_at', order = 'desc', includeHidden } = request.query;
+    const { assistant, project, q, meta_q, name_q, nickname, session_id, session_ids, no_summary, has_summary, no_nickname, max_messages, limit = '50', offset = '0', sort: rawSort = 'started_at', order = 'desc', includeHidden } = request.query;
     const sortExpression = SORT_EXPRESSIONS[rawSort] ?? SORT_EXPRESSIONS.started_at;
     // Resolved through an allowlist for the same reason as sort — the value is
     // interpolated into ORDER BY. Anything unrecognized falls back to DESC.
@@ -336,6 +338,19 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
       conditions.push(`(s.id::text ILIKE $${paramIndex} || '%' OR s.id::text ILIKE '%' || $${paramIndex})`);
       params.push(sid);
       paramIndex++;
+    }
+
+    if (session_ids) {
+      const ids = Array.from(new Set(
+        session_ids.split(',').map(id => id.trim()).filter(Boolean)
+      ));
+      if (ids.length > 100) {
+        return reply.status(400).send({ error: 'session_ids accepts at most 100 comma-separated IDs' });
+      }
+      if (ids.length > 0) {
+        conditions.push(`s.id = ANY($${paramIndex++}::varchar[])`);
+        params.push(ids);
+      }
     }
 
     if (nickname) {
@@ -595,40 +610,47 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
           END`
       : '1.0';
 
-    // Blend text relevance with recency decay (30-day e-folding) and boost
-    // results whose summary or name contains any query term — a concentrated
-    // mention in the curated summary is a much stronger signal than scattered
-    // chunk matches on broad terms.
+    // Return sessions, not chunks. Without the DISTINCT ON pass, one long
+    // session with many hits can consume the entire result limit and hide every
+    // other matching session. Exact phrase and lexical relevance determine the
+    // best excerpt; recency only breaks ties between otherwise equal matches.
     const sql = `
-      SELECT
-        s.id,
-        s.nickname,
-        a.handle as assistant_handle,
-        p.id::text as project_id,
-        p.handle as project_handle,
-        s.name,
-        s.summary,
-        sc.chunk_index,
-        ts_headline('english', sc.content, plainto_tsquery('english', $1),
-          'MaxWords=50, MinWords=20, StartSel=<<, StopSel=>>') as excerpt,
-        (
-          ts_rank(to_tsvector('english', sc.content), plainto_tsquery('english', $1))
-          * EXP(
-              -GREATEST(
-                0,
-                EXTRACT(EPOCH FROM (NOW() - COALESCE(s.started_at, s.ended_at, s.updated_at, s.created_at)))
-                  / 86400.0
-              ) / 30.0
-            )
-          * ${summaryBoostExpr}
-        ) as rank
-      FROM session_chunks sc
-      JOIN sessions s ON s.id = sc.session_id
-      JOIN assistants a ON a.id = s.assistant_id
-      LEFT JOIN projects p ON p.id = s.project_id
-      WHERE to_tsvector('english', sc.content) @@ plainto_tsquery('english', $1)
-      ${whereClause}
-      ORDER BY rank DESC
+      WITH best_session_matches AS (
+        SELECT DISTINCT ON (s.id)
+          s.id,
+          s.nickname,
+          a.handle as assistant_handle,
+          p.id::text as project_id,
+          p.handle as project_handle,
+          s.name,
+          s.summary,
+          s.started_at,
+          sc.chunk_index,
+          COUNT(*) OVER (PARTITION BY s.id)::int as match_count,
+          ts_headline('english', sc.content, plainto_tsquery('english', $1),
+            'MaxWords=50, MinWords=20, StartSel=<<, StopSel=>>') as excerpt,
+          (
+            CASE
+              WHEN POSITION(LOWER($1) IN LOWER(sc.content)) > 0 THEN 1.0
+              ELSE 0.0
+            END
+            + ts_rank_cd(
+                to_tsvector('english', sc.content),
+                plainto_tsquery('english', $1),
+                32
+              ) * ${summaryBoostExpr}
+          ) as rank
+        FROM session_chunks sc
+        JOIN sessions s ON s.id = sc.session_id
+        JOIN assistants a ON a.id = s.assistant_id
+        LEFT JOIN projects p ON p.id = s.project_id
+        WHERE to_tsvector('english', sc.content) @@ plainto_tsquery('english', $1)
+        ${whereClause}
+        ORDER BY s.id, rank DESC, sc.chunk_index DESC
+      )
+      SELECT *
+      FROM best_session_matches
+      ORDER BY rank DESC, started_at DESC NULLS LAST, id DESC
       LIMIT $${paramIndex++}
     `;
 
@@ -645,6 +667,7 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
       name: r.name,
       summary: r.summary,
       chunk_index: r.chunk_index,
+      match_count: r.match_count,
       excerpt: r.excerpt,
       rank: r.rank,
     }));
@@ -891,13 +914,14 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
   fastify.get('/:id/raw', async (
     request: FastifyRequest<{
       Params: { id: string };
-      Querystring: { limit?: string; offset?: string };
+      Querystring: { limit?: string; offset?: string; tail?: string; q?: string };
     }>,
     reply: FastifyReply
   ) => {
     const { id } = request.params;
     const limit = request.query.limit ? parseInt(request.query.limit, 10) : 100;
     const offset = request.query.offset ? parseInt(request.query.offset, 10) : 0;
+    const tail = request.query.tail ? parseInt(request.query.tail, 10) : undefined;
 
     let row = await querySingle<{ id: string; file_path: string }>(
       'SELECT id, file_path FROM sessions WHERE id = $1',
@@ -911,7 +935,12 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
     }
     if (!row) return reply.status(404).send({ error: 'Session not found' });
 
-    const result = await readSessionByFilePath(row.file_path, row.id, { limit, offset });
+    const result = await readSessionByFilePath(row.file_path, row.id, {
+      limit,
+      offset,
+      tail,
+      q: request.query.q,
+    });
     if (!result) return reply.status(404).send({ error: 'Session file not found on disk' });
     return result;
   });
@@ -939,6 +968,7 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
       chunk_index: number;
       kind: string;
       content: string;
+      has_model_summary: boolean;
       created_at: string;
       event_at: string | null;
       source_session_id: string;
@@ -948,24 +978,30 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
         ? `SELECT sc.id,
                   COALESCE(sc.source_chunk_index, sc.chunk_index) AS chunk_index,
                   sc.kind,
-                  sc.content,
+                  COALESCE(cs.content, sc.content) AS content,
+                  cs.content IS NOT NULL AS has_model_summary,
                   sc.created_at,
                   sc.event_at,
                   src.id AS source_session_id,
                   src.nickname AS source_session_nickname
              FROM session_compactions sc
+             LEFT JOIN session_compaction_summaries cs
+               ON cs.session_id = sc.session_id AND cs.event_at = sc.event_at
              JOIN sessions src ON src.id = COALESCE(sc.source_session_id, sc.session_id)
             WHERE (sc.identity_id = $1 OR (sc.identity_id IS NULL AND sc.session_id = ANY($2::text[])))
             ORDER BY src.created_at DESC, COALESCE(sc.source_chunk_index, sc.chunk_index) DESC`
         : `SELECT sc.id,
                   COALESCE(sc.source_chunk_index, sc.chunk_index) AS chunk_index,
                   sc.kind,
-                  sc.content,
+                  COALESCE(cs.content, sc.content) AS content,
+                  cs.content IS NOT NULL AS has_model_summary,
                   sc.created_at,
                   sc.event_at,
                   src.id AS source_session_id,
                   src.nickname AS source_session_nickname
              FROM session_compactions sc
+             LEFT JOIN session_compaction_summaries cs
+               ON cs.session_id = sc.session_id AND cs.event_at = sc.event_at
              JOIN sessions src ON src.id = COALESCE(sc.source_session_id, sc.session_id)
             WHERE sc.session_id = $1
             ORDER BY COALESCE(sc.source_chunk_index, sc.chunk_index) DESC`,
@@ -973,6 +1009,60 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
     );
 
     return { identity: formatIdentityScope(identityScope), compactions };
+  });
+
+  /** Save a resumed Codex model's account of one exact compaction event. */
+  fastify.put('/:id/compactions/:eventAt/summary', async (
+    request: FastifyRequest<{ Params: { id: string; eventAt: string }; Body: { content?: string } }>,
+    reply: FastifyReply
+  ) => {
+    const content = request.body?.content?.trim();
+    if (!content || content.length > 50_000) {
+      return reply.status(400).send({ error: 'content must be 1–50000 characters' });
+    }
+    // This local API has no authentication. The header guards against accidental
+    // cross-session writes, but a direct local HTTP caller can forge it.
+    const callerSessionId = request.headers['x-khef-caller-session-id'];
+    if (callerSessionId !== request.params.id) {
+      return reply.status(403).send({ error: 'Caller session does not match target session' });
+    }
+    const eventAt = new Date(request.params.eventAt);
+    if (!Number.isFinite(eventAt.getTime()) || !/^\d{4}-\d{2}-\d{2}T/.test(request.params.eventAt)) {
+      return reply.status(400).send({ error: 'eventAt must be an ISO timestamp' });
+    }
+
+    const session = await querySingle<{ id: string; file_path: string; assistant_handle: string }>(
+      `SELECT s.id, s.file_path, a.handle AS assistant_handle
+         FROM sessions s JOIN assistants a ON a.id = s.assistant_id
+        WHERE s.id = $1`,
+      [request.params.id]
+    );
+    if (!session) return reply.status(404).send({ error: 'Session not found' });
+    if (session.assistant_handle !== 'codex-cli') {
+      return reply.status(400).send({ error: 'Only Codex compactions accept model summaries' });
+    }
+
+    // Post-compaction instructions can run before the ordinary session watcher.
+    if (session.file_path && fs.existsSync(session.file_path)) {
+      await syncOneSessionFile(session.file_path, await loadSessionProjectMap());
+    }
+
+    const event = await querySingle<{ event_at: string }>(
+      `SELECT event_at FROM session_compactions
+        WHERE session_id = $1 AND kind = 'context_compaction' AND event_at = $2`,
+      [session.id, eventAt.toISOString()]
+    );
+    if (!event) return reply.status(409).send({ error: 'This compaction event is not synced yet; retry after session sync' });
+
+    await query(
+      `INSERT INTO session_compaction_summaries (session_id, event_at, content)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (session_id, event_at) DO UPDATE SET
+         content = EXCLUDED.content, updated_at = NOW()`,
+      [session.id, event.event_at, content]
+    );
+    reconcileSessionDocsInBackground(session.id);
+    return { session_id: session.id, event_at: event.event_at, content };
   });
 
   /**
@@ -992,7 +1082,13 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
     if (!session) return reply.status(404).send({ error: 'Session not found' });
 
     const deleted = await query<{ id: string }>(
-      'DELETE FROM session_compactions WHERE id = $1 AND session_id = $2 RETURNING id',
+      `WITH deleted AS (
+         DELETE FROM session_compactions WHERE id = $1 AND session_id = $2 RETURNING id, event_at
+       ), removed_summary AS (
+         DELETE FROM session_compaction_summaries cs USING deleted d
+          WHERE cs.session_id = $2 AND cs.event_at = d.event_at
+          RETURNING cs.event_at
+       ) SELECT id FROM deleted`,
       [compactionId, session.id]
     );
     if (deleted.length === 0) {
@@ -1069,6 +1165,8 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
       assistant_handle: string;
     };
 
+    let requestedSnapshotId: string | null = null;
+
     let session = await querySingle<SessionMetaRow>(
       `${sessionMetaSql} WHERE s.id = $1`,
       [id]
@@ -1085,6 +1183,7 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
         `${sessionMetaSql} WHERE s.id = (SELECT session_id FROM session_summary_snapshots WHERE id = $1)`,
         [id]
       );
+      if (session) requestedSnapshotId = id;
     }
     if (!session) {
       return reply.status(404).send({ error: 'Session not found' });
@@ -1110,7 +1209,7 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
     if (identityScope) {
       summary = await querySingle<CurrentSummaryRow>(
         `SELECT sis.current_snapshot_id as snapshot_id, sss.content,
-                a.handle as assistant_handle,
+                COALESCE(sss.assistant_handle, 'unknown') as assistant_handle,
                 sss.created_at as snapshot_created_at, sis.updated_at,
                 sss.chunk_count,
                 COALESCE(sss.source_session_id, sss.session_id) AS source_session_id,
@@ -1118,9 +1217,6 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
          FROM session_identity_summaries sis
          JOIN session_summary_snapshots sss ON sss.id = sis.current_snapshot_id
          JOIN sessions src ON src.id = COALESCE(sss.source_session_id, sss.session_id)
-         JOIN kdag.job_runs jr ON jr.id = sss.job_run_id
-         JOIN kdag.jobs j ON j.id = jr.job_id
-         JOIN assistants a ON a.id = j.assistant_id
          WHERE sis.identity_id = $1
            AND sss.trashed_at IS NULL`,
         [identityScope.identity.id]
@@ -1128,7 +1224,7 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
       if (!summary) {
         summary = await querySingle<CurrentSummaryRow>(
           `SELECT ss.current_snapshot_id as snapshot_id, sss.content,
-                  a.handle as assistant_handle,
+                  COALESCE(sss.assistant_handle, 'unknown') as assistant_handle,
                   sss.created_at as snapshot_created_at, ss.updated_at,
                   sss.chunk_count,
                   COALESCE(sss.source_session_id, sss.session_id) AS source_session_id,
@@ -1136,9 +1232,6 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
            FROM session_summaries ss
            JOIN session_summary_snapshots sss ON sss.id = ss.current_snapshot_id
            JOIN sessions src ON src.id = COALESCE(sss.source_session_id, sss.session_id)
-           JOIN kdag.job_runs jr ON jr.id = sss.job_run_id
-           JOIN kdag.jobs j ON j.id = jr.job_id
-           JOIN assistants a ON a.id = j.assistant_id
            WHERE ss.session_id = ANY($1::text[])
              AND sss.trashed_at IS NULL
            ORDER BY ss.updated_at DESC
@@ -1149,7 +1242,7 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
     } else {
       summary = await querySingle<CurrentSummaryRow>(
         `SELECT ss.current_snapshot_id as snapshot_id, sss.content,
-                a.handle as assistant_handle,
+                COALESCE(sss.assistant_handle, 'unknown') as assistant_handle,
                 sss.created_at as snapshot_created_at, ss.updated_at,
                 sss.chunk_count,
                 COALESCE(sss.source_session_id, sss.session_id) AS source_session_id,
@@ -1157,12 +1250,26 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
          FROM session_summaries ss
          JOIN session_summary_snapshots sss ON sss.id = ss.current_snapshot_id
          JOIN sessions src ON src.id = COALESCE(sss.source_session_id, sss.session_id)
-         JOIN kdag.job_runs jr ON jr.id = sss.job_run_id
-         JOIN kdag.jobs j ON j.id = jr.job_id
-         JOIN assistants a ON a.id = j.assistant_id
          WHERE ss.session_id = $1`,
         [session.id]
       );
+    }
+
+    // An explicit snapshot UUID must return that snapshot, even if another
+    // summary became current while the caller was compacting its context.
+    if (requestedSnapshotId) {
+      summary = await querySingle<CurrentSummaryRow>(
+        `SELECT sss.id AS snapshot_id, sss.content, COALESCE(sss.assistant_handle, 'unknown') AS assistant_handle,
+                  sss.created_at AS snapshot_created_at, sss.created_at AS updated_at,
+                  sss.chunk_count,
+                  COALESCE(sss.source_session_id, sss.session_id) AS source_session_id,
+                  src.nickname AS source_session_nickname
+           FROM session_summary_snapshots sss
+           JOIN sessions src ON src.id = COALESCE(sss.source_session_id, sss.session_id)
+           WHERE sss.id = $1 AND sss.trashed_at IS NULL`,
+        [requestedSnapshotId],
+      );
+      if (!summary) return reply.status(404).send({ error: 'Snapshot not found' });
     }
 
     // Batch projection for the summarize controls. The session_summary
@@ -1206,7 +1313,7 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
     // carries:
     //   - `consolidated`: true when the snapshot's job ran the
     //     `consolidate-session-summaries` definition (durable fact via the
-    //     job's definition_key, not a JOIN against soft-deleted source rows).
+    //     snapshot's captured definition_key, not a JOIN against soft-deleted source rows).
     //   - `coverage_earliest` / `coverage_latest`: parsed from the first line
     //     of the snapshot's content, which the summarize / consolidate
     //     prompts emit in the shape `Session coverage: <ISO> – <ISO>`.
@@ -1229,31 +1336,23 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
       source_session_nickname: string | null;
     }>(
       identityScope
-        ? `SELECT sss.id, a.handle as assistant_handle, sss.created_at,
+        ? `SELECT sss.id, COALESCE(sss.assistant_handle, 'unknown') as assistant_handle, sss.created_at,
                   substring(sss.content from 1 for 200) AS content_head,
-                  jd.key AS definition_key,
+                  sss.definition_key AS definition_key,
                   src.id AS source_session_id,
                   src.nickname AS source_session_nickname
              FROM session_summary_snapshots sss
              JOIN sessions src ON src.id = COALESCE(sss.source_session_id, sss.session_id)
-             JOIN kdag.job_runs jr ON jr.id = sss.job_run_id
-             JOIN kdag.jobs j ON j.id = jr.job_id
-             JOIN assistants a ON a.id = j.assistant_id
-             LEFT JOIN kdag.job_definitions jd ON jd.id = j.definition_id
             WHERE (sss.identity_id = $1 OR (sss.identity_id IS NULL AND sss.session_id = ANY($2::text[])))
               AND sss.trashed_at IS NULL
             ORDER BY sss.created_at DESC`
-        : `SELECT sss.id, a.handle as assistant_handle, sss.created_at,
+        : `SELECT sss.id, COALESCE(sss.assistant_handle, 'unknown') as assistant_handle, sss.created_at,
                   substring(sss.content from 1 for 200) AS content_head,
-                  jd.key AS definition_key,
+                  sss.definition_key AS definition_key,
                   src.id AS source_session_id,
                   src.nickname AS source_session_nickname
              FROM session_summary_snapshots sss
              JOIN sessions src ON src.id = COALESCE(sss.source_session_id, sss.session_id)
-             JOIN kdag.job_runs jr ON jr.id = sss.job_run_id
-             JOIN kdag.jobs j ON j.id = jr.job_id
-             JOIN assistants a ON a.id = j.assistant_id
-             LEFT JOIN kdag.job_definitions jd ON jd.id = j.definition_id
             WHERE sss.session_id = $1
               AND sss.trashed_at IS NULL
             ORDER BY sss.created_at DESC`,
@@ -1335,13 +1434,6 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
       return reply.status(404).send({ error: 'No summary found for this session' });
     }
 
-    // Only surface job info when it's actionable:
-    // - pending/running: UI needs to poll for progress
-    // - any status when a summary exists: shows which job produced it
-    // Stale failed/completed runs with no summary are not useful to the frontend.
-    const isJobActive = latestRun && (latestRun.status === 'pending' || latestRun.status === 'running');
-    const showJob = latestRun && (isJobActive || summary);
-
     return {
       session: {
         id: session.id,
@@ -1361,7 +1453,10 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
         source_session_nickname: summary.source_session_nickname,
       } : null,
       snapshots: snapshotsWithProvenance,
-      job: showJob ? {
+      // Always expose the newest summary job. Besides driving active polling
+      // and retries, this gives the session page a durable route into Kdag for
+      // inspecting the latest attempt even when it produced no snapshot.
+      job: latestRun ? {
         id: latestRun.job_id,
         run_id: latestRun.run_id,
         status: latestRun.status,
@@ -1524,13 +1619,10 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
     }
 
     if (scope === 'all') {
-      // Export all snapshots in chronological order (join to get assistant handle)
+      // Export all snapshots with their stored generation provenance
       const snapshots = await query<{ content: string; assistant_handle: string; created_at: string }>(
-        `SELECT sss.content, COALESCE(a.handle, 'unknown') as assistant_handle, sss.created_at
+        `SELECT sss.content, COALESCE(sss.assistant_handle, 'unknown') as assistant_handle, sss.created_at
          FROM session_summary_snapshots sss
-         LEFT JOIN kdag.job_runs jr ON jr.id = sss.job_run_id
-         LEFT JOIN kdag.jobs j ON j.id = jr.job_id
-         LEFT JOIN assistants a ON a.id = j.assistant_id
          WHERE sss.session_id = $1
            AND sss.trashed_at IS NULL
          ORDER BY sss.created_at ASC`,
@@ -1604,29 +1696,23 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
       identityScope
         ? `SELECT sss.id,
                   sss.content,
-                  a.handle as assistant_handle,
+                  COALESCE(sss.assistant_handle, 'unknown') as assistant_handle,
                   sss.created_at,
                   src.id AS source_session_id,
                   src.nickname AS source_session_nickname
              FROM session_summary_snapshots sss
              JOIN sessions src ON src.id = COALESCE(sss.source_session_id, sss.session_id)
-             JOIN kdag.job_runs jr ON jr.id = sss.job_run_id
-             JOIN kdag.jobs j ON j.id = jr.job_id
-             JOIN assistants a ON a.id = j.assistant_id
             WHERE sss.id = $1
               AND (sss.identity_id = $2 OR (sss.identity_id IS NULL AND sss.session_id = ANY($3::text[])))
               AND sss.trashed_at IS NULL`
         : `SELECT sss.id,
                   sss.content,
-                  a.handle as assistant_handle,
+                  COALESCE(sss.assistant_handle, 'unknown') as assistant_handle,
                   sss.created_at,
                   src.id AS source_session_id,
                   src.nickname AS source_session_nickname
              FROM session_summary_snapshots sss
              JOIN sessions src ON src.id = COALESCE(sss.source_session_id, sss.session_id)
-             JOIN kdag.job_runs jr ON jr.id = sss.job_run_id
-             JOIN kdag.jobs j ON j.id = jr.job_id
-             JOIN assistants a ON a.id = j.assistant_id
             WHERE sss.id = $1 AND sss.session_id = $2 AND sss.trashed_at IS NULL`,
       identityScope ? [snapshotId, identityScope.identity.id, identityMemberIds] : [snapshotId, session.id]
     );
@@ -1814,12 +1900,9 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
       trashed_reason: string;
       consolidated_into_snapshot_id: string | null;
     }>(
-      `SELECT sss.id, sss.content, a.handle as assistant_handle, sss.created_at,
+      `SELECT sss.id, sss.content, COALESCE(sss.assistant_handle, 'unknown') as assistant_handle, sss.created_at,
               sss.trashed_at, sss.trashed_reason, sss.consolidated_into_snapshot_id
          FROM session_summary_snapshots sss
-         LEFT JOIN kdag.job_runs jr ON jr.id = sss.job_run_id
-         LEFT JOIN kdag.jobs j ON j.id = jr.job_id
-         LEFT JOIN assistants a ON a.id = j.assistant_id
         WHERE sss.session_id = $1
           AND sss.trashed_at IS NOT NULL
         ORDER BY sss.trashed_at DESC`,
@@ -1852,7 +1935,7 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
       return reply.status(404).send({ error: 'Session not found' });
     }
 
-    const snapshot = await querySingle<{ id: string; job_run_id: string }>(
+    const snapshot = await querySingle<{ id: string; job_run_id: string | null }>(
       `SELECT id, job_run_id FROM session_summary_snapshots
         WHERE id = $1 AND session_id = $2 AND trashed_at IS NOT NULL`,
       [snapshotId, session.id]

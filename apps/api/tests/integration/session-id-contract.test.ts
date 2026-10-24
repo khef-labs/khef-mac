@@ -259,9 +259,22 @@ describe('session id contract (consolidation)', () => {
       const body = JSON.parse(res.payload);
       // The canonical field resolves to the linked session...
       expect(body.job.session_id).toBe(FILE_UUID);
+      expect(body.job.session_nickname).toBe('contract');
       // ...and neither retired twin came back.
       expect(body.job).not.toHaveProperty('session_db_id');
       expect(body.job).not.toHaveProperty('session_file_uuid');
+
+      const listRes = await app.inject({ method: 'GET', url: '/api/kdag/jobs?job_type=session_summary&limit=50' });
+      expect(listRes.statusCode).toBe(200);
+      const listedJob = JSON.parse(listRes.payload).jobs.find((item: { id: string }) => item.id === job.rows[0].id);
+      expect(listedJob.session_name).toBeNull();
+      expect(listedJob.session_nickname).toBe('contract');
+
+      await client.query(`UPDATE sessions SET name = 'Contract session' WHERE id = $1`, [FILE_UUID]);
+      const namedListRes = await app.inject({ method: 'GET', url: '/api/kdag/jobs?job_type=session_summary&limit=50' });
+      expect(namedListRes.statusCode).toBe(200);
+      const namedJob = JSON.parse(namedListRes.payload).jobs.find((item: { id: string }) => item.id === job.rows[0].id);
+      expect(namedJob.session_name).toBe('Contract session');
     } finally {
       await client.query(`DELETE FROM kdag.jobs WHERE id = $1`, [job.rows[0].id]);
     }

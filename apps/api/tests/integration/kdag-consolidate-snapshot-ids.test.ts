@@ -218,8 +218,8 @@ describe('POST /api/kdag/job — consolidate with snapshot_ids', () => {
       const idB = await insertLiveSnapshot(dbId, 'pick-B');
       // Plant a compaction; without snapshot_ids it would land in the gather.
       await client.query(
-        `INSERT INTO session_chunks (session_id, chunk_index, content)
-         VALUES ($1, 0, 'User: This session is being continued — compaction body marker')`,
+        `INSERT INTO session_compactions (session_id, chunk_index, kind, content)
+         VALUES ($1, 0, 'automatic', 'compaction body marker')`,
         [dbId]
       );
 
@@ -242,14 +242,32 @@ describe('POST /api/kdag/job — consolidate with snapshot_ids', () => {
     });
   });
 
+  it('can consolidate archived snapshots after their generation jobs are cleaned up', async () => {
+    const { dbId, fileUuid } = await newSession('independent');
+    const idA = await insertLiveSnapshot(dbId, 'independent snapshot A');
+    const idB = await insertLiveSnapshot(dbId, 'independent snapshot B');
+    await client.query(`DELETE FROM kdag.jobs WHERE id IN (
+      SELECT jr.job_id FROM kdag.job_runs jr
+      JOIN session_summary_snapshots sss ON sss.job_run_id = jr.id
+      WHERE sss.id = ANY($1::uuid[]))`, [[idA, idB]]);
+    const response = await app.inject({ method: 'POST', url: '/api/kdag/job', payload: {
+      job_type: 'session_summary', session_id: fileUuid, mode: 'consolidate', snapshot_ids: [idA, idB],
+    } });
+    expect(response.statusCode).toBe(201);
+    const inputs = await readJobInputs(response.json().job.id);
+    expect(inputs.transcript).toContain('independent snapshot A');
+    expect(inputs.transcript).toContain('independent snapshot B');
+    expect(inputs.transcript).toContain('claude-code');
+  });
+
   describe('backwards-compat — no snapshot_ids', () => {
     it('falls back to all-or-nothing gather (every live snapshot + every compaction)', async () => {
       const { dbId, fileUuid } = await newSession('backcompat');
       await insertLiveSnapshot(dbId, 'live-1');
       await insertLiveSnapshot(dbId, 'live-2');
       await client.query(
-        `INSERT INTO session_chunks (session_id, chunk_index, content)
-         VALUES ($1, 0, 'User: This session is being continued — compaction in fallback')`,
+        `INSERT INTO session_compactions (session_id, chunk_index, kind, content)
+         VALUES ($1, 0, 'automatic', 'compaction in fallback')`,
         [dbId]
       );
 

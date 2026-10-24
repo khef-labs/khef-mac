@@ -291,6 +291,7 @@ export interface CompactMemory {
   synced_codex?: boolean;
   /** Full content length in characters (compact responses ship only an excerpt). */
   content_length?: number;
+  created_at: Date;
   updated_at: Date;
   content_excerpt: string;
   score?: number;

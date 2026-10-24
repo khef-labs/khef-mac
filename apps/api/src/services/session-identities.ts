@@ -343,6 +343,12 @@ export async function assumeSessionIdentity(
 
     if (identity.current_session_id === currentSession.id) {
       await insertMember(client, identity.id, currentSession.id);
+      // Repair a stale nickname on retries after a partial or older handoff.
+      await client.query(
+        `UPDATE sessions SET nickname = $1, updated_at = NOW()
+          WHERE id = $2 AND nickname IS DISTINCT FROM $1`,
+        [normalizedName, currentSession.id]
+      );
       const members = await loadMembers(client, identity.id, identity.current_session_id);
       const artifactCounts = await loadArtifactCounts(client, identity.id, members.map((member) => member.session_id));
       await client.query('COMMIT');

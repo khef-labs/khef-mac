@@ -262,6 +262,31 @@ describe('POST /api/sessions/grep', () => {
   });
 });
 
+describe('GET /api/sessions/:id/raw search', () => {
+  it('searches the full raw record, including tool inputs and results', async () => {
+    const resultResponse = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${SESSION_UUID}/raw?q=${encodeURIComponent(JIRA_ACCOUNT_ID)}&limit=10`,
+    });
+
+    expect(resultResponse.statusCode).toBe(200);
+    const resultBody = JSON.parse(resultResponse.payload);
+    expect(resultBody.pagination.total_count).toBe(2);
+    expect(resultBody.session.entry_count).toBe(5);
+    expect(resultBody.session.entries).toHaveLength(2);
+
+    const inputResponse = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${SESSION_UUID}/raw?q=roger%20example.com&limit=10`,
+    });
+
+    expect(inputResponse.statusCode).toBe(200);
+    const inputBody = JSON.parse(inputResponse.payload);
+    expect(inputBody.pagination.total_count).toBe(1);
+    expect(inputBody.session.entries[0].message.content[0].type).toBe('tool_use');
+  });
+});
+
 describe('named identity session search scoping', () => {
   async function getAssistantId() {
     const assistantRow = await client.query<{ id: string }>(
@@ -348,6 +373,64 @@ describe('named identity session search scoping', () => {
     expect(physical.statusCode).toBe(200);
     const physicalIds = JSON.parse(physical.payload).results.map((result: any) => result.id);
     expect(physicalIds).toEqual([SECOND_SESSION_UUID]);
+  });
+
+  it('returns one result per session instead of letting repeated chunks consume the limit', async () => {
+    const firstDbId = await getFixtureSessionId();
+    await client.query(
+      `INSERT INTO session_chunks (session_id, chunk_index, content, message_count)
+       VALUES
+         ($1, 0, 'needle appears in the first discussion', 1),
+         ($1, 1, 'needle appears again in the implementation', 1),
+         ($1, 2, 'needle appears a third time in the report', 1)`,
+      [firstDbId]
+    );
+    const secondDbId = await insertSearchSession(
+      SECOND_SESSION_UUID,
+      'other',
+      'needle appears in another session',
+      '2026-01-02T10:00:00Z'
+    );
+
+    const response = await app.inject({
+      method: 'GET',
+      url: '/api/sessions/search?q=needle&limit=2',
+    });
+
+    expect(response.statusCode).toBe(200);
+    const results = JSON.parse(response.payload).results;
+    expect(results.map((result: any) => result.id).sort()).toEqual(
+      [firstDbId, secondDbId].sort()
+    );
+    expect(results.find((result: any) => result.id === firstDbId).match_count).toBe(3);
+  });
+
+  it('ranks an exact older phrase above a weaker recent token match', async () => {
+    const firstDbId = await getFixtureSessionId();
+    await client.query(
+      `UPDATE sessions SET started_at = '2024-01-01T10:00:00Z' WHERE id = $1`,
+      [firstDbId]
+    );
+    await client.query(
+      `INSERT INTO session_chunks (session_id, chunk_index, content, message_count)
+       VALUES ($1, 0, 'semantic search timed out while loading the session', 1)`,
+      [firstDbId]
+    );
+    await insertSearchSession(
+      SECOND_SESSION_UUID,
+      'recent',
+      'semantic tools make search fast even when requests have timed out',
+      '2026-01-02T10:00:00Z'
+    );
+
+    const response = await app.inject({
+      method: 'GET',
+      url: '/api/sessions/search?q=semantic%20search%20timed%20out&limit=2',
+    });
+
+    expect(response.statusCode).toBe(200);
+    const results = JSON.parse(response.payload).results;
+    expect(results.map((result: any) => result.id)).toEqual([firstDbId, SECOND_SESSION_UUID]);
   });
 
   it('lists identity members when nickname matches a named identity', async () => {

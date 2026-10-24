@@ -78,6 +78,7 @@ export function formatCurrentSession(data: any): string {
 
   const meta: string[] = [];
   if (s.pid) meta.push(`PID: ${s.pid}`);
+  if (s.terminal_session_id) meta.push(`Terminal ID: ${s.terminal_session_id}`);
   if (s.last_seen_at) meta.push(`Last seen: ${formatDate(s.last_seen_at)}`);
   if (s.first_seen_at) meta.push(`Since: ${formatDate(s.first_seen_at)}`);
   if (meta.length) lines.push(meta.join(' | '));

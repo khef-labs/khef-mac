@@ -24,6 +24,7 @@ import {
 } from '../services/task-runner/job-request';
 import { validateCron, computeNext, MisfirePolicy } from '../services/task-runner/cron';
 import { getTaskRunnerStatus } from '../services/task-runner';
+import { processSchedules } from '../services/task-runner/schedules';
 import { getEvaluator, isKnownConditionType, listEvaluators, allowedActionTypesFor } from '../services/task-runner/conditions';
 
 const log = logger.child({ component: 'task-runner-routes' });
@@ -411,7 +412,7 @@ export default async function taskRunnerRoutes(fastify: FastifyInstance) {
          FROM kdag.schedule_fires
         WHERE schedule_id = $1
         ORDER BY occurrence_at DESC
-        LIMIT 20`,
+        LIMIT 5`,
       [id]
     );
     return reply.send({ schedule: formatSchedule(row, fires) });
@@ -440,6 +441,8 @@ export default async function taskRunnerRoutes(fastify: FastifyInstance) {
 
     const finalCron = body.cron_expression ?? existing.cron_expression;
     const finalTz = body.timezone ?? existing.timezone;
+    const activatingPing = body.enabled === true && !existing.enabled &&
+      (body.kdag_job_request ?? existing.kdag_job_request).definition_key === 'ping-active-sessions';
     if (body.cron_expression !== undefined || body.timezone !== undefined) {
       const cronCheck = validateCron(finalCron, finalTz);
       if (!cronCheck.ok) {
@@ -448,9 +451,11 @@ export default async function taskRunnerRoutes(fastify: FastifyInstance) {
       if (body.cron_expression !== undefined) set('cron_expression', body.cron_expression);
       if (body.timezone !== undefined) set('timezone', body.timezone);
       // Recompute next_run_at from now whenever cron/timezone changes.
-      const nextRunAt = computeNext(finalCron, finalTz, new Date());
-      set('next_run_at', nextRunAt);
+      if (!activatingPing) set('next_run_at', computeNext(finalCron, finalTz, new Date()));
     }
+    // Start this cadence on enable rather than waiting for its old slot.
+    // The job itself applies the per-session first-message and evening gates.
+    if (activatingPing) set('next_run_at', new Date());
 
     if (body.kdag_job_request !== undefined) {
       let definitionId: string | null;
@@ -492,10 +497,20 @@ export default async function taskRunnerRoutes(fastify: FastifyInstance) {
     params.push(id);
     const row = await querySingle<ScheduleRow>(
       `UPDATE kdag.schedules SET ${updates.join(', ')}, updated_at = NOW()
-        WHERE id = $${params.length}
+        WHERE id = $${params.length}${activatingPing ? ' AND enabled = false' : ''}
         RETURNING *`,
       params
     );
+    if (!row && activatingPing) {
+      const current = await querySingle<ScheduleRow>(`SELECT * FROM kdag.schedules WHERE id = $1`, [id]);
+      if (!current) return reply.status(404).send({ error: 'Schedule not found' });
+      return reply.send({ schedule: formatSchedule(current) });
+    }
+    if (activatingPing) {
+      await processSchedules(id);
+      const current = await querySingle<ScheduleRow>(`SELECT * FROM kdag.schedules WHERE id = $1`, [id]);
+      return reply.send({ schedule: formatSchedule(current!) });
+    }
     return reply.send({ schedule: formatSchedule(row!) });
   });
 

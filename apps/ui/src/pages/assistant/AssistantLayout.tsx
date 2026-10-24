@@ -19,6 +19,7 @@ const NAV_GROUPS: NavGroup[] = [
       { key: 'skills', label: 'Skills' },
       { key: 'agents', label: 'Agents' },
       { key: 'commands', label: 'Commands' },
+      { key: 'output-styles', label: 'Output Styles' },
     ],
   },
   {
@@ -48,7 +49,7 @@ const NAV_GROUPS: NavGroup[] = [
 
 export const DEFAULT_SECTION = 'configs'
 
-const CLAUDE_ONLY_KEYS = new Set(['skills', 'agents', 'plans', 'memory-files', 'nicknames', 'sessions', 'repos'])
+const CLAUDE_ONLY_KEYS = new Set(['agents', 'output-styles', 'plans', 'memory-files', 'nicknames', 'sessions', 'repos'])
 
 export function navGroupsFor(handle: string): NavGroup[] {
   if (handle === 'codex-cli') {

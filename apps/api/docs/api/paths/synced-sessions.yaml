@@ -51,6 +51,11 @@ SyncedSessions:
         description: Partial match (prefix or suffix) on the file-based session UUID
         schema:
           type: string
+      - name: session_ids
+        in: query
+        description: Exact-match filter for up to 100 comma-separated session IDs
+        schema:
+          type: string
       - name: no_summary
         in: query
         description: When 'true', only sessions missing a short summary label
@@ -358,6 +363,77 @@ SyncedSessionsByIdSummary:
         $ref: ../components/responses.yaml#/BadRequest
       '404':
         $ref: ../components/responses.yaml#/NotFound
+SyncedSessionCompactionSummary:
+  put:
+    operationId: saveSessionCompactionSummary
+    tags:
+      - synced-sessions
+    summary: Save a readable Codex compaction summary
+    description: |
+      Save the resumed Codex model's account of retained context for an exact
+      context-compaction event. The event must already exist for this Codex
+      session. The caller-session header is an advisory guard for local hooks,
+      not authentication. Repeating the request updates the saved content.
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Codex session ID
+        schema:
+          type: string
+      - name: eventAt
+        in: path
+        required: true
+        description: Exact ISO timestamp of the context-compaction event
+        schema:
+          type: string
+          format: date-time
+      - name: X-Khef-Caller-Session-Id
+        in: header
+        required: true
+        description: Calling session ID; must match the path session ID
+        schema:
+          type: string
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              content:
+                type: string
+                minLength: 1
+                maxLength: 50000
+            required:
+              - content
+    responses:
+      '200':
+        description: Saved summary and its exact compaction event
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                session_id:
+                  type: string
+                event_at:
+                  type: string
+                  format: date-time
+                content:
+                  type: string
+              required:
+                - session_id
+                - event_at
+                - content
+      '400':
+        $ref: ../components/responses.yaml#/BadRequest
+      '403':
+        description: Caller session does not match the target session
+      '404':
+        $ref: ../components/responses.yaml#/NotFound
+      '409':
+        description: Exact compaction event has not been synced yet
 SyncedSessionsByIdSummaryExport:
   get:
     operationId: exportSessionSummary

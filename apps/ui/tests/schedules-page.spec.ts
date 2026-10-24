@@ -62,7 +62,24 @@ test.describe('Kdag Schedules page', () => {
     await expectNoVisibleErrors(page)
   })
 
-  test('selecting a schedule shows its config and recent fires panel', async ({ page }) => {
+  test('selecting a schedule shows actions above at most five recent fires', async ({ page }) => {
+    await page.route(`**/api/task-runner/schedules/${scheduleId}`, async route => {
+      const response = await route.fetch()
+      const body = await response.json()
+      body.schedule.recent_fires = Array.from({ length: 7 }, (_, index) => ({
+        id: `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`,
+        schedule_id: scheduleId,
+        occurrence_at: new Date(Date.now() - index * 60_000).toISOString(),
+        status: 'skipped',
+        job_id: null,
+        run_id: null,
+        error: null,
+        claimed_at: null,
+        resolved_at: null,
+      }))
+      await route.fulfill({ response, json: body })
+    })
+
     await page.goto('/kdag/schedules')
     // The page polls /task-runner/status on an interval, so 'networkidle' never
     // settles — wait for the runner status line to render instead.
@@ -78,6 +95,14 @@ test.describe('Kdag Schedules page', () => {
     // Run now / Edit / Delete actions present
     await expect(page.locator('button', { hasText: 'Run now' })).toBeVisible()
     await expect(page.locator('button', { hasText: 'Edit' }).first()).toBeVisible()
+    await expect(page.getByTestId('schedule-fire')).toHaveCount(5)
+
+    const actionsBeforeFires = await page.evaluate(() => {
+      const actions = document.querySelector('[data-testid="schedule-actions"]')
+      const fires = document.querySelector('[data-testid="schedule-recent-fires"]')
+      return !!actions && !!fires && !!(actions.compareDocumentPosition(fires) & Node.DOCUMENT_POSITION_FOLLOWING)
+    })
+    expect(actionsBeforeFires).toBe(true)
 
     await expectNoVisibleErrors(page)
   })
@@ -107,7 +132,7 @@ test.describe('Kdag Schedules page', () => {
 
     await page.locator('button', { hasText: 'New schedule' }).click()
     const form = page.locator('[class*="_paneBody"]').last()
-    await expect(form).toContainText('Cron expression')
+    await expect(form).toContainText('Cron or interval expression')
     await expect(form).toContainText('Misfire policy')
     // Cron presets present
     await expect(page.locator('[class*="_presetBtn"]', { hasText: 'Daily 3am' })).toBeVisible()

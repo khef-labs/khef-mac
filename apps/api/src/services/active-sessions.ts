@@ -758,10 +758,10 @@ export async function getActiveSessionBySessionId(sessionId: string): Promise<Ac
 /**
  * Look up the most-recently-seen ACTIVE session attached to a given OS PID.
  *
- * Used by the MCP server's current-session resolver as a fallback when neither
- * KHEF_SESSION_ID nor the iTerm2 terminal session ID can identify the calling
- * agent. The MCP server walks its own ancestor PIDs (process.ppid, ppid of
- * ppid, ...) and asks the API to match each one against this table.
+ * Used by the MCP server's current-session resolver after KHEF_SESSION_ID and
+ * before the weaker iTerm2 terminal-session fallback. The MCP server walks its
+ * own ancestor PIDs (process.ppid, ppid of ppid, ...) and asks the API to match
+ * each one against this table.
  *
  * status='active' filters out stale rows where the PID has been reused since
  * the session ended. We also pick the most recent active row in the rare case
@@ -1176,6 +1176,8 @@ export interface CodexRegistrationResult {
 export async function registerCodexSessionFile(
   filePath: string,
   opts: {
+    /** Reject the file when its embedded UUID differs from the calling Codex hook. */
+    expectedSessionId?: string;
     pid?: number;
     terminalSessionId?: string;
     /** Skip nickname assignment (default: assign). */
@@ -1191,6 +1193,12 @@ export async function registerCodexSessionFile(
   const meta: CodexSessionMeta | null = await readCodexSessionMeta(filePath);
   if (!meta) {
     throw new Error(`No session_meta found in Codex JSONL: ${filePath}`);
+  }
+  if (opts.expectedSessionId && meta.sessionId !== opts.expectedSessionId) {
+    throw new Error(
+      `Codex session mismatch: hook reported ${opts.expectedSessionId}, ` +
+      `but ${filePath} contains ${meta.sessionId}`
+    );
   }
 
   // Sync transcript content first so chunks/messages land before the UI shows

@@ -62,6 +62,7 @@ interface CreateDefinitionBody {
 interface UpdateDefinitionBody {
   name?: string;
   description?: string;
+  is_favorite?: boolean;
   steps?: DefinitionStepInput[];
   inputs?: DefinitionInputDecl[];
 }
@@ -165,7 +166,7 @@ export default async function jobDefinitionRoutes(fastify: FastifyInstance) {
     const totalCount = parseInt(countResult?.count || '0', 10);
 
     const definitions = await query<any>(
-      `SELECT jd.id, jd.key, jd.name, jd.description, jd.is_system,
+      `SELECT jd.id, jd.key, jd.name, jd.description, jd.is_system, jd.is_favorite,
               jd.created_at, jd.updated_at,
               (SELECT COUNT(*)::int FROM kdag.job_definition_steps WHERE definition_id = jd.id) as step_count,
               (SELECT COUNT(*)::int FROM kdag.jobs WHERE definition_id = jd.id) as job_count,
@@ -183,6 +184,7 @@ export default async function jobDefinitionRoutes(fastify: FastifyInstance) {
         name: d.name,
         description: d.description,
         is_system: d.is_system,
+        is_favorite: d.is_favorite,
         step_count: d.step_count,
         job_count: d.job_count,
         last_used_at: d.last_used_at,
@@ -208,7 +210,7 @@ export default async function jobDefinitionRoutes(fastify: FastifyInstance) {
     const { key } = request.params;
 
     const definition = await querySingle<any>(
-      `SELECT id, key, name, description, is_system, created_at, updated_at
+      `SELECT id, key, name, description, is_system, is_favorite, created_at, updated_at
        FROM kdag.job_definitions WHERE key = $1`,
       [key]
     );
@@ -408,6 +410,10 @@ export default async function jobDefinitionRoutes(fastify: FastifyInstance) {
       if (body.description !== undefined) {
         updates.push(`description = $${paramIdx++}`);
         params.push(body.description);
+      }
+      if (body.is_favorite !== undefined) {
+        updates.push(`is_favorite = $${paramIdx++}`);
+        params.push(body.is_favorite);
       }
       if (updates.length > 0) {
         updates.push(`updated_at = NOW()`);

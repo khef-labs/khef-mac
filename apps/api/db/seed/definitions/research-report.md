@@ -16,6 +16,8 @@ steps:
     input_config:
       template: "You are a technical researcher. Given the topic below, identify 4-6 key dimensions to investigate. For each dimension, provide:\n- A clear definition\n- Current state of the art\n- Key tradeoffs and considerations\n- Notable examples or case studies\n\nBe thorough and cite specific technologies, papers, or projects where relevant.\n\n## Topic\n\n{{job_input.prompt}}"
     timeout_ms: 300000
+    config:
+      tools: [WebSearch, WebFetch]
   - key: research-depth
     name: Deep Analysis
     step_type: prompt

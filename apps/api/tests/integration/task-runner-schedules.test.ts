@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import { Client } from 'pg';
+import Fastify from 'fastify';
 import { TEST_DATABASE_URL } from '../setup';
 
 process.env.DATABASE_URL = TEST_DATABASE_URL;
@@ -20,6 +21,7 @@ vi.mock('../../src/services/kdag-executor', async () => {
 import { processSchedules } from '../../src/services/task-runner/schedules';
 import { sweepStuckClaims } from '../../src/services/task-runner/sweep';
 import * as jobRequest from '../../src/services/task-runner/job-request';
+import taskRunnerRoutes from '../../src/routes/task-runner';
 
 const SCHEDULE_NAME_PREFIX = 'tr-test-';
 
@@ -80,6 +82,88 @@ describe('task-runner: processSchedules + sweepStuckClaims', () => {
     // Don't truncate kdag.jobs / job_runs — created fresh in each test and
     // cleaned up by the next setup() drop on suite re-run.
     vi.clearAllMocks();
+  });
+
+  it('fires the ping job on enable and starts a new 55-minute cadence once', async () => {
+    await client.query(
+      `INSERT INTO kdag.job_definitions (key, name, description, is_system)
+       VALUES ('ping-active-sessions', 'Ping Active Sessions', 'Test stub', false)
+       ON CONFLICT (key) DO NOTHING`
+    );
+    const def = await client.query<{ id: string }>(
+      `SELECT id FROM kdag.job_definitions WHERE key = 'ping-active-sessions'`
+    );
+    expect(def.rows).toHaveLength(1);
+    const inserted = await client.query<{ id: string }>(
+      `INSERT INTO kdag.schedules
+         (name, enabled, cron_expression, timezone, job_definition_id,
+          kdag_job_request, next_run_at, misfire_policy)
+       VALUES ($1, false, '@every 55m', 'UTC', $2, $3::jsonb, $4, 'skip')
+       RETURNING id`,
+      [
+        `${SCHEDULE_NAME_PREFIX}ping-enable`,
+        def.rows[0].id,
+        JSON.stringify({ definition_key: 'ping-active-sessions' }),
+        new Date(Date.now() + 20 * 60_000),
+      ]
+    );
+    const scheduleId = inserted.rows[0].id;
+    const app = Fastify();
+    await app.register(taskRunnerRoutes, { prefix: '/api/task-runner' });
+    try {
+      const enabledAt = Date.now();
+      const response = await app.inject({
+        method: 'PATCH', url: `/api/task-runner/schedules/${scheduleId}`, payload: { enabled: true },
+      });
+      expect(response.statusCode).toBe(200);
+      const row = await client.query<{ next_run_at: Date }>(
+        `SELECT next_run_at FROM kdag.schedules WHERE id = $1`, [scheduleId]
+      );
+      expect(response.json().schedule.next_run_at).toBe(row.rows[0].next_run_at.toISOString());
+      expect(row.rows[0].next_run_at.getTime()).toBeGreaterThanOrEqual(enabledAt + 55 * 60_000);
+      expect(row.rows[0].next_run_at.getTime()).toBeLessThanOrEqual(Date.now() + 55 * 60_000);
+      const fires = await client.query<{ status: string; job_id: string; error: string | null }>(
+        `SELECT status, job_id, error FROM kdag.schedule_fires WHERE schedule_id = $1`, [scheduleId]
+      );
+      expect(fires.rows).toHaveLength(1);
+      expect(fires.rows[0].error).toBeNull();
+      expect(fires.rows[0].status).toBe('queued');
+      expect(fires.rows[0].job_id).toBeTruthy();
+
+      const repeated = await app.inject({
+        method: 'PATCH', url: `/api/task-runner/schedules/${scheduleId}`, payload: { enabled: true },
+      });
+      expect(repeated.statusCode).toBe(200);
+      const afterRepeat = await client.query<{ count: string }>(
+        `SELECT COUNT(*)::text AS count FROM kdag.schedule_fires WHERE schedule_id = $1`, [scheduleId]
+      );
+      expect(afterRepeat.rows[0].count).toBe('1');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('does not immediately fire an unrelated schedule when enabled', async () => {
+    const originalNext = new Date(Date.now() + 20 * 60_000);
+    const scheduleId = await insertSchedule(client, { nextRunAt: originalNext, enabled: false });
+    const app = Fastify();
+    await app.register(taskRunnerRoutes, { prefix: '/api/task-runner' });
+    try {
+      const response = await app.inject({
+        method: 'PATCH', url: `/api/task-runner/schedules/${scheduleId}`, payload: { enabled: true },
+      });
+      expect(response.statusCode).toBe(200);
+      const row = await client.query<{ next_run_at: Date }>(
+        `SELECT next_run_at FROM kdag.schedules WHERE id = $1`, [scheduleId]
+      );
+      expect(row.rows[0].next_run_at.toISOString()).toBe(originalNext.toISOString());
+      const fires = await client.query<{ count: string }>(
+        `SELECT COUNT(*)::text AS count FROM kdag.schedule_fires WHERE schedule_id = $1`, [scheduleId]
+      );
+      expect(fires.rows[0].count).toBe('0');
+    } finally {
+      await app.close();
+    }
   });
 
   it('fires a due schedule, creates a kdag job + run, ledger goes claimed → queued', async () => {

@@ -27,12 +27,13 @@ const DEF_SORT_FIELDS: SortField[] = [
   { key: 'name', label: 'Name' },
 ]
 import { RunModal } from '../components/kdag/RunModal'
+import { CompactSummaryButton } from '../components/session/CompactSummaryButton'
 import { useDocumentTitle } from '../hooks'
 import styles from './KdagPage.module.css'
 
 const POLL_INTERVAL = 5000
 
-type StatusFilter = 'all' | 'active' | 'queued' | 'pending' | 'failed' | 'completed'
+type StatusFilter = 'all' | 'active' | 'queued' | 'pending' | 'failed' | 'completed' | 'session_summary'
 
 function formatCount(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`
@@ -58,6 +59,7 @@ export function KdagPage() {
   const [definitions, setDefinitions] = useState<JobDefinitionSummary[]>([])
   const [totalJobs, setTotalJobs] = useState(0)
   const [statusCounts, setStatusCounts] = useState<Record<string, number>>({})
+  const [jobTypeCounts, setJobTypeCounts] = useState<Record<string, number>>({})
   const [loaded, setLoaded] = useState(false)
   const [runTarget, setRunTarget] = useState<{ key: string; name: string; inputs: import('../types').JobDefinitionInput[] } | null>(null)
   const [defSort, setDefSort] = useState<SortState>({ field: 'last_used', direction: 'desc' })
@@ -70,12 +72,17 @@ export function KdagPage() {
   const fetchData = useCallback(async () => {
     try {
       const [jobsData, defsData] = await Promise.all([
-        listKdagJobs({ status: statusFilter !== 'all' ? statusFilter : undefined, limit: 8 }),
+        listKdagJobs({
+          status: statusFilter !== 'all' && statusFilter !== 'session_summary' ? statusFilter : undefined,
+          job_type: statusFilter === 'session_summary' ? 'session_summary' : undefined,
+          limit: 8,
+        }),
         listJobDefinitions({ sort: defSort.field, order: defSort.direction, limit: 500 }),
       ])
       setRecentJobs(jobsData.jobs)
       const counts = jobsData.status_counts ?? {}
       setStatusCounts(counts)
+      setJobTypeCounts(jobsData.job_type_counts ?? {})
       setTotalJobs(Object.values(counts).reduce((sum, n) => sum + n, 0))
       setDefinitions(defsData.definitions)
     } catch { /* ignore */ }
@@ -125,7 +132,7 @@ export function KdagPage() {
 
   const handleContextMenu = useCallback((e: MouseEvent, job: KdagJob) => {
     e.preventDefault()
-    const menuWidth = 180, menuHeight = 200, pad = 8
+    const menuWidth = 240, menuHeight = 240, pad = 8
     let x = e.clientX, y = e.clientY
     if (x + menuWidth + pad > window.innerWidth) x = window.innerWidth - menuWidth - pad
     if (y + menuHeight + pad > window.innerHeight) y = window.innerHeight - menuHeight - pad
@@ -166,6 +173,7 @@ export function KdagPage() {
   const pendingJobs = statusCounts['pending'] ?? 0
   const failedJobs = statusCounts['failed'] ?? 0
   const completedJobs = statusCounts['completed'] ?? 0
+  const sessionSummaryJobs = jobTypeCounts['session_summary'] ?? 0
 
 
 
@@ -232,6 +240,13 @@ export function KdagPage() {
           Completed <span class={styles.pillCount}>{formatCount(completedJobs)}</span>
         </button>
         <button
+          class={clsx(styles.pill, styles.pillSessionSummary, statusFilter === 'session_summary' && styles.pillSelected)}
+          aria-pressed={statusFilter === 'session_summary'}
+          onClick={() => setStatusFilter('session_summary')}
+        >
+          Session Summary <span class={styles.pillCount}>{formatCount(sessionSummaryJobs)}</span>
+        </button>
+        <button
           class={clsx(styles.pill, styles.pillAll, statusFilter === 'all' && styles.pillSelected)}
           onClick={() => setStatusFilter('all')}
         >
@@ -251,7 +266,11 @@ export function KdagPage() {
           </div>
           {recentJobs.length === 0 ? (
             <div class={styles.emptySection}>
-              {statusFilter === 'all' ? 'No jobs yet' : `No ${statusFilter} jobs`}
+              {statusFilter === 'all'
+                ? 'No jobs yet'
+                : statusFilter === 'session_summary'
+                  ? 'No session summary jobs'
+                  : `No ${statusFilter} jobs`}
             </div>
           ) : (
             <div class={styles.jobFeed}>
@@ -294,6 +313,9 @@ export function KdagPage() {
                       </span>
                       {job.project_name && (
                         <span class={styles.jobProject}>{job.project_name}</span>
+                      )}
+                      {job.job_type === 'session_summary' && (job.session_name || job.session_nickname) && (
+                        <span class={styles.jobProject}>Session: {job.session_name || job.session_nickname}</span>
                       )}
                       {isRunningOrPending && run && run.step_count > 0 && (
                         <div class={styles.jobProgress}>
@@ -441,6 +463,16 @@ export function KdagPage() {
               <span>Copy Job ID</span>
               <Copy size={14} />
             </button>
+            {job.job_type === 'session_summary' && run?.status === 'completed' &&
+              run.summary_snapshot_id && run.summary_session_id && (
+                <CompactSummaryButton
+                  key={run.id}
+                  sessionId={run.summary_session_id}
+                  snapshotId={run.summary_snapshot_id}
+                  className={styles.contextMenuControl}
+                  buttonClassName={styles.contextMenuItem}
+                />
+              )}
             {isFailed && (
               <>
                 <div class={styles.contextMenuDivider} />

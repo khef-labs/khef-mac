@@ -74,7 +74,7 @@ async function insertBareSession(
 }
 
 /** Insert `count` live (non-trashed) session_summary_snapshots for a session.
- *  Each snapshot needs a real kdag.job_runs row (job_run_id is NOT NULL FK).
+ *  Snapshots may retain an optional generating kdag.job_runs reference.
  *  Do NOT touch context_window_tokens_at_creation — that column is being dropped. */
 async function insertSnapshots(client: Client, sessionId: string, count: number): Promise<void> {
   const a = await client.query<{ id: string }>("SELECT id FROM assistants WHERE handle = 'claude-code' LIMIT 1");

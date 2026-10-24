@@ -55,7 +55,7 @@ apps/voice/
     ├── AppDelegate.swift
     ├── FloatingPanelController.swift
     ├── KhefAPIClient.swift
-    ├── KhefVoiceApp.swift
+    ├── main.swift
     ├── Models.swift
     ├── SpeechRecognizerClient.swift
     ├── VoicePanelView.swift

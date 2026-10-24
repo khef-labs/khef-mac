@@ -7,7 +7,7 @@ export const tools: Tool[] = [
   {
     name: "unified_search",
     description:
-      "Unified search across all khef backends in one call. Fans out to memories (keyword + semantic), source code (per-language), commits, sessions (fulltext + semantic), docs, and slack in parallel. Returns grouped results. Use this instead of calling individual search tools sequentially.",
+      "Unified search across memories (keyword + semantic), source code (per-language), commits, sessions (fulltext + semantic), and docs in parallel. Returns grouped results. Use this for broad discovery, then use individual search tools for specific filters.",
     inputSchema: {
       type: "object",
       properties: {
@@ -84,12 +84,6 @@ interface UnifiedResult {
     score: number;
     file_type: string | null;
     project_handle: string | null;
-  }>;
-  slack: Array<{
-    content: string;
-    score: number;
-    document_id: string;
-    channel?: string;
   }>;
   meta: {
     query: string;
@@ -177,19 +171,6 @@ function formatUnifiedResults(data: UnifiedResult): string {
     }
   }
 
-  // Slack
-  if (data.slack.length > 0) {
-    lines.push(`\n## Slack (${data.slack.length} results)\n`);
-    for (let i = 0; i < data.slack.length; i++) {
-      const sl = data.slack[i];
-      const chan = sl.channel ? `#${sl.channel}` : sl.document_id;
-      lines.push(`${i + 1}. ${chan} (${sl.score.toFixed(2)})`);
-      if (sl.content) {
-        lines.push(`   ${sl.content.slice(0, 200).replace(/\n/g, ' ')}`);
-      }
-    }
-  }
-
   // Summary of empty backends
   const emptyBackends = [];
   if (data.memories.length === 0) emptyBackends.push('memories');
@@ -197,7 +178,6 @@ function formatUnifiedResults(data: UnifiedResult): string {
   if (data.commits.length === 0) emptyBackends.push('commits');
   if (data.sessions.length === 0) emptyBackends.push('sessions');
   if (data.docs.length === 0) emptyBackends.push('docs');
-  if (data.slack.length === 0) emptyBackends.push('slack');
 
   if (emptyBackends.length > 0) {
     lines.push(`\nNo results from: ${emptyBackends.join(', ')}`);

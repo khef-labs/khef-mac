@@ -522,6 +522,14 @@
   overflow-y: auto;
 }
 
+.searchHighlight {
+  padding: 0 2px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--warning, #f59e0b) 65%, transparent);
+  color: var(--fg);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--warning, #f59e0b) 45%, transparent);
+}
+
 .chatArea {
   display: flex;
   flex-direction: column;

@@ -2,13 +2,16 @@ import { useState, useEffect, useCallback, useMemo, useRef } from 'preact/hooks'
 import { Link, useLocation } from 'wouter-preact'
 import { Search, X, Trash2, AlignLeft, EyeOff } from 'lucide-preact'
 import clsx from 'clsx'
-import { getSessionProjects, getSessionSyncStatus, getSyncedSessions, getActiveSessions, bulkDeleteSessions, createKdagJob, runKdagJob, getSessionSummary } from '../../lib/api'
+import { getSessionProjects, getSessionSyncStatus, getSyncedSessions, getActiveSessions, bulkDeleteSessions, createKdagJob, runKdagJob, getSessionSummary, getSessionSummaryActionAvailability } from '../../lib/api'
 import { formatBytes, formatRelativeTime } from '../../lib/format'
 import { setSessionNavContext } from '../../lib/sessionNavContext'
 import type { SessionProject, SessionSyncStatus, ActiveSession, SyncedSession, SessionSummary } from '../../types'
 import { cardStyles, ConfirmModal, useToast } from '../../components/ui'
 import { SessionContextMenu } from '../../components/shared/SessionContextMenu'
+import { SessionSummaryActionStatus } from '../../components/session/SessionSummaryActionStatus'
+import { isSummaryActionRunning, useSessionSummaryActions } from '../../hooks/useSessionSummaryActions'
 import { useDebounce } from '../../hooks'
+import { getContextUsageLevel } from '../../lib/contextUsage'
 import styles from './SessionsSection.module.css'
 
 // Room the peek needs below a marker before it opens downward. The panel is
@@ -146,6 +149,27 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
   const [peek, setPeek] = useState<{ sessionId: string; pinned: boolean; up: boolean } | null>(null)
   const [summaries, setSummaries] = useState<Map<string, SessionSummary | 'loading' | null>>(new Map())
 
+  const { actions: summaryActions, statusError, start: startSummaryAction } = useSessionSummaryActions(action => {
+    setSummaries(previous => {
+      const next = new Map(previous)
+      next.delete(action.session_id)
+      return next
+    })
+    setRecentSessions(previous => previous.map(session => session.id === action.session_id
+      ? { ...session, has_summary: true, summary_updated_at: new Date().toISOString() }
+      : session))
+  })
+
+  const handleSummarize = async (sessionId: string, compact: boolean) => {
+    if (isSummaryActionRunning(summaryActions[sessionId])) return
+    try {
+      await startSummaryAction(sessionId, handle, compact)
+      showToast(compact ? 'Summary, compact, and load started' : 'Summary started')
+    } catch (error) {
+      showToast((error as Error).message || 'Could not start summary')
+    }
+  }
+
   // Load active sessions
   useEffect(() => {
     let mounted = true
@@ -198,7 +222,9 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
   )
 
   const visibleActiveSessions = useMemo(
-    () => activeSessions.filter(session => !hideAgentSessions || !isLowSignalSession(session)),
+    () => activeSessions
+      .filter(session => !hideAgentSessions || !isLowSignalSession(session))
+      .sort((a, b) => (b.transcript?.context_window_tokens ?? 0) - (a.transcript?.context_window_tokens ?? 0)),
     [activeSessions, hideAgentSessions]
   )
 
@@ -339,6 +365,21 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
     e.stopPropagation()
     setContextMenu({ sessionId, nickname, position: { x: e.clientX, y: e.clientY } })
   }, [])
+
+  // Summary actions update the existing summary, so disable them when the
+  // transcript has nothing new. A failed check leaves them enabled; the API
+  // still rejects an empty update.
+  const [summaryUnavailable, setSummaryUnavailable] = useState<{ sessionId: string; reason: string } | null>(null)
+  const menuSessionId = contextMenu?.sessionId
+  useEffect(() => {
+    setSummaryUnavailable(null)
+    if (!menuSessionId) return
+    let mounted = true
+    getSessionSummaryActionAvailability(menuSessionId, handle)
+      .then(result => { if (mounted && !result.available) setSummaryUnavailable({ sessionId: menuSessionId, reason: result.reason }) })
+      .catch(() => {})
+    return () => { mounted = false }
+  }, [menuSessionId, handle])
 
   const [deleteTarget, setDeleteTarget] = useState<SyncedSession | null>(null)
 
@@ -525,6 +566,7 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
                   <span />
                   <span>Session</span>
                   <span>Project</span>
+                  <span>Status</span>
                   <span class={styles.numCell}>Msgs</span>
                   <span class={styles.numCell}>Context</span>
                   <span class={styles.numCell}>Baseline</span>
@@ -544,6 +586,7 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
                       setLocation(`/sessions/${sessionId}`)
                     }
                     const contextTokens = session.transcript?.context_window_tokens
+                    const contextLevel = getContextUsageLevel(contextTokens)
                     return (
                       <a
                         key={session.id}
@@ -551,7 +594,7 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
                         class={clsx(styles.recentRow, styles.recentRowActive)}
                         data-testid={`active-session--${session.id}`}
                         onClick={handleClick}
-                        onContextMenu={(event: MouseEvent) => handleContextMenu(event, session.id, session.nickname || undefined)}
+                        onContextMenu={(event: MouseEvent) => handleContextMenu(event, sessionId, session.nickname || undefined)}
                       >
                         <span class={styles.markerCell} />
                         <span class={clsx(styles.recentNick, !session.nickname && styles.recentNickAnon)}>
@@ -561,10 +604,21 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
                         <span class={styles.recentProject}>
                           {session.project?.name || session.project?.handle || ''}
                         </span>
+                        <SessionSummaryActionStatus action={summaryActions[sessionId]} hasSummary={!!recentSessions.find(row => row.id === sessionId)?.summary_updated_at} error={statusError} />
                         <span class={clsx(styles.recentMsgs, styles.numCell)}>
                           {session.transcript?.message_count ?? ''}
                         </span>
-                        <span class={clsx(styles.recentContext, styles.numCell, !contextTokens && styles.numCellEmpty)}>
+                        <span
+                          class={clsx(
+                            styles.recentContext,
+                            styles.numCell,
+                            !contextTokens && styles.numCellEmpty,
+                            contextLevel === 'warning' && styles.contextWarning,
+                            contextLevel === 'critical' && styles.contextCritical,
+                          )}
+                          data-testid="session-row--context"
+                          data-context-level={contextLevel}
+                        >
                           {contextTokens ? `${Math.round(contextTokens / 1000)}k` : '\u2014'}
                         </span>
                         <span class={clsx(styles.recentContext, styles.numCell, styles.numCellEmpty)}>—</span>
@@ -641,6 +695,7 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
               <span />
               <span>Session</span>
               <span>Project</span>
+              <span>Status</span>
               <span class={styles.numCell}>Msgs</span>
               <span class={styles.numCell}>Context</span>
               <span class={styles.numCell} title="Baseline: the window before any work in the current cycle (system prompt, rules, knowledge, tool schemas)">Baseline</span>
@@ -660,6 +715,7 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
                 const snapshot = cached && cached !== 'loading' ? cached : null
                 const contextTokens = session.context_window_tokens
                 const baselineTokens = session.context_baseline_tokens
+                const contextLevel = getContextUsageLevel(contextTokens)
                 return (
                   <a
                     key={session.id}
@@ -693,10 +749,21 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
                     <span class={styles.recentProject}>
                       {session.project?.display_name || session.project?.name || ''}
                     </span>
+                    <SessionSummaryActionStatus action={summaryActions[session.id]} hasSummary={!!session.summary_updated_at} hasDescription={!!session.summary} error={statusError} />
                     <span class={clsx(styles.recentMsgs, styles.numCell)}>
                       {session.message_count ?? ''}
                     </span>
-                    <span class={clsx(styles.recentContext, styles.numCell, !contextTokens && styles.numCellEmpty)}>
+                    <span
+                      class={clsx(
+                        styles.recentContext,
+                        styles.numCell,
+                        !contextTokens && styles.numCellEmpty,
+                        contextLevel === 'warning' && styles.contextWarning,
+                        contextLevel === 'critical' && styles.contextCritical,
+                      )}
+                      data-testid="session-row--context"
+                      data-context-level={contextLevel}
+                    >
                       {contextTokens ? `${Math.round(contextTokens / 1000)}k` : '\u2014'}
                     </span>
                     <span
@@ -787,6 +854,12 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
           onClose={() => setContextMenu(null)}
           onShowToast={showToast}
           onDescribe={handleDescribe}
+          onSummarize={id => { void handleSummarize(id, false) }}
+          onSummarizeCompactLoad={id => { void handleSummarize(id, true) }}
+          summaryDisabled={!!statusError || isSummaryActionRunning(summaryActions[contextMenu.sessionId])}
+          summaryUnavailableReason={summaryUnavailable?.sessionId === contextMenu.sessionId ? summaryUnavailable.reason : undefined}
+          compactDisabled={!visibleActiveSessionIds.includes(contextMenu.sessionId)}
+          compactReason={!visibleActiveSessionIds.includes(contextMenu.sessionId) ? 'Resume this session in a terminal first.' : 'Summarize, then compact and load the saved summary. Requires an empty terminal prompt.'}
         />
       )}
     </div>

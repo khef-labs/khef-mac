@@ -57,6 +57,7 @@ apps/api/db/seed/memories/*/*/
 !apps/api/db/seed/memories/*/commands/
 !apps/api/db/seed/memories/*/context/
 !apps/api/db/seed/memories/*/pattern/
+!apps/api/db/seed/memories/*/reference/
 
 # Backend: generated docs
 apps/api/docs/api/openapi.bundled.yaml

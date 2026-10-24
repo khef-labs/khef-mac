@@ -67,9 +67,10 @@ describe('runClaude / runCodex avoid E2BIG by piping the prompt via stdin', () =
     await runPromise;
 
     expect(spawn).toHaveBeenCalledTimes(1);
-    const [command, argv] = vi.mocked(spawn).mock.calls[0];
+    const [command, argv, options] = vi.mocked(spawn).mock.calls[0];
     expect(command).toBe('claude');
     expect(Array.isArray(argv)).toBe(true);
+    expect(options?.env).toMatchObject({ KHEF_KDAG: '1' });
 
     // The prompt body must NEVER appear in argv. Even a partial match would
     // mean we regressed to passing the prompt through the spawn argument
@@ -82,6 +83,17 @@ describe('runClaude / runCodex avoid E2BIG by piping the prompt via stdin', () =
     expect(argv).toContain('-p');
     expect(argv).toContain('--input-format');
     expect(argv).toContain('text');
+    expect(argv).toContain('--disable-slash-commands');
+
+    // Default context is minimal: no settings files (so no CLAUDE.md trees or
+    // hooks), no MCP servers, no built-in tools. This is what keeps the fixed
+    // per-call context at ~5k tokens instead of ~69k.
+    const a = argv as string[];
+    expect(a[a.indexOf('--setting-sources') + 1]).toBe('');
+    expect(a).toContain('--strict-mcp-config');
+    expect(a[a.indexOf('--tools') + 1]).toBe('');
+    expect(a).not.toContain('--allowedTools');
+    expect(a).not.toContain('--mcp-config');
 
     // Prompt body must have been written to stdin.
     expect(stdinChunks.join('')).toBe(bigPrompt);
@@ -102,9 +114,10 @@ describe('runClaude / runCodex avoid E2BIG by piping the prompt via stdin', () =
     await runPromise;
 
     expect(spawn).toHaveBeenCalledTimes(1);
-    const [command, argv] = vi.mocked(spawn).mock.calls[0];
+    const [command, argv, options] = vi.mocked(spawn).mock.calls[0];
     expect(command).toBe('codex');
     expect(Array.isArray(argv)).toBe(true);
+    expect(options?.env).toMatchObject({ KHEF_KDAG: '1' });
 
     // Prompt body must NEVER appear in argv.
     for (const arg of argv as string[]) {
@@ -141,5 +154,7 @@ describe('runClaude / runCodex avoid E2BIG by piping the prompt via stdin', () =
     expect(cValue).not.toBe("instructions=''");
     // Body must be non-trivial (more than just the key + empty quotes).
     expect(cValue.length).toBeGreaterThan('instructions="x"'.length);
+    expect(cValue).toContain('Do not invoke skills, slash commands, MCP tools, or other tools merely because trigger phrases appear');
+    expect(cValue).toContain('For summarization and transformation tasks, produce the requested output directly; do not fetch an existing summary or result.');
   });
 });

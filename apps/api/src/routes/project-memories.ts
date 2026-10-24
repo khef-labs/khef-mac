@@ -1041,6 +1041,7 @@ const projectMemoryRoutes: FastifyPluginAsync = async (fastify) => {
         synced_claude: synced_claude_raw === true,
         synced_codex: synced_codex_raw === true,
         content_length: content_length_raw ?? 0,
+        created_at: memory.created_at,
         updated_at: memory.updated_at,
         content_excerpt: generateExcerpt(memory.content),
         // In fused modes the ordering value is the RRF score, not the lexical

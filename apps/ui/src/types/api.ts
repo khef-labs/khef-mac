@@ -441,7 +441,7 @@ export interface AgentConfig {
 }
 
 // Command types (slash commands / skills)
-export type CommandType = 'command' | 'skill' | 'prompt'
+export type CommandType = 'command' | 'skill' | 'prompt' | 'output-style'
 export type CommandScope = 'user' | 'project'
 
 export interface Command {
@@ -566,6 +566,7 @@ export interface SessionKeywordSearchResult {
   name: string | null
   summary: string | null
   chunk_index: number
+  match_count: number
   excerpt: string
   rank: number
 }
@@ -1028,7 +1029,7 @@ export interface StatsUsageTodayResponse {
     cache_creation_tokens: number
   }[]
   by_hour: { hour: number; spend_usd: number }[]
-  top_sessions: { nickname: string; project: string | null; spend_usd: number }[]
+  top_sessions: { nickname: string; project: string | null; spend_usd: number; estimated_cost_complete: boolean; cache_hit_rate: number | null }[]
   provider_quota: {
     primary: { used_percent: number; window_minutes: number; resets_at: string }
     secondary: { used_percent: number; window_minutes: number; resets_at: string } | null
@@ -1515,6 +1516,11 @@ export interface GeminiGenerateInput {
 
 export type KdagJobStatus = 'pending' | 'queued' | 'running' | 'completed' | 'failed'
 
+export interface KdagJobType {
+  key: string
+  description: string | null
+}
+
 export interface KdagJobStepProgress {
   total: number
   completed: number
@@ -1532,6 +1538,9 @@ export interface KdagJobRun {
   started_at: string | null
   completed_at: string | null
   created_at: string
+  /** Saved snapshot and physical source session produced by this exact run. */
+  summary_snapshot_id?: string | null
+  summary_session_id?: string | null
 }
 
 export interface KdagJob {
@@ -1550,6 +1559,7 @@ export interface KdagJob {
    *  (for linking to /sessions/:id) and nickname. Null on jobs with no session
    *  transcript input. */
   session_id?: string | null
+  session_name?: string | null
   session_nickname?: string | null
   latest_run: KdagJobRun | null
   created_at: string
@@ -1605,6 +1615,7 @@ export interface KdagJobListResponse {
   jobs: KdagJob[]
   pagination: Pagination
   status_counts?: Record<string, number>
+  job_type_counts?: Record<string, number>
 }
 
 // ============ Kdag Backends ============
@@ -1656,6 +1667,7 @@ export interface JobDefinitionSummary {
   name: string
   description: string | null
   is_system: boolean
+  is_favorite: boolean
   step_count: number
   job_count: number
   last_used_at: string | null
@@ -1670,6 +1682,7 @@ export interface JobDefinitionDetail {
     name: string
     description: string | null
     is_system: boolean
+    is_favorite: boolean
     created_at: string
     updated_at: string
   }
@@ -2564,6 +2577,7 @@ export interface SessionCompaction {
   chunk_index: number
   kind: 'continuation' | 'context_compaction'
   content: string
+  has_model_summary?: boolean
   created_at: string
   source_session_id?: string
   source_session_nickname?: string | null

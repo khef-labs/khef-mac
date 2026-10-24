@@ -1,11 +1,11 @@
 import clsx from 'clsx'
 import { Link } from 'wouter-preact'
 import type { ComponentChildren } from 'preact'
-import { Wand2, Bot, Terminal, FileCog } from 'lucide-preact'
+import { Wand2, Bot, Terminal, FileCog, Palette } from 'lucide-preact'
 import { cardStyles } from '../ui'
 import styles from './ResourceCard.module.css'
 
-export type ResourceKind = 'skill' | 'agent' | 'command' | 'config'
+export type ResourceKind = 'skill' | 'agent' | 'command' | 'config' | 'output-style'
 
 interface Props {
   kind: ResourceKind
@@ -20,7 +20,7 @@ interface Props {
   testId?: string
 }
 
-const ICONS = { skill: Wand2, agent: Bot, command: Terminal, config: FileCog }
+const ICONS = { skill: Wand2, agent: Bot, command: Terminal, config: FileCog, 'output-style': Palette }
 
 export function ResourceCard({
   kind,

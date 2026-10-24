@@ -11,8 +11,7 @@ import {
   reorderMembers,
   broadcastToTeam,
 } from '../services/session-teams';
-import { sendLiveMessage, deliverViaIterm } from '../services/live-messages';
-import { getActiveSessionBySessionId } from '../services/active-sessions';
+import { deliverLiveMessage } from '../services/live-messages';
 
 export default async function sessionTeamRoutes(fastify: FastifyInstance) {
   // GET /api/session-teams
@@ -124,23 +123,10 @@ export default async function sessionTeamRoutes(fastify: FastifyInstance) {
       return { messages: [], recipients: 0 };
     }
 
-    // Send via Redis + iTerm2 delivery
-    const messages = await Promise.all(
-      recipientIds.map(toId => sendLiveMessage(fromId, toId, content))
+    const results = await Promise.all(
+      recipientIds.map(toId => deliverLiveMessage(fromId, toId, content, { senderLabel: `Team broadcast from ${fromId}` }))
     );
-
-    // Best-effort iTerm2 delivery
-    const nudge = `Team broadcast from ${fromId}. Use check_live_messages to read it.`;
-    Promise.all(
-      recipientIds.map(async (toId) => {
-        try {
-          const session = await getActiveSessionBySessionId(toId);
-          if (session?.terminal_session_id) {
-            await deliverViaIterm(session.terminal_session_id, nudge);
-          }
-        } catch {}
-      })
-    ).catch(() => {});
+    const messages = results.map(result => result.message);
 
     return reply.status(201).send({ messages, recipients: messages.length });
   });

@@ -91,7 +91,11 @@ describe('Codex session registration', () => {
 
     // Use a live PID — heartbeats now reject dead PIDs, so a fake one would be dropped.
     const livePid = process.pid;
-    const result = await registerCodexSessionFile(filePath, { pid: livePid, syncTranscript: false });
+    const result = await registerCodexSessionFile(filePath, {
+      expectedSessionId: sessionId,
+      pid: livePid,
+      syncTranscript: false,
+    });
 
     expect(result.session_id).toBe(sessionId);
     expect(result.cwd).toBe(projectPath);
@@ -107,6 +111,14 @@ describe('Codex session registration', () => {
     expect(row!.pid).toBe(livePid);
     // project_dir is the cwd encoded with slash → dash, matching loadProjectMap()
     expect(row!.project_dir).toBe(projectPath.replace(/\//g, '-'));
+
+    // The lightweight hook registration intentionally sends no PID. It must
+    // not erase the real terminal PID previously learned from codeks.
+    await registerCodexSessionFile(filePath, {
+      expectedSessionId: sessionId,
+      syncTranscript: false,
+    });
+    expect((await getActiveSessionBySessionId(sessionId))!.pid).toBe(livePid);
   });
 
   it('preserves an existing nickname on re-registration', async () => {
@@ -128,6 +140,18 @@ describe('Codex session registration', () => {
     fs.writeFileSync(filePath, JSON.stringify({ type: 'response_item', payload: {} }), 'utf8');
 
     await expect(registerCodexSessionFile(filePath, { syncTranscript: false })).rejects.toThrow(/session_meta/);
+  });
+
+  it('rejects a transcript whose embedded UUID differs from the hook session ID', async () => {
+    const sessionId = '019de64b-39f2-7e21-a056-dddddddddddd';
+    const filePath = writeCodexJsonl({ id: sessionId, cwd: projectPath });
+
+    await expect(registerCodexSessionFile(filePath, {
+      expectedSessionId: '019de64b-39f2-7e21-a056-eeeeeeeeeeee',
+      syncTranscript: false,
+    })).rejects.toThrow(/session mismatch/i);
+
+    expect(await getActiveSessionBySessionId(sessionId)).toBeNull();
   });
 
   it('legacy heartbeat without opts still registers under claude-code', async () => {

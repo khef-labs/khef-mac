@@ -662,7 +662,7 @@ export class KhefClient {
    * Look up an active session by the OS PID that registered it. Returns
    * `{ session }` on hit, `null` on 404 (caller treats both shapes the same
    * way as the by-session-id lookup). Used by the current-session resolver
-   * when no env var / terminal GUID identifies the caller.
+   * before falling back to the less reliable terminal GUID.
    */
   async getActiveSessionByPid(pid: number) {
     try {
@@ -1189,6 +1189,20 @@ export class KhefClient {
     );
   }
 
+  async readSyncedSessionTranscript(
+    sessionId: string,
+    options: { limit?: number; offset?: number; tail?: number } = {}
+  ) {
+    const params = new URLSearchParams();
+    if (options.limit) params.set("limit", String(options.limit));
+    if (options.offset) params.set("offset", String(options.offset));
+    if (options.tail) params.set("tail", String(options.tail));
+    const qs = params.toString();
+    return this.request(
+      `/api/sessions/${sessionId}/raw${qs ? `?${qs}` : ""}`
+    );
+  }
+
   async getSessionLoadedContext(
     assistantHandle: string,
     projectDir: string,
@@ -1329,6 +1343,14 @@ export class KhefClient {
 
   async getSessionSummary(sessionId: string) {
     return this.request(`/api/sessions/${sessionId}/summary`);
+  }
+
+  async saveCompactionSummary(sessionId: string, eventAt: string, content: string, callerSessionId: string) {
+    return this.request(`/api/sessions/${encodeURIComponent(sessionId)}/compactions/${encodeURIComponent(eventAt)}/summary`, {
+      method: 'PUT',
+      headers: { 'X-Khef-Caller-Session-Id': callerSessionId },
+      body: JSON.stringify({ content }),
+    });
   }
 
   // Memory section methods
@@ -2485,6 +2507,34 @@ export class KhefClient {
     return { deleted: true };
   }
 
+  async listKapiSections(folderId: string) {
+    return this.request(`/api/kapi/folders/${folderId}/sections`);
+  }
+
+  async createKapiSection(folderId: string, name: string) {
+    return this.request(`/api/kapi/folders/${folderId}/sections`, {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    });
+  }
+
+  async renameKapiSection(id: string, name: string) {
+    return this.request(`/api/kapi/sections/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ name }),
+    });
+  }
+
+  async deleteKapiSection(id: string) {
+    const response = await fetch(`${this.baseUrl}/api/kapi/sections/${id}`, {
+      method: "DELETE",
+    });
+    if (!response.ok) {
+      throw new Error(`API request failed: ${response.status} ${await response.text()}`);
+    }
+    return { deleted: true };
+  }
+
   async listKapiRequests(folderId: string) {
     return this.request(`/api/kapi/folders/${folderId}/requests`);
   }
@@ -2494,6 +2544,7 @@ export class KhefClient {
     input: {
       name: string;
       method: string;
+      subfolder_id?: string | null;
       path?: string;
       headers?: Array<{
         key: string;

@@ -210,6 +210,7 @@ export-image-theme: light   # Optional: light or dark for PNG export
 Follow these to avoid Kroki parse errors:
 
 - **Mermaid flowcharts**: Use `flowchart` not `graph` for the type declaration
+- **Mermaid flowchart edge labels**: Use `-->|label|` with no spaces inside the pipes and no unnecessary quotes. Kroki rejects `-->| "label" |`.
 - **Mermaid ERD**: Never use `PK-FK` -- use plain `FK` for composite key columns
 - **Mermaid ERD classDef**: Place definitions after `erDiagram`, assignments after attribute blocks
 - **Mermaid XY charts**: Quote titles containing parentheses: `title "Response Time (ms)"`

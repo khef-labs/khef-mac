@@ -23,6 +23,7 @@ import { executeJob, hasPoolCapacity, splitIntoBatches } from '../kdag-executor'
 import { getStringSetting } from '../settings';
 import { logger } from '../../lib/logger';
 import { getSessionIdentityScopeForSession } from '../session-identities';
+import { validateSessionSummaryOutput } from '../session-summary-output';
 
 const log = logger.child({ component: 'kdag-job-request' });
 
@@ -307,15 +308,12 @@ async function prepareJob(body: KdagJobRequestBody): Promise<PreparedJob> {
           ? await query<typeof snapshots[number]>(
               `SELECT sss.id,
                       sss.content,
-                      a.handle as assistant_handle,
+                      COALESCE(sss.assistant_handle, 'unknown') as assistant_handle,
                       sss.created_at,
                       sss.chunk_count,
                       COALESCE(sss.source_session_id, sss.session_id)::text AS source_session_id
                  FROM session_summary_snapshots sss
                  JOIN sessions src ON src.id = COALESCE(sss.source_session_id, sss.session_id)
-                 LEFT JOIN kdag.job_runs jr ON jr.id = sss.job_run_id
-                 LEFT JOIN kdag.jobs j ON j.id = jr.job_id
-                 LEFT JOIN assistants a ON a.id = j.assistant_id
                 WHERE sss.id = ANY($1::uuid[])
                   AND (sss.identity_id = $2 OR (sss.identity_id IS NULL AND sss.session_id = ANY($3::text[])))
                   AND sss.trashed_at IS NULL
@@ -325,15 +323,12 @@ async function prepareJob(body: KdagJobRequestBody): Promise<PreparedJob> {
           : await query<typeof snapshots[number]>(
               `SELECT sss.id,
                       sss.content,
-                      a.handle as assistant_handle,
+                      COALESCE(sss.assistant_handle, 'unknown') as assistant_handle,
                       sss.created_at,
                       sss.chunk_count,
                       COALESCE(sss.source_session_id, sss.session_id)::text AS source_session_id
                  FROM session_summary_snapshots sss
                  JOIN sessions src ON src.id = COALESCE(sss.source_session_id, sss.session_id)
-                 LEFT JOIN kdag.job_runs jr ON jr.id = sss.job_run_id
-                 LEFT JOIN kdag.jobs j ON j.id = jr.job_id
-                 LEFT JOIN assistants a ON a.id = j.assistant_id
                 WHERE sss.id = ANY($1::uuid[])
                   AND sss.session_id = $2
                   AND sss.trashed_at IS NULL
@@ -356,15 +351,12 @@ async function prepareJob(body: KdagJobRequestBody): Promise<PreparedJob> {
           ? await query<typeof snapshots[number]>(
               `SELECT sss.id,
                       sss.content,
-                      a.handle as assistant_handle,
+                      COALESCE(sss.assistant_handle, 'unknown') as assistant_handle,
                       sss.created_at,
                       sss.chunk_count,
                       COALESCE(sss.source_session_id, sss.session_id)::text AS source_session_id
                  FROM session_summary_snapshots sss
                  JOIN sessions src ON src.id = COALESCE(sss.source_session_id, sss.session_id)
-                 LEFT JOIN kdag.job_runs jr ON jr.id = sss.job_run_id
-                 LEFT JOIN kdag.jobs j ON j.id = jr.job_id
-                 LEFT JOIN assistants a ON a.id = j.assistant_id
                 WHERE (sss.identity_id = $1 OR (sss.identity_id IS NULL AND sss.session_id = ANY($2::text[])))
                   AND sss.trashed_at IS NULL
                 ORDER BY sss.created_at ASC`,
@@ -373,15 +365,12 @@ async function prepareJob(body: KdagJobRequestBody): Promise<PreparedJob> {
           : await query<typeof snapshots[number]>(
               `SELECT sss.id,
                       sss.content,
-                      a.handle as assistant_handle,
+                      COALESCE(sss.assistant_handle, 'unknown') as assistant_handle,
                       sss.created_at,
                       sss.chunk_count,
                       COALESCE(sss.source_session_id, sss.session_id)::text AS source_session_id
                  FROM session_summary_snapshots sss
                  JOIN sessions src ON src.id = COALESCE(sss.source_session_id, sss.session_id)
-                 LEFT JOIN kdag.job_runs jr ON jr.id = sss.job_run_id
-                 LEFT JOIN kdag.jobs j ON j.id = jr.job_id
-                 LEFT JOIN assistants a ON a.id = j.assistant_id
                 WHERE sss.session_id = $1
                   AND sss.trashed_at IS NULL
                 ORDER BY sss.created_at ASC`,
@@ -393,15 +382,13 @@ async function prepareJob(body: KdagJobRequestBody): Promise<PreparedJob> {
         ? []
         : await query<{ chunk_index: number; content: string; source_session_id: string }>(
             `SELECT sc.chunk_index,
-                    sc.content,
+                    COALESCE(cs.content, sc.content) AS content,
                     sc.session_id::text AS source_session_id
-               FROM session_chunks sc
+               FROM session_compactions sc
+               LEFT JOIN session_compaction_summaries cs
+                 ON cs.session_id = sc.session_id AND cs.event_at = sc.event_at
                JOIN sessions s ON s.id = sc.session_id
                WHERE sc.session_id = ANY($1::text[])
-                 AND (
-                   sc.content LIKE 'User: This session is being continued%'
-                   OR sc.content LIKE '%[Tool: context_compaction]%'
-                 )
                ORDER BY s.created_at ASC, sc.chunk_index ASC`,
             [identityScope ? identityMemberIds : [session.session_id]]
           );
@@ -555,7 +542,39 @@ async function prepareJob(body: KdagJobRequestBody): Promise<PreparedJob> {
           );
         }
         if (!summaryRow) {
-          throw new KdagJobRequestError(400, 'No existing summary to update. Use full mode.');
+          throw new KdagJobRequestError(400, 'No existing summary to update. Use full mode.', { code: 'no_existing_summary' });
+        }
+        try {
+          // Old snapshots may be large but still complete; only the new output
+          // has to fit the response budget. Reject a current pointer that saved
+          // a tail fragment, then resume from the newest complete predecessor.
+          validateSessionSummaryOutput(summaryRow.content, { allowLarge: true });
+        } catch (validationError) {
+          const candidates = await query<{ content: string; chunk_count: number | null; source_session_id: string | null }>(
+            `SELECT content, chunk_count,
+                    COALESCE(source_session_id, session_id) AS source_session_id
+               FROM session_summary_snapshots
+              WHERE trashed_at IS NULL
+                AND (session_id = ANY($1::text[]) OR identity_id = $2)
+              ORDER BY created_at DESC
+              LIMIT 30`,
+            [identityScope ? identityMemberIds : [session.session_id], identityScope?.identity.id ?? null]
+          );
+          const predecessor = candidates.find((candidate) => {
+            try {
+              validateSessionSummaryOutput(candidate.content, { allowLarge: true });
+              return true;
+            } catch {
+              return false;
+            }
+          });
+          if (!predecessor) {
+            const reason = validationError instanceof Error ? validationError.message : String(validationError);
+            throw new KdagJobRequestError(409,
+              `Cannot update the current summary. ${reason} No complete summary was found in the saved snapshots checked (${candidates.length}, newest first, up to 30). Restore a complete snapshot or generate a full summary.`);
+          }
+          log.warn({ sessionId: session.session_id }, 'Current summary is incomplete; using the newest complete snapshot');
+          summaryRow = predecessor;
         }
         existingSummary = summaryRow.content;
         if (summaryRow.chunk_count !== null && summaryRow.source_session_id === session.session_id) {
@@ -576,7 +595,8 @@ async function prepareJob(body: KdagJobRequestBody): Promise<PreparedJob> {
       if (isIncremental && chunks.length === 0) {
         throw new KdagJobRequestError(
           400,
-          'No new session content since the last summary. Nothing to update.'
+          'No new session content since the last summary. Nothing to update.',
+          { code: 'no_new_content' }
         );
       }
 
@@ -799,6 +819,20 @@ export interface KdagJobPlan {
     batch_count: number;
     llm_calls: number;
   } | null;
+  /**
+   * Prompt steps that carry `config.max_input_chars` (e.g. the session-summary
+   * `verify` step). `known_input_chars` is the step's template rendered with
+   * the job inputs only — prior step outputs are unknown before the run, so it
+   * is a lower bound. `would_skip` is true only when that bound already exceeds
+   * the cap; otherwise the step runs unless prior outputs push it over.
+   */
+  size_gated_steps: Array<{
+    step_key: string;
+    max_input_chars: number;
+    known_input_chars: number;
+    would_skip: boolean;
+    passthrough_step: string | null;
+  }>;
 }
 
 const PLAN_BATCH_CHAR_LIMIT = 50_000;
@@ -844,6 +878,30 @@ export async function planKdagJobFromRequest(body: KdagJobRequestBody): Promise<
     }
   }
 
+  const sizeGatedSteps: KdagJobPlan['size_gated_steps'] = [];
+  if (prepared.definitionId) {
+    const promptSteps = await query<{ key: string; input_source: string; input_config: Record<string, unknown>; config: Record<string, unknown> }>(
+      `SELECT key, input_source, input_config, config
+         FROM kdag.job_definition_steps
+        WHERE definition_id = $1 AND step_type = 'prompt'
+        ORDER BY step_index`,
+      [prepared.definitionId]
+    );
+    for (const step of promptSteps) {
+      const max = step.config?.max_input_chars;
+      if (typeof max !== 'number' || !(max > 0)) continue;
+      const knownChars = estimateKnownInputChars(step, prepared.inputs);
+      const passthrough = step.config?.passthrough_step;
+      sizeGatedSteps.push({
+        step_key: step.key,
+        max_input_chars: max,
+        known_input_chars: knownChars,
+        would_skip: knownChars > max,
+        passthrough_step: typeof passthrough === 'string' && passthrough ? passthrough : null,
+      });
+    }
+  }
+
   const meta = prepared.summaryMeta;
   return {
     job_type: prepared.jobTypeKey,
@@ -858,7 +916,32 @@ export async function planKdagJobFromRequest(body: KdagJobRequestBody): Promise<
     inputs,
     transcript_chars: transcriptChars,
     map_reduce: mapReduce,
+    size_gated_steps: sizeGatedSteps,
   };
+}
+
+/**
+ * Lower bound on a prompt step's resolved input size, computed from job inputs
+ * alone. `{{step.KEY}}` placeholders resolve to '' because prior outputs do not
+ * exist at plan time. Mirrors resolveStepInput in kdag-executor for the three
+ * input sources.
+ */
+function estimateKnownInputChars(
+  step: { input_source: string; input_config: Record<string, unknown> },
+  inputs: Array<{ typeKey: string; content?: string | null }>
+): number {
+  const inputChars = (typeKey: string) => inputs.find(i => i.typeKey === typeKey)?.content?.length ?? 0;
+  if (step.input_source === 'job_input') {
+    return inputChars(step.input_config?.input_type as string);
+  }
+  if (step.input_source === 'template') {
+    const template = (step.input_config?.template as string) || '';
+    return template.replace(
+      /\{\{(job_input|step|job|meta)\.([^}.]+)(?:\.([^}]+))?\}\}/g,
+      (_m, ns, key) => (ns === 'job_input' ? ' '.repeat(inputChars(key)) : '')
+    ).length;
+  }
+  return 0;
 }
 
 /**
@@ -946,12 +1029,10 @@ export async function createKdagJobFromRequest(
  * Resolve the model a run should use when the request carries none.
  *
  * Summary work (job type `session_summary`, or the `consolidate-session-summaries`
- * definition) falls back to the `summary.defaultModel` setting so the summary
- * model is configurable independently of the claude CLI's own default
- * (summary-default-model-setting). The fallback applies only when the job's
- * assistant is claude-code — passing a claude model id to codex/gemini would
- * break those runs. Blank setting or non-summary job → undefined (the CLI
- * resolves its own default, today's behavior).
+ * definition) uses the configured default for its assistant: `summary.defaultModel`
+ * for Claude Code and `summary.codexDefaultModel` for Codex CLI. A blank Claude
+ * setting resolves to Sonnet. Other assistants and non-summary jobs leave model
+ * selection to their backend.
  *
  * Precedence at every call site: explicit request model → this fallback → CLI
  * default. Resolved BEFORE the kdag.job_runs insert so queued runs inherit it
@@ -971,9 +1052,13 @@ export async function resolveSummaryModelFallback(jobId: string): Promise<string
   const isSummaryJob =
     row.job_type_key === 'session_summary' || row.definition_key === 'consolidate-session-summaries';
   if (!isSummaryJob) return undefined;
+  if (row.assistant_handle === 'codex-cli') {
+    const configured = (await getStringSetting('summary.codexDefaultModel', 'gpt-6.1-sol')).trim();
+    return configured || undefined;
+  }
   if (row.assistant_handle && row.assistant_handle !== 'claude-code') return undefined;
-  const configured = (await getStringSetting('summary.defaultModel', '')).trim();
-  return configured || undefined;
+  const configured = (await getStringSetting('summary.defaultModel', 'sonnet')).trim();
+  return configured || 'sonnet';
 }
 
 export async function createAndRunKdagJobFromRequest(

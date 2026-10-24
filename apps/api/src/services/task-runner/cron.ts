@@ -16,12 +16,26 @@ export interface CronValidationResult {
 
 export type MisfirePolicy = 'skip' | 'fire_once' | 'catch_up';
 
+/** Fixed elapsed-time cadence; unlike cron, it does not reset at the hour. */
+function intervalMs(expression: string): number | null {
+  const match = /^@every ([1-9]\d*)m$/.exec(expression.trim());
+  if (!match) return null;
+  const minutes = Number(match[1]);
+  if (!Number.isSafeInteger(minutes) || minutes > 525_600) return null;
+  return minutes * 60_000;
+}
+
 /**
  * Validate a 5-field cron expression in the given timezone. Returns
  * `{ ok: true }` on success or `{ ok: false, error }` on a parser error.
  * Never throws.
  */
 export function validateCron(expression: string, timezone = 'UTC'): CronValidationResult {
+  if (expression.trim().startsWith('@every')) {
+    return intervalMs(expression)
+      ? { ok: true }
+      : { ok: false, error: "Interval must be '@every Nm' with N from 1 to 525600" };
+  }
   try {
     CronExpressionParser.parse(expression, { tz: timezone });
     return { ok: true };
@@ -35,8 +49,18 @@ export function validateCron(expression: string, timezone = 'UTC'): CronValidati
  * cron expression and timezone. Throws if the expression is invalid.
  */
 export function computeNext(expression: string, timezone: string, from: Date): Date {
+  const interval = intervalMs(expression);
+  if (interval) return new Date(from.getTime() + interval);
   const it = CronExpressionParser.parse(expression, { tz: timezone, currentDate: from });
   return it.next().toDate();
+}
+
+/** Advance a due interval from its existing cadence, skipping missed slots. */
+export function computeNextAfterDue(expression: string, timezone: string, nextRunAt: Date, now: Date): Date {
+  const interval = intervalMs(expression);
+  if (!interval) return computeNext(expression, timezone, now);
+  const slots = Math.floor((now.getTime() - nextRunAt.getTime()) / interval) + 1;
+  return new Date(nextRunAt.getTime() + Math.max(1, slots) * interval);
 }
 
 /**
@@ -54,6 +78,14 @@ export function computeOccurrencesBetween(
   cap: number,
 ): Date[] {
   if (cap <= 0) return [];
+  const interval = intervalMs(expression);
+  if (interval) {
+    const occurrences: Date[] = [];
+    for (let time = anchor.getTime() + interval; time <= now.getTime() && occurrences.length < cap; time += interval) {
+      occurrences.push(new Date(time));
+    }
+    return occurrences;
+  }
   const occurrences: Date[] = [];
   const it = CronExpressionParser.parse(expression, { tz: timezone, currentDate: anchor });
   while (occurrences.length < cap) {

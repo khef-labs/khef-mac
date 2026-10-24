@@ -28,7 +28,8 @@ struct KhefAPIClient: VoiceBackend {
         request.timeoutInterval = 10
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: [
-            "from_session_id": sender,
+            "from_session_id": "khef:voice",
+            "from_nickname": sender,
             "content": transcript,
         ])
 

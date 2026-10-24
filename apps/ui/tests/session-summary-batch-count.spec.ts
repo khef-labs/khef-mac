@@ -108,7 +108,12 @@ function json(body: unknown, status = 200) {
  */
 async function mockSessionPage(
   page: any,
-  opts: { batches: { total: number; new: number }; plan: () => any }
+  opts: {
+    batches: { total: number; new: number }
+    plan: () => any
+    summary?: () => any
+    backends?: typeof BACKENDS.backends
+  }
 ) {
   // EVERY pattern must contain '/api/'. The SPA route for a session is
   // `/sessions/<id>` on the app origin, while the API call is
@@ -116,10 +121,10 @@ async function mockSessionPage(
   // '/api/' also matches the page navigation itself, and Playwright then
   // fulfils the document request with JSON — the browser renders the mock
   // payload as the page body and the app never boots.
-  await page.route('**/api/kdag/backends', (route: any) => route.fulfill(json(BACKENDS)))
+  await page.route('**/api/kdag/backends', (route: any) => route.fulfill(json({ backends: opts.backends ?? BACKENDS.backends })))
   await page.route('**/api/kdag/job/plan', (route: any) => route.fulfill(opts.plan()))
   await page.route('**/api/sessions/*/summary', (route: any) =>
-    route.fulfill(json(summaryResponse(opts.batches)))
+    route.fulfill(opts.summary?.() ?? json(summaryResponse(opts.batches)))
   )
   await page.route('**/api/sessions/*/context-budget', (route: any) =>
     route.fulfill(json({ budget: null }))
@@ -137,6 +142,77 @@ async function mockSessionPage(
 }
 
 test.describe('Session summary batch count', () => {
+  test('Codex family names select full model IDs', async ({ page }) => {
+    await mockSessionPage(page, {
+      batches: { total: 1, new: 1 },
+      plan: () => json(planResponse(1, 1)),
+      backends: [
+        ...BACKENDS.backends,
+        { key: 'codex-cli', name: 'Codex CLI', available: true, models: ['gpt-5.3-codex'] },
+      ],
+    })
+
+    await page.goto(`/sessions/${SESSION_ID}`)
+    await page.locator('button:has-text("New Summary")').click()
+    const models = page.getByTestId('session-page--summary-model')
+    await expect(models.locator('option[value=""]')).toHaveText('sonnet')
+    await expect(models.locator('optgroup[label="Model families"] option')).toHaveText(['opus', 'haiku', 'fable'])
+    await page.getByTestId('session-page--summary-assistant').selectOption('codex-cli')
+    await expect(models.locator('option[value=""]')).toHaveText('sol')
+    await expect(models.locator('optgroup[label="Model families"] option')).toHaveText(['astra', 'luna'])
+    await models.selectOption('gpt-6-astra')
+    await expect(models).toHaveValue('gpt-6-astra')
+  })
+
+  test('starting a summary links to the newly running Kdag job', async ({ page }) => {
+    const runningJobId = '01a09c79-2e77-7802-873a-488643b1cf2e'
+    let running = false
+    await mockSessionPage(page, {
+      batches: { total: 15, new: 15 },
+      plan: () => json(planResponse(16, 17)),
+      summary: () => running
+        ? json({
+            ...summaryResponse({ total: 15, new: 15 }),
+            summary: null,
+            job: {
+              ...summaryResponse({ total: 15, new: 15 }).job,
+              id: runningJobId,
+              status: 'running',
+            },
+          })
+        : json({ error: 'No summary found for this session' }, 404),
+    })
+    await page.route('**/api/kdag/job', async (route) => {
+      running = true
+      await route.fulfill(json({
+        job: {
+          id: runningJobId,
+          job_type: 'session_summary',
+          created_at: '2026-09-22T12:00:00.000Z',
+        },
+      }))
+    })
+    await page.route(`**/api/kdag/job/${runningJobId}/run`, (route) =>
+      route.fulfill(json({ status: 'running', job_id: runningJobId }, 202))
+    )
+
+    await page.goto(`/sessions/${SESSION_ID}`)
+    await page.waitForLoadState('domcontentloaded')
+
+    const summarizeButton = page.getByRole('button', { name: 'Summarize', exact: true }).first()
+    await expect(summarizeButton).toBeVisible({ timeout: 20000 })
+    await summarizeButton.click()
+    const confirm = page.getByTestId('session-page--summarize-confirm')
+    await expect(confirm).toBeEnabled({ timeout: 10000 })
+    await confirm.click()
+
+    const jobLink = page.getByTestId('session-page--summary-job-link')
+    await expect(jobLink).toHaveText('Running job')
+    await expect(jobLink).toHaveAttribute('href', `/kdag/jobs/${runningJobId}`)
+    await jobLink.click()
+    await expect(page).toHaveURL(new RegExp(`/kdag/jobs/${runningJobId}$`))
+  })
+
   test('badge and modal use the exact plan count, not the arithmetic estimate', async ({ page }) => {
     // Estimate says 15; the plan says 16 batches / 17 LLM calls. The UI must
     // show the plan's number — the exact shape of the reported bug.

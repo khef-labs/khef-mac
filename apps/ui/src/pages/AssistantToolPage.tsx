@@ -19,15 +19,17 @@ import styles from './CommandPage.module.css'
 interface Props {
   assistantHandle: string
   itemName: string
-  kind: 'command' | 'skill'
-  routeSection: 'commands' | 'skills'
+  kind: 'command' | 'skill' | 'output-style'
+  routeSection: 'commands' | 'skills' | 'output-styles'
 }
 
 export function AssistantToolPage({ assistantHandle, itemName, kind, routeSection }: Props) {
   const [, setLocation] = useLocation()
   const isNew = itemName === 'new'
-  const noun = kind === 'skill' ? 'Skill' : 'Command'
-  const nounLower = kind
+  const noun = kind === 'skill' ? 'Skill' : kind === 'output-style' ? 'Output style' : 'Command'
+  const nounLower = noun.toLowerCase()
+  // Commands and skills are invoked as /name; output styles are not
+  const namePrefix = kind === 'output-style' ? '' : '/'
 
   const searchParams = new URLSearchParams(window.location.search)
   const initialScope = (searchParams.get('scope') as CommandScope) || 'user'
@@ -154,14 +156,17 @@ export function AssistantToolPage({ assistantHandle, itemName, kind, routeSectio
         `/assistants/${assistantHandle}/${routeSection}/${encodeURIComponent(name)}?scope=${scope}&type=${type}`
 
       if (isNew) {
+        // Without a project the Scope choice is hidden, so always create at user scope
+        const createScope: CommandScope = projectParam ? editScope : 'user'
         await createCommand(assistantHandle, {
           name: editName,
           description: editDescription || undefined,
           content: editContent,
-          scope: editScope,
+          scope: createScope,
           type: kind,
+          project: createScope === 'project' ? projectParam : undefined,
         })
-        setLocation(getRedirectUrl(editName, editScope, kind))
+        setLocation(getRedirectUrl(editName, createScope, kind))
       } else {
         const updated = await updateCommand(
           assistantHandle,
@@ -266,7 +271,7 @@ export function AssistantToolPage({ assistantHandle, itemName, kind, routeSectio
     <div class={styles.page}>
       <div class={styles.header}>
         <div class={styles.titleRow}>
-          <h1 class={styles.title} data-testid="command-page--title">{isNew ? `New ${noun}` : `/${command!.name}`}</h1>
+          <h1 class={styles.title} data-testid="command-page--title">{isNew ? `New ${noun}` : `${namePrefix}${command!.name}`}</h1>
           {isBuiltIn && <span class={styles.builtInBadge}>built-in</span>}
         </div>
 
@@ -322,7 +327,7 @@ export function AssistantToolPage({ assistantHandle, itemName, kind, routeSectio
                 class={styles.formInput}
                 value={editName}
                 onInput={(e) => setEditName((e.target as HTMLInputElement).value)}
-                placeholder={kind === 'skill' ? 'my-skill' : 'my-command'}
+                placeholder={kind === 'skill' ? 'my-skill' : kind === 'output-style' ? 'my-style' : 'my-command'}
               />
             </div>
 
@@ -338,6 +343,8 @@ export function AssistantToolPage({ assistantHandle, itemName, kind, routeSectio
 
             {isNew && (
               <>
+                {/* Project scope needs a project; offer it only when the page was opened for one */}
+                {projectParam && (
                 <div class={styles.formRow}>
                   <label class={styles.formLabel}>Scope</label>
                   <select
@@ -349,6 +356,7 @@ export function AssistantToolPage({ assistantHandle, itemName, kind, routeSectio
                     <option value="project">Project</option>
                   </select>
                 </div>
+                )}
 
                 <div class={styles.formRow}>
                   <label class={styles.formLabel}>Type</label>
@@ -466,7 +474,7 @@ export function AssistantToolPage({ assistantHandle, itemName, kind, routeSectio
       {showDeleteConfirm && command && (
         <ConfirmModal
           title={`Delete ${noun}`}
-          message={`Delete ${nounLower} "/${command.name}"? This will remove the ${nounLower} file.`}
+          message={`Delete ${nounLower} "${namePrefix}${command.name}"? This will remove the ${nounLower} file.`}
           confirmLabel="Delete"
           variant="danger"
           onConfirm={handleDelete}

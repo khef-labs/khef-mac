@@ -5,15 +5,21 @@ import type { KhefClient } from "../clients/khef-client.js";
 import type { DbClient } from "../clients/db-client.js";
 import type { ToolResult } from "../types.js";
 import { formatLiveMessageSent, formatLiveInbox, formatLiveCount, formatLiveMessageDeleted } from "../formatters/live-messages.js";
-import { resolveCurrentSession } from "../lib/current-session.js";
+import {
+  callerSessionIdProperty,
+  getCallerSessionId,
+  resolveCurrentSession,
+} from "../lib/current-session.js";
 
 const execFileAsync = promisify(execFile);
+const FULL_UUID_PATTERN = "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$";
+const FULL_UUID_RE = new RegExp(FULL_UUID_PATTERN);
 
 export const tools: Tool[] = [
   {
     name: "send_live_message",
     description:
-      "Send an ephemeral live message to another session via Redis. Messages expire after 24 hours. Use for inter-session communication — task delegation, sharing findings, asking questions. If the target matches a named session identity, delivery goes to its active current holder; otherwise a shared legacy nickname broadcasts to all matching active sessions. Use list_active_sessions to find target names. Always use full UUIDs or nicknames — do not truncate session IDs.",
+      "Send an ephemeral live message to another session via Redis. Messages expire after 24 hours. Use for inter-session communication — task delegation, sharing findings, asking questions. If the target matches a named session identity, delivery goes to its active current holder; otherwise a shared legacy nickname broadcasts to all matching active sessions. Use list_active_sessions to find target names. Always use full UUIDs or nicknames — do not truncate session IDs. Ordinary messages remain in the inbox until read and terminal notifications wait for an idle Claude Code or Codex session with an empty prompt. Busy recipients are retried automatically; a queued result is not a delivery failure.",
     inputSchema: {
       type: "object",
       properties: {
@@ -23,7 +29,8 @@ export const tools: Tool[] = [
         },
         from_session_id: {
           type: "string",
-          description: "Optional sender session ID. Omit to resolve the current session automatically.",
+          pattern: FULL_UUID_PATTERN,
+          description: "Optional full sender session UUID. Nicknames and partial UUIDs are rejected. Omit to resolve the current session automatically.",
         },
         content: {
           type: "string",
@@ -33,6 +40,7 @@ export const tools: Tool[] = [
           type: "string",
           description: "Your session nickname (from SessionStart hook). Used in the iTerm2 nudge message.",
         },
+        caller_session_id: callerSessionIdProperty,
       },
       required: ["to_session_id", "content"],
     },
@@ -56,6 +64,7 @@ export const tools: Tool[] = [
           type: "boolean",
           description: "If true, read without clearing messages (default: false)",
         },
+        caller_session_id: callerSessionIdProperty,
       },
       required: [],
     },
@@ -79,6 +88,7 @@ export const tools: Tool[] = [
           type: "string",
           description: "Optional sender session ID. Omit to resolve the current session automatically.",
         },
+        caller_session_id: callerSessionIdProperty,
       },
       required: ["to_session_id", "message_id"],
     },
@@ -117,6 +127,7 @@ export const tools: Tool[] = [
           type: "string",
           description: "Optional session ID. Omit to resolve the current session automatically.",
         },
+        caller_session_id: callerSessionIdProperty,
       },
       required: [],
     },
@@ -139,10 +150,26 @@ export async function handleTool(
           isError: true,
         };
       }
-      const current = args.from_session_id ? null : (await resolveCurrentSession(client)).session;
+      if (args.from_session_id && !FULL_UUID_RE.test(String(args.from_session_id))) {
+        return {
+          content: [{ type: "text", text: "from_session_id must be a full session UUID; nicknames and partial UUIDs are not allowed for sender identity." }],
+          isError: true,
+        };
+      }
+      const explicitFrom = args.from_session_id as string | undefined;
+      const callerSessionId = getCallerSessionId(args);
+      if (explicitFrom && callerSessionId && explicitFrom.toLowerCase() !== callerSessionId.toLowerCase()) {
+        return {
+          content: [{ type: "text", text: "from_session_id does not match the calling Codex session UUID injected by the trusted identity hook." }],
+          isError: true,
+        };
+      }
+      const current = explicitFrom
+        ? null
+        : (await resolveCurrentSession(client, callerSessionId)).session;
       const result = await client.sendLiveMessage(
         args.to_session_id as string,
-        (args.from_session_id as string | undefined) || current?.id,
+        explicitFrom || current?.id,
         args.content as string,
         (args.from_nickname as string | undefined) || current?.nickname
       );
@@ -156,7 +183,7 @@ export async function handleTool(
       const peek = (args.peek as boolean) || false;
       const sessionId = args.session_id
         ? args.session_id as string
-        : (await resolveCurrentSession(client)).session?.id;
+        : (await resolveCurrentSession(client, getCallerSessionId(args))).session?.id;
       const result = await client.checkLiveMessages(
         sessionId,
         { limit, peek }
@@ -169,7 +196,7 @@ export async function handleTool(
     case "delete_live_message": {
       const fromSessionId = args.from_session_id
         ? args.from_session_id as string
-        : (await resolveCurrentSession(client)).session?.id;
+        : (await resolveCurrentSession(client, getCallerSessionId(args))).session?.id;
       const result = await client.deleteLiveMessage(
         args.to_session_id as string,
         args.message_id as string,
@@ -200,7 +227,7 @@ export async function handleTool(
     case "count_live_messages": {
       const sessionId = args.session_id
         ? args.session_id as string
-        : (await resolveCurrentSession(client)).session?.id;
+        : (await resolveCurrentSession(client, getCallerSessionId(args))).session?.id;
       const result = await client.countLiveMessages(sessionId);
       return {
         content: [{ type: "text", text: formatLiveCount(result) }],

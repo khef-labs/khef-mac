@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   validateCron,
   computeNext,
+  computeNextAfterDue,
   computeOccurrencesBetween,
   computeDueOccurrences,
 } from '../../src/services/task-runner/cron';
@@ -12,6 +13,12 @@ describe('task-runner cron helper', () => {
       expect(validateCron('*/15 * * * *')).toEqual({ ok: true });
       expect(validateCron('0 0 * * *')).toEqual({ ok: true });
       expect(validateCron('5 4 * * 0', 'America/Chicago')).toEqual({ ok: true });
+    });
+
+    it('accepts a fixed minute interval and rejects malformed intervals', () => {
+      expect(validateCron('@every 55m')).toEqual({ ok: true });
+      expect(validateCron('@every 0m').ok).toBe(false);
+      expect(validateCron('@every 55h').ok).toBe(false);
     });
 
     it('rejects an invalid expression with an error message', () => {
@@ -39,6 +46,15 @@ describe('task-runner cron helper', () => {
       const from = new Date('2026-05-18T10:00:00Z');
       const next = computeNext('0 0 * * *', 'America/Chicago', from);
       expect(next.toISOString()).toBe('2026-05-19T05:00:00.000Z');
+    });
+
+    it('keeps a 55-minute cadence across the hour and skips missed slots without drift', () => {
+      const first = computeNext('@every 55m', 'UTC', new Date('2026-05-18T10:10:00Z'));
+      expect(first.toISOString()).toBe('2026-05-18T11:05:00.000Z');
+      expect(computeNextAfterDue('@every 55m', 'UTC', first, new Date('2026-05-18T11:05:30Z')).toISOString())
+        .toBe('2026-05-18T12:00:00.000Z');
+      expect(computeNextAfterDue('@every 55m', 'UTC', first, new Date('2026-05-18T13:00:00Z')).toISOString())
+        .toBe('2026-05-18T13:50:00.000Z');
     });
   });
 

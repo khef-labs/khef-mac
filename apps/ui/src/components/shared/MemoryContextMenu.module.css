@@ -29,6 +29,12 @@
   &:hover {
     background: var(--surface-hover);
   }
+
+  &:disabled {
+    opacity: 0.5;
+    cursor: default;
+    background: none;
+  }
 }
 
 .backItem {
@@ -77,6 +83,12 @@
 .scrollArea {
   max-height: 280px;
   overflow-y: auto;
+}
+
+.menuHint {
+  padding: 0 var(--space-3) var(--space-2);
+  font-size: var(--text-xs);
+  color: var(--muted);
 }
 
 .loading,

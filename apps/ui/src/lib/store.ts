@@ -107,6 +107,7 @@ export interface KhefState {
     favoritesHeight: number
     currentPath: string
     recursive: boolean
+    sortMode: 'newest' | 'oldest' | 'name-asc' | 'name-desc' | 'size-desc' | 'size-asc'
     view: 'grid' | 'single'
     metaOpen: boolean
     /** Starred directories (kept as plain absolute paths). */
@@ -243,6 +244,7 @@ const DEFAULTS: KhefState = {
     favoritesHeight: 220,
     currentPath: '',
     recursive: false,
+    sortMode: 'newest',
     view: 'grid',
     metaOpen: false,
     folderFavorites: [],
@@ -567,6 +569,9 @@ function migrateImageBrowser(raw: unknown): Partial<KhefState['imageBrowser']> {
   if (typeof r.favoritesHeight === 'number' && Number.isFinite(r.favoritesHeight)) out.favoritesHeight = r.favoritesHeight
   if (typeof r.currentPath === 'string') out.currentPath = r.currentPath
   if (typeof r.recursive === 'boolean') out.recursive = r.recursive
+  if (['newest', 'oldest', 'name-asc', 'name-desc', 'size-desc', 'size-asc'].includes(r.sortMode)) {
+    out.sortMode = r.sortMode
+  }
   if (r.view === 'grid' || r.view === 'single') out.view = r.view
   if (typeof r.metaOpen === 'boolean') out.metaOpen = r.metaOpen
   if (typeof r.saveProject === 'string') out.saveProject = r.saveProject

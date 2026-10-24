@@ -17,6 +17,7 @@ import sessionRoutes from './routes/session';
 import diagramRoutes from './routes/diagram';
 import editorRoutes from './routes/editor';
 import settingsRoutes from './routes/settings';
+import agentContextRoutes from './routes/agent-context';
 import { projectFileRoutes, globalFileRoutes } from './routes/files';
 import projectKnowledgeRoutes from './routes/project-knowledge';
 import projectStatsRoutes from './routes/project-stats';
@@ -58,6 +59,7 @@ import { startSessionEventBus, stopSessionEventBus } from './services/session-ev
 import sessionEventRoutes from './routes/session-events';
 import { startSessionBackupWorker, stopSessionBackupWorker } from './services/session-backup-worker';
 import sessionSearchRoutes from './routes/session-search';
+import compactSummaryRoutes from './routes/compact-summary';
 import sessionIdentityRoutes from './routes/session-identities';
 import kdagJobRoutes from './routes/kdag-jobs';
 import kdagDefinitionRoutes from './routes/kdag-definitions';
@@ -79,6 +81,7 @@ import imageBrowserRoutes from './routes/image-browser';
 import systemHealthRoutes from './routes/system-health';
 import { startBackgroundScanner, stopBackgroundScanner } from './services/active-sessions';
 import { connectRedis, closeRedis } from './services/redis';
+import { startLiveMessageWorker, stopLiveMessageWorker } from './services/live-messages';
 import { initJobQueue, warmBackendAvailability } from './services/kdag-executor';
 import { startTaskRunner } from './services/task-runner';
 import taskRunnerRoutes from './routes/task-runner';
@@ -130,6 +133,7 @@ fastify.register(sessionRoutes, { prefix: '/api' });
 fastify.register(diagramRoutes, { prefix: '/api/diagram' });
 fastify.register(editorRoutes, { prefix: '/api/editor' });
 fastify.register(settingsRoutes, { prefix: '/api/settings' });
+fastify.register(agentContextRoutes, { prefix: '/api/agent-context' });
 fastify.register(projectFileRoutes, { prefix: '/api/projects/:projectId/files' });
 fastify.register(globalFileRoutes, { prefix: '/api/files' });
 fastify.register(projectKnowledgeRoutes, { prefix: '/api/projects/:projectId/knowledge' });
@@ -162,6 +166,7 @@ fastify.register(artifactRoutes, { prefix: '/api/artifacts' });
 fastify.register(memorySnapshotRoutes, { prefix: '/api/memories/:memoryId/snapshots' });
 fastify.register(geminiRoutes, { prefix: '/api/gemini' });
 fastify.register(sessionSearchRoutes, { prefix: '/api/sessions' });
+fastify.register(compactSummaryRoutes, { prefix: '/api/sessions' });
 fastify.register(sessionIdentityRoutes, { prefix: '/api/session-identities' });
 fastify.register(kdagJobRoutes, { prefix: '/api/kdag' });
 fastify.register(kdagDefinitionRoutes, { prefix: '/api/kdag/definitions' });
@@ -246,7 +251,9 @@ const start = async () => {
     startBackgroundScanner();
 
     // Connect Redis for live messaging (non-blocking)
-    connectRedis().catch((err) => {
+    connectRedis().then(connected => {
+      if (connected && process.env.NODE_ENV !== 'test') startLiveMessageWorker();
+    }).catch((err) => {
       logger.warn({ err }, 'Redis connection error');
     });
 
@@ -310,6 +317,7 @@ const shutdown = async () => {
   stopMemoryWatcher();
   stopSessionContextWatcher();
   stopUsageWatcher();
+  await stopLiveMessageWorker();
   await closeRedis();
   await stopPtyDaemon();
   await fastify.close();

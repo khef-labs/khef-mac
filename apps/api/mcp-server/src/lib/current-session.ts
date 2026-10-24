@@ -6,6 +6,27 @@ export interface CurrentSessionResolution {
   source: string;
 }
 
+export const callerSessionIdProperty = {
+  type: "string",
+  description:
+    "Calling session UUID. Codex injects this automatically through a trusted PreToolUse hook; omit it when calling tools manually.",
+} as const;
+
+export function getCallerSessionId(args: Record<string, unknown>): string | undefined {
+  const value = args.caller_session_id;
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+let mcpClientName: string | null = null;
+
+export function setMcpClientName(name?: string | null): void {
+  mcpClientName = name?.trim() || null;
+}
+
+function isCodexClient(): boolean {
+  return /codex/i.test(mcpClientName || "");
+}
+
 /** Cap on how many ancestor PIDs we walk before giving up. */
 const ANCESTOR_PID_DEPTH = 6;
 
@@ -87,26 +108,57 @@ async function resolveByAncestorPid(
  * Resolve the current Khef session for self-oriented MCP tools.
  *
  * Resolution tiers (each falls through to the next on miss):
- *   1. Explicit `session_id` argument.
- *   2. `KHEF_SESSION_ID` env var.
- *   3. `KHEF_TERMINAL_SESSION_ID` / `ITERM_SESSION_ID` matched against
- *      sessions.terminal_session_id.
- *   4. Walk up MCP server's ancestor PIDs (process.ppid → parent's parent →
+ *   1. `KHEF_SESSION_ID` env var. Claude's per-session environment is the
+ *      strongest signal and must not be displaced by a stale model argument.
+ *   2. Hook-injected `caller_session_id` argument.
+ *   3. Walk up MCP server's ancestor PIDs (process.ppid → parent's parent →
  *      ...) and match against sessions.pid. This covers cases where the env
  *      vars and terminal GUID are missing — common for Codex sessions whose
  *      JSONL UUID is only known after the codex process starts (so codeks.sh
  *      cannot export KHEF_SESSION_ID into the running process env).
+ *   4. `KHEF_TERMINAL_SESSION_ID` / `ITERM_SESSION_ID` matched against
+ *      sessions.terminal_session_id. Terminal identity is deliberately last:
+ *      resumed/wrapped Codex processes can inherit a stale terminal GUID, while
+ *      the MCP subprocess ancestry identifies the actual calling CLI process.
  *
  * Throws a descriptive error if all four tiers fail.
  */
 export async function resolveCurrentSession(
   client: KhefClient,
-  explicitSessionId?: string | null
+  callerSessionId?: string | null
 ): Promise<CurrentSessionResolution> {
-  const sessionId = explicitSessionId?.trim() || getEnvSessionId();
+  const envSessionId = getEnvSessionId();
+  const injectedSessionId = callerSessionId?.trim() || null;
+  const sessionId = envSessionId || injectedSessionId;
   if (sessionId) {
     const result = await client.getActiveSessionBySessionId(sessionId);
-    return { session: getSessionFromResponse(result), source: explicitSessionId ? "argument" : "KHEF_SESSION_ID" };
+    return {
+      session: getSessionFromResponse(result),
+      source: envSessionId ? "KHEF_SESSION_ID" : "caller_session_id",
+    };
+  }
+
+  // Process ancestry is stronger evidence than a terminal GUID. In particular,
+  // a resumed or wrapper-launched Codex process may carry a stale iTerm value
+  // belonging to another still-active session.
+  const byPid = await resolveByAncestorPid(client);
+  if (byPid) {
+    return {
+      session: byPid.session,
+      source: byPid.depth === 0 ? "ancestor_pid" : `ancestor_pid+${byPid.depth}`,
+    };
+  }
+
+  // Codex can host stdio MCP servers under a shared app-server daemon. In that
+  // shape the daemon's inherited terminal GUID belongs to whichever terminal
+  // started it, not necessarily the thread making this tool call. A missing
+  // hook identity must therefore fail closed instead of confidently selecting
+  // another active Codex session.
+  if (isCodexClient()) {
+    throw new Error(
+      "Could not resolve the current Codex session. The caller_session_id hook value was missing " +
+      "and no registered ancestor PID matched. Confirm the Khef Codex hooks are installed, enabled, and trusted."
+    );
   }
 
   const terminalSessionId = getEnvTerminalSessionId();
@@ -117,25 +169,22 @@ export async function resolveCurrentSession(
       (session: any) => normalizeTerminalSessionId(session.terminal_session_id) === terminalSessionId
     );
 
-    if (matches.length > 0) {
+    if (matches.length === 1) {
       return { session: matches[0], source: "ITERM_SESSION_ID" };
+    }
+    if (matches.length > 1) {
+      throw new Error(
+        `Could not resolve the current Khef session: terminal session ID ${terminalSessionId} ` +
+        `matches ${matches.length} active sessions and no ancestor PID identified the caller. ` +
+        "Pass session_id explicitly or refresh the calling session's heartbeat."
+      );
     }
   }
 
-  // Final fallback — walk MCP server's process tree. Works without any env
-  // var plumbing as long as the heartbeat stored a PID for the active session.
-  const byPid = await resolveByAncestorPid(client);
-  if (byPid) {
-    return {
-      session: byPid.session,
-      source: byPid.depth === 0 ? "ancestor_pid" : `ancestor_pid+${byPid.depth}`,
-    };
-  }
-
   throw new Error(
-    "Could not resolve the current Khef session. Tried: KHEF_SESSION_ID env var, " +
-    "KHEF_TERMINAL_SESSION_ID / ITERM_SESSION_ID, and walking ancestor PIDs up to " +
+    "Could not resolve the current Khef session. Tried: KHEF_SESSION_ID env var, caller_session_id, " +
+    "walking ancestor PIDs up to " +
     `depth ${ANCESTOR_PID_DEPTH}. Pass session_id explicitly, set KHEF_SESSION_ID, ` +
-    "or confirm the calling assistant has heartbeated with its PID."
+    "or confirm the calling assistant has heartbeated with its PID or terminal session ID."
   );
 }

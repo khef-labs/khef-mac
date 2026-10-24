@@ -109,6 +109,34 @@ describe('Session summary soft-delete lifecycle', () => {
     jobRunId = run.rows[0].id;
   });
 
+  it('surfaces the latest summary job even when it produced no snapshot', async () => {
+    const run = await client.query<{ job_id: string }>(
+      'SELECT job_id FROM kdag.job_runs WHERE id = $1',
+      [jobRunId]
+    );
+    const inputType = await client.query<{ id: number }>(
+      "SELECT id FROM kdag.input_types WHERE key = 'transcript'"
+    );
+    await client.query(
+      `INSERT INTO kdag.job_inputs (job_id, input_type_id, content, ref_type, ref_id)
+       VALUES ($1, $2, '', 'session', $3)`,
+      [run.rows[0].job_id, inputType.rows[0].id, sessionDbId]
+    );
+
+    const res = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${sessionDbId}/summary`,
+    });
+
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.payload);
+    expect(body.summary).toBeNull();
+    expect(body.job).toMatchObject({
+      id: run.rows[0].job_id,
+      status: 'completed',
+    });
+  });
+
   describe('DELETE single snapshot is now a soft-delete', () => {
     it('flips trashed_at/trashed_reason instead of removing the row', async () => {
       const snapId = await insertSnapshot('only summary');

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { matchProject, parseCodexSession, readCodexSessionMeta } from '../../src/services/session-sync';
+import { chunkMessages, detectCompactions, matchProject, parseCodexSession, readCodexSessionMeta } from '../../src/services/session-sync';
 
 const TEMP_DIRS: string[] = [];
 
@@ -24,6 +24,53 @@ afterEach(() => {
 });
 
 describe('Codex session sync parsing', () => {
+  it('records top-level compacted events used by current Codex rollouts', async () => {
+    const filePath = writeJsonl([
+      { type: 'session_meta', payload: { id: '019de64b-39f2-7e21-a056-33aa5c87c322', cwd: '/tmp' } },
+      { timestamp: '2026-10-13T00:38:36.000Z', type: 'response_item', payload: {
+        type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Before compaction' }],
+      } },
+      { timestamp: '2026-10-13T00:38:37.436Z', type: 'compacted', payload: {
+        message: '', replacement_history: [{ type: 'compaction', encrypted_content: 'ciphertext' }],
+      } },
+      { timestamp: '2026-10-13T00:38:38.000Z', type: 'response_item', payload: {
+        type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'After compaction' }],
+      } },
+    ]);
+
+    const parsed = await parseCodexSession(filePath);
+    const events = detectCompactions(chunkMessages(parsed.messages));
+
+    expect(parsed.messages.map((message) => message.content)).toContain(
+      '[Tool: context_compaction] Codex stored this compaction summary as encrypted_content; Khef cannot decrypt it.'
+    );
+    expect(events).toEqual([expect.objectContaining({
+      kind: 'context_compaction',
+      eventAt: new Date('2026-10-13T00:38:37.436Z'),
+      content: 'Assistant: [Tool: context_compaction] Codex stored this compaction summary as encrypted_content; Khef cannot decrypt it.',
+    })]);
+  });
+
+  it('keeps two nearby compacted events in distinct chunks', async () => {
+    const filePath = writeJsonl([
+      { type: 'session_meta', payload: { id: '019de64b-39f2-7e21-a056-33aa5c87c322', cwd: '/tmp' } },
+      { timestamp: '2026-10-13T00:38:37.436Z', type: 'compacted', payload: {
+        message: '', replacement_history: [{ type: 'compaction', encrypted_content: 'first' }],
+      } },
+      { timestamp: '2026-10-13T00:38:38.436Z', type: 'compacted', payload: {
+        message: '', replacement_history: [{ type: 'compaction', encrypted_content: 'second' }],
+      } },
+    ]);
+    const parsed = await parseCodexSession(filePath);
+    const chunks = chunkMessages(parsed.messages);
+    const events = detectCompactions(chunks);
+    expect(events).toHaveLength(2);
+    expect(events.map(event => event.eventAt?.toISOString())).toEqual([
+      '2026-10-13T00:38:37.436Z', '2026-10-13T00:38:38.436Z',
+    ]);
+    expect(new Set(events.map(event => event.chunkIndex)).size).toBe(2);
+  });
+
   it('parses modern response_item Codex JSONL records', async () => {
     const filePath = writeJsonl([
       {

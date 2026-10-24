@@ -5,7 +5,7 @@ import type { KhefClient } from "../clients/khef-client.js";
 import type { DbClient } from "../clients/db-client.js";
 import type { ToolResult } from "../types.js";
 import { formatSessionSearchResults, formatSessionProjects, formatSessionList, formatSyncedSessionList, formatSyncedSession, formatSessionChunk, formatReadSession } from "../formatters/sessions.js";
-import { resolveCurrentSession } from "../lib/current-session.js";
+import { resolveCurrentSession, callerSessionIdProperty, getCallerSessionId } from "../lib/current-session.js";
 
 export const tools: Tool[] = [
   {
@@ -64,7 +64,7 @@ export const tools: Tool[] = [
   {
   name: "read_session",
   description:
-    "Read the raw JSONL transcript from disk with paginated entries. Returns parsed entries (summary, user, assistant, file-history-snapshot types). Only session_id is required — assistant_handle and project_dir are auto-resolved from the sessions database when omitted. Prefer get_session_by_id for metadata/summary; use this only when you need the full raw transcript. To read just the most recent entries, pass `tail` instead of limit/offset — it returns the last N entries in one call, no need to first fetch the total count.",
+    "Read a Claude Code or Codex CLI raw JSONL transcript from disk with paginated entries. Returns complete conversation turns by default while filtering assistant-specific bookkeeping records; pass full=false for compact previews. Only session_id is required — assistant_handle and project_dir are auto-resolved from the sessions database when omitted. Prefer get_session_by_id for metadata/summary; use this only when you need the full raw transcript. To read just the most recent entries, pass `tail` instead of limit/offset — it returns the last N entries in one call, no need to first fetch the total count.",
   inputSchema: {
     type: "object",
     properties: {
@@ -74,7 +74,7 @@ export const tools: Tool[] = [
       },
       assistant_handle: {
         type: "string",
-        description: "Assistant handle (e.g., 'claude-code'). Auto-resolved from sessions DB if omitted.",
+        description: "Assistant handle (e.g., 'claude-code' or 'codex-cli'). Auto-resolved from sessions DB if omitted.",
       },
       project_dir: {
         type: "string",
@@ -101,6 +101,10 @@ export const tools: Tool[] = [
       include_tool_calls: {
         type: "boolean",
         description: "Include tool_use and tool_result entries (default: false)",
+      },
+      full: {
+        type: "boolean",
+        description: "Return complete turn content (default: true). Set false to truncate user and assistant turns to compact previews.",
       },
       export_path: {
         type: "string",
@@ -196,6 +200,21 @@ export const tools: Tool[] = [
     required: ["assistant_handle"],
   },
 },
+
+  {
+    name: "save_compaction_summary",
+    description: "Save a readable summary written by the resumed Codex model after a context compaction. Requires the exact event timestamp from the compact-source SessionStart hook. Caller attribution is local and advisory: the trusted PreToolUse hook normally overwrites caller_session_id, but this field is not authentication. This is a new account of retained context, not decrypted compaction text.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        session_id: { type: "string", description: "Current Codex session UUID from the compact-source SessionStart hook." },
+        event_at: { type: "string", description: "Exact ISO compaction event timestamp from the compact-source SessionStart hook." },
+        content: { type: "string", description: "Concise factual account of goals, decisions, work completed, current state, and next actions retained after compaction." },
+        caller_session_id: callerSessionIdProperty,
+      },
+      required: ["session_id", "event_at", "content"],
+    },
+  },
 
   {
   name: "get_session_embedding_status",
@@ -577,19 +596,22 @@ export async function handleTool(
 
       const exportPath = args.export_path as string | undefined;
       const tail = args.tail as number | undefined;
-      const result = await client.readSession(
-        assistantHandle,
-        projectDir,
-        sessionId,
-        {
-          limit: tail ? undefined : (exportPath ? 10000 : (args.limit as number | undefined)),
-          offset: tail ? undefined : (args.offset as number | undefined),
-          tail,
-        }
-      );
+      const readOptions = {
+        limit: tail ? undefined : (exportPath ? 10000 : (args.limit as number | undefined)),
+        offset: tail ? undefined : (args.offset as number | undefined),
+        tail,
+      };
+      // Codex stores transcripts in date-based directories with timestamped
+      // filenames. The synced session row already has the exact absolute path,
+      // so use the assistant-agnostic raw endpoint instead of trying to rebuild
+      // a Claude-style <project>/<session-id>.jsonl path.
+      const result = assistantHandle === "codex-cli"
+        ? await client.readSyncedSessionTranscript(sessionId, readOptions)
+        : await client.readSession(assistantHandle, projectDir, sessionId, readOptions);
       const formatted = formatReadSession(result, {
         includeThinking: args.include_thinking as boolean | undefined,
         includeToolCalls: args.include_tool_calls as boolean | undefined,
+        full: args.full as boolean | undefined,
       });
 
       if (exportPath) {
@@ -731,6 +753,20 @@ export async function handleTool(
       return {
         content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
       };
+    }
+
+    case "save_compaction_summary": {
+      const callerSessionId = getCallerSessionId(args);
+      if (!callerSessionId || callerSessionId !== args.session_id) {
+        return { content: [{ type: "text", text: "Caller session does not match target session" }], isError: true };
+      }
+      const result = await client.saveCompactionSummary(
+        args.session_id as string,
+        args.event_at as string,
+        args.content as string,
+        callerSessionId
+      );
+      return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
     }
 
     case "update_session": {

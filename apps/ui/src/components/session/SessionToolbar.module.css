@@ -54,7 +54,7 @@
 
 .searchInput {
   width: 100%;
-  padding: 5px 28px 5px 28px;
+  padding: 5px 28px;
   font-size: 12px;
   color: var(--fg, #e4e4e7);
   background: var(--bg, #0a0a0a);
@@ -71,6 +71,19 @@
   &:focus {
     border-color: var(--accent, #60a5fa);
   }
+}
+
+.search:has(.searchCount) .searchInput {
+  padding-right: 112px;
+}
+
+.searchCount {
+  position: absolute;
+  right: 26px;
+  color: var(--muted, var(--fg-muted, #71717a));
+  font-size: 10px;
+  white-space: nowrap;
+  pointer-events: none;
 }
 
 .searchClear {

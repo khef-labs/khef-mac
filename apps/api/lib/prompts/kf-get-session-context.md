@@ -1,3 +1,8 @@
+---
+name: kf-get-session-context
+description: Load concise Khef project and session context with initialize_session.
+---
+
 # Get Session Context
 
 Retrieve all session context in a single MCP call using initialize_session.

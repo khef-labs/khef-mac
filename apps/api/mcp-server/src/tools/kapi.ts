@@ -371,6 +371,42 @@ export const tools: Tool[] = [
     },
   },
   {
+    name: "list_kapi_sections",
+    description: "List sections inside a kapi service folder. Sections organize its saved requests.",
+    inputSchema: {
+      type: "object",
+      properties: { folder_id: { type: "string" } },
+      required: ["folder_id"],
+    },
+  },
+  {
+    name: "create_kapi_section",
+    description: "Create a section inside a kapi service folder.",
+    inputSchema: {
+      type: "object",
+      properties: { folder_id: { type: "string" }, name: { type: "string" } },
+      required: ["folder_id", "name"],
+    },
+  },
+  {
+    name: "rename_kapi_section",
+    description: "Rename a kapi section.",
+    inputSchema: {
+      type: "object",
+      properties: { id: { type: "string" }, name: { type: "string" } },
+      required: ["id", "name"],
+    },
+  },
+  {
+    name: "delete_kapi_section",
+    description: "Delete a kapi section. Its requests remain in the folder as ungrouped requests.",
+    inputSchema: {
+      type: "object",
+      properties: { id: { type: "string" } },
+      required: ["id"],
+    },
+  },
+  {
     name: "add_kapi_request",
     description:
       "Add a request to a kapi folder. Headers and query_params are arrays of {key, value, enabled} objects.",
@@ -378,6 +414,7 @@ export const tools: Tool[] = [
       type: "object",
       properties: {
         folder_id: { type: "string" },
+        subfolder_id: { type: "string", description: "Optional section ID within this folder" },
         name: { type: "string" },
         method: {
           type: "string",
@@ -435,6 +472,7 @@ export const tools: Tool[] = [
       properties: {
         id: { type: "string" },
         name: { type: "string" },
+        subfolder_id: { type: ["string", "null"], description: "Section ID, or null to leave the request ungrouped" },
         method: { type: "string" },
         path: { type: "string" },
         headers: {
@@ -834,15 +872,35 @@ export async function handleTool(
       return { content: [{ type: "text", text: fmt(result) }] };
     }
 
+    case "list_kapi_sections": {
+      const result = await client.listKapiSections(args.folder_id as string);
+      return { content: [{ type: "text", text: fmt(result) }] };
+    }
+
+    case "create_kapi_section": {
+      const result = await client.createKapiSection(args.folder_id as string, args.name as string);
+      return { content: [{ type: "text", text: fmt(result) }] };
+    }
+
+    case "rename_kapi_section": {
+      const result = await client.renameKapiSection(args.id as string, args.name as string);
+      return { content: [{ type: "text", text: fmt(result) }] };
+    }
+
+    case "delete_kapi_section": {
+      const result = await client.deleteKapiSection(args.id as string);
+      return { content: [{ type: "text", text: fmt(result) }] };
+    }
+
     case "list_kapi_requests": {
       const result = (await client.listKapiRequests(args.folder_id as string)) as {
-        requests: Array<{ id: string; name: string; method: string; path: string }>;
+        requests: Array<{ id: string; name: string; method: string; path: string; subfolder_id: string | null }>;
       };
       if (result.requests.length === 0) {
         return { content: [{ type: "text", text: "No requests in this folder." }] };
       }
       const text = result.requests
-        .map((r) => `${r.method.padEnd(6)} ${r.name}\n  path: ${r.path}\n  id: ${r.id}`)
+        .map((r) => `${r.method.padEnd(6)} ${r.name}\n  path: ${r.path}\n  id: ${r.id}${r.subfolder_id ? `\n  section_id: ${r.subfolder_id}` : ""}`)
         .join("\n\n");
       return { content: [{ type: "text", text }] };
     }

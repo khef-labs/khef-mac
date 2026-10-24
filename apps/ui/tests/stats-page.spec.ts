@@ -28,15 +28,15 @@ test('shows the daily Claude gauge and supports the Today range', async ({ page 
         assistant: usageAssistant || 'claude-code',
         assistant_label: usageAssistant === 'codex-cli' ? 'Codex' : 'Claude',
         total_sessions: 0,
-        total_input_tokens: 0,
-        total_output_tokens: 0,
-        total_cache_creation_tokens: 0,
-        total_cache_read_tokens: 0,
-        cache_hit_rate: 0,
+        total_input_tokens: 5,
+        total_output_tokens: 20,
+        total_cache_creation_tokens: 10,
+        total_cache_read_tokens: 90,
+        cache_hit_rate: 0.9,
         estimated_cost: 0,
         estimated_cost_complete: true,
         unpriced_models: [],
-        by_model: [],
+        by_model: [{ model: 'claude-sonnet-4-6', session_count: 0, total_tokens: 25, estimated_cost: 0.01, priced: true }],
         by_project: [],
         weekly_usage: [],
         recent_sessions: [],
@@ -68,11 +68,16 @@ test('shows the daily Claude gauge and supports the Today range', async ({ page 
           spend_usd: isCodex ? 12.5 : 125,
           input_tokens: 1,
           output_tokens: 1,
-          cache_read_tokens: 1,
+          cache_read_tokens: isCodex ? 3 : 1,
           cache_creation_tokens: 1,
         }],
         by_hour: Array.from({ length: 24 }, (_, hour) => ({ hour, spend_usd: hour === 10 ? 10 : 0 })),
-        top_sessions: [],
+        top_sessions: isCodex
+          ? [{ nickname: 'codex-session', project: 'khef', spend_usd: 8, estimated_cost_complete: false, cache_hit_rate: 0.75 }]
+          : [
+              { nickname: 'claude-session', project: 'khef', spend_usd: 80, estimated_cost_complete: true, cache_hit_rate: 0.5 },
+              { nickname: 'uncached-session', project: null, spend_usd: 3, estimated_cost_complete: true, cache_hit_rate: null },
+            ],
         provider_quota: isCodex ? {
           primary: { used_percent: 42.5, window_minutes: 10080, resets_at: '2026-09-01T12:00:00.000Z' },
           secondary: null,
@@ -94,6 +99,9 @@ test('shows the daily Claude gauge and supports the Today range', async ({ page 
   await expect(page.getByTestId('stats-page--today-tab')).toBeVisible()
   await expect(page.getByTestId('stats-page--today-card')).toBeVisible()
   await expect(page.getByTestId('stats-page--today-spend')).toContainText('$125.00')
+  await expect(page.getByTestId('stats-page--today-cache-hit-rate')).toHaveText('33%')
+  await expect(page.getByText('Cache 50%')).toBeVisible()
+  await expect(page.getByText('Cache —')).toBeVisible()
   const gauge = page.getByTestId('stats-page--today-gauge')
   await expect(gauge).toHaveAttribute('aria-valuenow', '50')
   await expect(gauge.locator('div')).toHaveAttribute('style', /width:\s*50%/)
@@ -101,6 +109,10 @@ test('shows the daily Claude gauge and supports the Today range', async ({ page 
 
   // The Today range pill drives the filtered Usage History tab, not the gauge.
   await page.getByRole('button', { name: 'Usage History' }).click()
+  await expect(page.getByText('Cache Hit Rate')).toBeVisible()
+  await expect(page.getByText('90%')).toBeVisible()
+  await expect(page.getByText('Token Distribution by Model')).toBeVisible()
+  await expect(page.getByText('Sonnet 4 6')).toBeVisible()
   const today = page.getByTestId('stats-page--range-today')
   await today.click()
   await expect(today).toHaveAttribute('aria-pressed', 'true')
@@ -112,6 +124,9 @@ test('shows the daily Claude gauge and supports the Today range', async ({ page 
   await page.getByTestId('stats-page--usage-assistant-codex').click()
   await expect(page.getByTestId('stats-page--codex-provider-quota')).toContainText('42.5%')
   await expect(page.getByTestId('stats-page--today-spend')).toContainText('$12.50')
+  await expect(page.getByTestId('stats-page--today-cache-hit-rate')).toHaveText('60%')
+  await expect(page.getByText('Cache 75%')).toBeVisible()
+  await expect(page.getByText('codex-session · khef').locator('..').getByText('—', { exact: true })).toBeVisible()
   await page.reload()
   await expect(page.getByTestId('stats-page--usage-assistant-codex')).toHaveAttribute('aria-pressed', 'true')
 

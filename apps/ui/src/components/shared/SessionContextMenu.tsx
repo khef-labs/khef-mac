@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'preact/hooks'
-import { Copy, Sparkles, ExternalLink, Terminal, EyeOff } from 'lucide-preact'
+import { Copy, Sparkles, ExternalLink, Terminal, EyeOff, Save, AlignLeft, Minimize2 } from 'lucide-preact'
 import styles from './MemoryContextMenu.module.css'
 
 interface SessionContextMenuProps {
@@ -11,10 +11,18 @@ interface SessionContextMenuProps {
   position: { x: number; y: number }
   onClose: () => void
   onShowToast?: (message: string) => void
+  onSummarize?: (sessionId: string) => void
+  onSummarizeCompactLoad?: (sessionId: string) => void
+  summaryDisabled?: boolean
+  /** Disables both summary actions and is shown under them, e.g. when nothing is new. */
+  summaryUnavailableReason?: string
+  compactDisabled?: boolean
+  compactReason?: string
   onDescribe?: (sessionId: string) => void
   onOpen?: (sessionId: string) => void
   onCopyResume?: (sessionId: string) => void
   onRemove?: (sessionId: string) => void
+  onSaveToMemory?: (text: string) => void
 }
 
 export function SessionContextMenu({
@@ -26,9 +34,16 @@ export function SessionContextMenu({
   onClose,
   onShowToast,
   onDescribe,
+  onSummarize,
+  onSummarizeCompactLoad,
+  summaryDisabled,
+  summaryUnavailableReason,
+  compactDisabled,
+  compactReason,
   onOpen,
   onCopyResume,
   onRemove,
+  onSaveToMemory,
 }: SessionContextMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null)
 
@@ -95,9 +110,13 @@ export function SessionContextMenu({
 
   // Clamp position to viewport
   const getClampedPosition = () => {
-    const menuWidth = 220
+    const menuWidth = onSummarize ? 290 : 220
     const itemCount = 1 +
       (copyText !== undefined ? 1 : 0) +
+      (copyText !== undefined && onSaveToMemory ? 1 : 0) +
+      (onSummarize ? 1 : 0) +
+      (onSummarizeCompactLoad ? 1 : 0) +
+      (onSummarize && summaryUnavailableReason ? 1 : 0) +
       (onDescribe ? 1 : 0) +
       (onOpen ? 1 : 0) +
       (onCopyResume ? 1 : 0) +
@@ -127,7 +146,7 @@ export function SessionContextMenu({
     <div
       ref={menuRef}
       class={styles.menu}
-      style={{ left: `${clampedPosition.x}px`, top: `${clampedPosition.y}px` }}
+      style={{ left: `${clampedPosition.x}px`, top: `${clampedPosition.y}px`, ...(onSummarize ? { width: '290px', maxWidth: 'calc(100vw - 16px)' } : {}) }}
       onClick={(e) => e.stopPropagation()}
       onMouseDown={(e) => e.stopPropagation()}
     >
@@ -157,6 +176,23 @@ export function SessionContextMenu({
           <Sparkles size={14} class={styles.copyIcon} />
         </button>
       )}
+      {onSummarize && (
+        <button type="button" class={styles.menuItem} disabled={summaryDisabled || !!summaryUnavailableReason}
+          title={summaryUnavailableReason}
+          onClick={() => { onSummarize(sessionId); onClose() }}>
+          <span>Summarize</span><AlignLeft size={14} class={styles.copyIcon} />
+        </button>
+      )}
+      {onSummarizeCompactLoad && (
+        <button type="button" class={styles.menuItem} disabled={summaryDisabled || compactDisabled || !!summaryUnavailableReason}
+          title={summaryUnavailableReason || compactReason}
+          onClick={() => { onSummarizeCompactLoad(sessionId); onClose() }}>
+          <span>Summarize + Compact + Load</span><Minimize2 size={14} class={styles.copyIcon} />
+        </button>
+      )}
+      {onSummarize && summaryUnavailableReason && (
+        <div class={styles.menuHint} data-testid="summary-unavailable-hint">{summaryUnavailableReason}</div>
+      )}
       {copyText !== undefined && (
         <button
           type="button"
@@ -165,6 +201,19 @@ export function SessionContextMenu({
         >
           <span>Copy text</span>
           <Copy size={14} class={styles.copyIcon} />
+        </button>
+      )}
+      {copyText !== undefined && onSaveToMemory && (
+        <button
+          type="button"
+          class={styles.menuItem}
+          onClick={() => {
+            onSaveToMemory(copyText)
+            onClose()
+          }}
+        >
+          <span>Save to memory</span>
+          <Save size={14} class={styles.copyIcon} />
         </button>
       )}
       <button

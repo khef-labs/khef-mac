@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { query, querySingle, getClient } from '../../db/client';
 import { KapiError } from './folders';
+import { assertSubfolderInFolder } from './subfolders';
 import { encryptSecretB64, isSecretKeyConfigured } from './secrets';
 import type {
   KapiAuthConfig,
@@ -227,6 +228,7 @@ export async function getRequestRawById(id: string): Promise<KapiRequest | null>
 
 export async function createRequest(input: CreateRequestInput): Promise<KapiRequest> {
   if (!input.name?.trim()) throw new KapiError(400, 'name is required');
+  if (input.subfolder_id) await assertSubfolderInFolder(input.subfolder_id, input.folder_id);
   validateMethod(input.method);
   if (input.body_type) validateBodyType(input.body_type);
   if (input.body_language) validateBodyLanguage(input.body_language);
@@ -286,6 +288,7 @@ export async function updateRequest(
   // client sends a secret header back masked (empty value).
   const existing = await getRequestRawById(id);
   if (!existing) throw new KapiError(404, 'Request not found');
+  if (input.subfolder_id) await assertSubfolderInFolder(input.subfolder_id, existing.folder_id);
 
   const client = await getClient();
   try {

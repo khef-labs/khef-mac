@@ -36,6 +36,12 @@ export type PtyDaemonRequest =
       requestId: string;
       ptyId: string;
       data: string;
+      requireEmptyInput?: boolean;
+    }
+  | {
+      type: 'input_pending';
+      requestId: string;
+      ptyId: string;
     }
   | {
       type: 'resize';

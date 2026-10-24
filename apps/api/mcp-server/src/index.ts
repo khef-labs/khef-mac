@@ -14,6 +14,7 @@ import { fileURLToPath } from "url";
 import { KhefClient } from "./clients/khef-client.js";
 import { DbClient } from "./clients/db-client.js";
 import { init as initTypeRegistry } from "./type-registry.js";
+import { setMcpClientName } from "./lib/current-session.js";
 
 // Import all tool modules
 import * as projectTools from "./tools/projects.js";
@@ -148,6 +149,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
 
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const { name, arguments: args } = request.params;
+  setMcpClientName(server.getClientVersion()?.name);
 
   if (!args) {
     return {

@@ -87,7 +87,7 @@ Template placeholders: `{{job_input.TYPE}}`, `{{step.STEP_KEY}}`.
 
 ### 4. Configure Step Types
 
-**prompt** — Single LLM call. Set `prompt_handle` for a DB-stored prompt template, or rely on the `prompt` job input as fallback. The `input_source` controls the data sent to the LLM; the prompt instruction comes separately.
+**prompt** — Single LLM call. Set `prompt_handle` for a DB-stored prompt template, or rely on the `prompt` job input as fallback. The `input_source` controls the data sent to the LLM; the prompt instruction comes separately. Optional size gate: `config.max_input_chars` skips the call when the resolved input is longer than that, recording the step as `completed` with `metadata.skipped = true` and passing through the output of `config.passthrough_step` (default: the previous step). The session-summary `verify` step uses this so a whole-transcript fact-check is skipped for large sessions.
 
 **map_reduce** — Fan-out/fan-in for large inputs. Key config:
 - `chunk_size` (default 50000), `threshold` (default 100000, set 0 to always split)
@@ -141,6 +141,18 @@ Each step can target a different backend and model:
 ```
 
 Available backends: `claude-code`, `gemini`, `codex-cli`. Model fallback: step-level -> run-level -> backend default.
+
+**Claude steps load no user context by default.** Each `claude-code` call is a fresh `claude -p` with `--setting-sources ''`, `--strict-mcp-config` and `--tools ''`: no CLAUDE.md trees, no hooks, no MCP servers, no built-in tools (~5k fixed tokens instead of ~69k). A step that must call tools opts in through `config`:
+
+```yaml
+- key: search
+  assistant_handle: claude-code
+  config:
+    tools: [Read, WebSearch]   # built-in tools to enable
+    mcp_servers: [khef]        # MCP servers from ~/.claude.json; allowed as mcp__khef__*
+```
+
+`config.claude_context: tools` is the simple choice for any tool-using prompt: it keeps the lean environment but grants everything the `kdag.allowedTools` setting names (khef MCP plus Read/Write/Edit/Bash/Glob/Grep/WebFetch/WebSearch by default). `config.claude_context: user` restores the old full-environment behaviour (user settings, all MCP servers, hooks). The `kdag.claudeContext` setting changes the global default. A prompt that says "call the MCP tool" without `claude_context: tools` or `mcp_servers` will run with no tools and either fabricate or report that it has none — always declare what the prompt needs.
 
 ### 6. Set Timeouts
 

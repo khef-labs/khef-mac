@@ -73,82 +73,94 @@ clauderesume() {
         return
     fi
 
-    # List mode: fetch sessions with nicknames from API, fall back to local files.
-    # Restrict to claude-code sessions (cr resumes via `claude --resume`, so codex
-    # sessions don't belong and also show no Claude nickname). Over-fetch, then drop
-    # subagent (Task-tool) transcripts — their session_id starts with "agent-" and
-    # they never get a nickname — and keep the 5 most recent real sessions so the
-    # list isn't crowded out by codex/subagent noise.
-    local api_sessions=""
-    api_sessions=$(curl -sf "$api/sessions?project=$project&assistant=claude-code&limit=50&sort=started_at&order=desc" 2>/dev/null)
-    api_sessions=$(echo "$api_sessions" | jq '{sessions: ([.sessions[] | select(.id | startswith("agent-") | not)][0:5])}' 2>/dev/null)
+    # List mode: this exact cwd's transcript directory is authoritative for
+    # membership. The cwd may not map to a registered khef project, while its
+    # Claude transcript directory still exists and contains resumable sessions.
+    # Skip Task-tool subagents, then ask the API only to enrich those local IDs.
+    local rows
+    rows=$(python3 - "$sessions_dir" <<'PY' 2>/dev/null
+import sys
+from datetime import datetime
+from pathlib import Path
 
-    if [ -n "$api_sessions" ] && echo "$api_sessions" | jq -e '.sessions | length > 0' > /dev/null 2>&1; then
-        local count=$(echo "$api_sessions" | jq '.sessions | length')
+root = Path(sys.argv[1])
+matches = []
+for path in root.glob("*.jsonl"):
+    if path.name.startswith("agent-"):
+        continue
+    try:
+        matches.append((path.stat().st_mtime, path.stem, str(path)))
+    except OSError:
+        continue
 
+for mtime, session_id, path in sorted(matches, reverse=True)[:5]:
+    modified = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M")
+    print(f"{modified}\t{session_id}\t{path}")
+PY
+)
+
+    local count=$(printf '%s\n' "$rows" | sed '/^$/d' | wc -l | tr -d ' ')
+    if [ "$count" -eq 0 ]; then
+        echo "No sessions found for $(pwd)"
+        return 1
+    fi
+
+    local session_ids api_sessions api_available=0
+    session_ids=$(printf '%s\n' "$rows" | cut -f2 | paste -sd, -)
+    # Local discovery already established exact cwd membership. Include hidden
+    # projects so their explicitly requested session IDs can still be enriched.
+    api_sessions=$(curl -sf "$api/sessions?assistant=claude-code&session_ids=$session_ids&limit=$count&includeHidden=true" 2>/dev/null || true)
+    if [ -n "$api_sessions" ] && printf '%s' "$api_sessions" | jq -e '.sessions | arrays' > /dev/null 2>&1; then
+        api_available=1
+    fi
+
+    if [ "$api_available" -eq 1 ]; then
         echo "Recent sessions for $project:"
-        echo ""
-        for i in $(seq 0 $((count - 1))); do
-            local sid=$(echo "$api_sessions" | jq -r ".sessions[$i].id")
-            local nick=$(echo "$api_sessions" | jq -r ".sessions[$i].nickname // empty")
-            local started=$(echo "$api_sessions" | jq -r ".sessions[$i].started_at // empty")
-            local mod=""
-            if [ -n "$started" ]; then
-                mod=$(date -j -f "%Y-%m-%dT%H:%M:%S" "${started%%.*}" "+%Y-%m-%d %H:%M" 2>/dev/null || echo "${started:0:16}")
-            fi
-            printf "  %2d) %s  %-14s %s\n" $((i+1)) "$mod" "${nick:---}" "$sid"
-        done
-
-        echo ""
-        read -p "Pick a session (1-${count}), or q to cancel: " choice
-
-        if [[ "$choice" == "q" || -z "$choice" ]]; then
-            return 0
-        fi
-
-        local idx=$((choice - 1))
-        if [ $idx -ge 0 ] && [ $idx -lt $count ]; then
-            local session_id=$(echo "$api_sessions" | jq -r ".sessions[$idx].id")
-            local nick=$(echo "$api_sessions" | jq -r ".sessions[$idx].nickname // empty")
-            echo "Resuming: ${nick:+$nick }($session_id)"
-            claude --resume "$session_id"
-        else
-            echo "Invalid selection"
-            return 1
-        fi
     else
-        # Fallback: local file listing (API unavailable). Skip subagent
-        # transcripts (agent-*.jsonl) so the list matches the API path.
-        local files=($(ls -t "$sessions_dir"/*.jsonl 2>/dev/null | grep -v '/agent-' | head -5))
-        if [ ${#files[@]} -eq 0 ]; then
-            echo "No sessions found for $(pwd)"
-            return 1
-        fi
-
         echo "Recent sessions for $project (API unavailable, names may be missing):"
-        echo ""
-        for i in "${!files[@]}"; do
-            local sid=$(basename "${files[$i]}" .jsonl)
-            local mod=$(stat -f "%Sm" -t "%Y-%m-%d %H:%M" "${files[$i]}")
-            printf "  %2d) %s  %-14s %s\n" $((i+1)) "$mod" "--" "$sid"
-        done
+    fi
+    echo ""
 
-        echo ""
-        read -p "Pick a session (1-${#files[@]}), or q to cancel: " choice
-
-        if [[ "$choice" == "q" || -z "$choice" ]]; then
-            return 0
+    local display_rows=""
+    for i in $(seq 1 "$count"); do
+        local row sid mod nick
+        row=$(printf '%s\n' "$rows" | sed -n "${i}p")
+        mod=$(printf '%s' "$row" | cut -f1)
+        sid=$(printf '%s' "$row" | cut -f2)
+        nick=""
+        if [ "$api_available" -eq 1 ]; then
+            nick=$(printf '%s' "$api_sessions" | jq -r --arg sid "$sid" \
+                '[.sessions[]? | select(.id == $sid) | .nickname][0] // empty' 2>/dev/null)
         fi
+        printf "  %2d) %s  %-14s %s\n" "$i" "$mod" "${nick:---}" "$sid"
 
-        local idx=$((choice - 1))
-        if [ $idx -ge 0 ] && [ $idx -lt ${#files[@]} ]; then
-            local session_id=$(basename "${files[$idx]}" .jsonl)
-            echo "Resuming: $session_id"
-            claude --resume "$session_id"
+        local display_row
+        display_row=$(printf '%s\t%s' "$sid" "$nick")
+        if [ -z "$display_rows" ]; then
+            display_rows="$display_row"
         else
-            echo "Invalid selection"
-            return 1
+            display_rows="${display_rows}"$'\n'"${display_row}"
         fi
+    done
+
+    echo ""
+    read -p "Pick a session (1-${count}), or q to cancel: " choice
+
+    if [[ "$choice" == "q" || -z "$choice" ]]; then
+        return 0
+    fi
+
+    local idx=$((choice))
+    if [ $idx -ge 1 ] && [ $idx -le $count ]; then
+        local selected session_id nick
+        selected=$(printf '%s\n' "$display_rows" | sed -n "${idx}p")
+        session_id=$(printf '%s' "$selected" | cut -f1)
+        nick=$(printf '%s' "$selected" | cut -f2)
+        echo "Resuming: ${nick:+$nick }($session_id)"
+        claude --resume "$session_id"
+    else
+        echo "Invalid selection"
+        return 1
     fi
 }
 

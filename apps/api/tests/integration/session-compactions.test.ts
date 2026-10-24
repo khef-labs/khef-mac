@@ -146,4 +146,71 @@ describe('Session compactions endpoint', () => {
     });
     expect(response.statusCode).toBe(404);
   });
+
+  it('saves a Codex model account only on the exact event and keeps it separate from the marker', async () => {
+    const codexId = 'c0777777-0000-0000-0000-000000000000';
+    const codexAssistant = await client.query<{ id: string }>("SELECT id FROM assistants WHERE handle = 'codex-cli'");
+    await client.query(
+      'INSERT INTO sessions (id, assistant_id, file_path) VALUES ($1, $2, $3)',
+      [codexId, codexAssistant.rows[0].id, '/tmp/nonexistent-codex-compaction.jsonl']
+    );
+    try {
+      await client.query(
+        `INSERT INTO session_compactions (session_id, chunk_index, kind, content, event_at) VALUES
+         ($1, 0, 'context_compaction', 'opaque marker one', '2026-10-14T10:00:00Z'),
+         ($1, 1, 'context_compaction', 'opaque marker two', '2026-10-14T11:00:00Z')`,
+        [codexId]
+      );
+      const saved = await app.inject({
+        method: 'PUT',
+        url: `/api/sessions/${codexId}/compactions/2026-10-14T11%3A00%3A00Z/summary`,
+        headers: { 'x-khef-caller-session-id': codexId },
+        payload: { content: 'Goal: finish the identity handoff. Next: verify M2.' },
+      });
+      expect(saved.statusCode).toBe(200);
+      expect(JSON.parse(saved.payload).event_at).toBe('2026-10-14T11:00:00.000Z');
+
+      const listed = await app.inject({ method: 'GET', url: `/api/sessions/${codexId}/compactions` });
+      expect(listed.statusCode).toBe(200);
+      const [newest, oldest] = JSON.parse(listed.payload).compactions;
+      expect(newest.content).toContain('Goal: finish the identity handoff');
+      expect(newest.has_model_summary).toBe(true);
+      expect(oldest.content).toBe('opaque marker one');
+      expect(oldest.has_model_summary).toBe(false);
+
+      const raw = await client.query<{ content: string }>(
+        'SELECT content FROM session_compactions WHERE session_id = $1 AND chunk_index = 1',
+        [codexId]
+      );
+      expect(raw.rows[0].content).toBe('opaque marker two');
+
+      const missing = await app.inject({
+        method: 'PUT',
+        url: `/api/sessions/${codexId}/compactions/2026-10-14T12%3A00%3A00Z/summary`,
+        headers: { 'x-khef-caller-session-id': codexId },
+        payload: { content: 'Must not overwrite an older event' },
+      });
+      expect(missing.statusCode).toBe(409);
+      const crossSession = await app.inject({
+        method: 'PUT',
+        url: `/api/sessions/${codexId}/compactions/2026-10-14T11%3A00%3A00Z/summary`,
+        headers: { 'x-khef-caller-session-id': SESSION_UUID },
+        payload: { content: 'Must not overwrite another session' },
+      });
+      expect(crossSession.statusCode).toBe(403);
+
+      const deleteResponse = await app.inject({
+        method: 'DELETE',
+        url: `/api/sessions/${codexId}/compactions/${newest.id}`,
+      });
+      expect(deleteResponse.statusCode).toBe(204);
+      const account = await client.query(
+        'SELECT content FROM session_compaction_summaries WHERE session_id = $1',
+        [codexId]
+      );
+      expect(account.rows).toHaveLength(0);
+    } finally {
+      await client.query('DELETE FROM sessions WHERE id = $1', [codexId]);
+    }
+  });
 });

@@ -2,14 +2,14 @@
  * Integration tests for Claude model resolution in the kdag backend.
  *
  * getClaudeModels() reads the `claude.models` settings row (a JSON array of
- * string ids or { id, label? } objects) and falls back to the curated
- * DEFAULT_CLAUDE_MODELS list. It reads the settings table directly (no cache),
+ * string ids or { id, label? } objects) and adds them after the stable
+ * DEFAULT_CLAUDE_MODELS family aliases. It reads the settings table directly (no cache),
  * so each call reflects the current row.
  *
  * Covers:
  *   - no setting row → returns the curated fallback (which includes aliases)
- *   - setting row with string ids → returns those ids
- *   - setting row with { id, label } objects → returns the ids only
+ *   - setting row with string ids → appends specific ids
+ *   - setting row with { id, label } objects → appends the ids only
  *   - malformed / empty setting → falls back to the curated list
  */
 
@@ -55,12 +55,13 @@ describe('getClaudeModels (kdag backend model resolution)', () => {
     // The curated list must include the family aliases so the latest model of
     // each family is always reachable.
     expect(models).toEqual(expect.arrayContaining(['opus', 'sonnet', 'haiku', 'fable']));
+    expect(models).toEqual(['opus', 'sonnet', 'haiku', 'fable']);
   });
 
   it('returns ids from a settings row of plain strings', async () => {
     await setSetting(client, JSON.stringify(['opus', 'claude-sonnet-4-6']));
     const models = await getClaudeModels();
-    expect(models).toEqual(['opus', 'claude-sonnet-4-6']);
+    expect(models).toEqual([...DEFAULT_CLAUDE_MODELS, 'claude-sonnet-4-6']);
   });
 
   it('returns ids from a settings row of { id, label } objects', async () => {
@@ -72,7 +73,7 @@ describe('getClaudeModels (kdag backend model resolution)', () => {
       ])
     );
     const models = await getClaudeModels();
-    expect(models).toEqual(['claude-opus-4-8', 'fable']);
+    expect(models).toEqual([...DEFAULT_CLAUDE_MODELS, 'claude-opus-4-8']);
   });
 
   it('falls back to the curated list when the setting is an empty array', async () => {
@@ -93,6 +94,6 @@ describe('getClaudeModels (kdag backend model resolution)', () => {
       JSON.stringify(['opus', { label: 'no id here' }, { id: 'claude-fable-5' }, 123])
     );
     const models = await getClaudeModels();
-    expect(models).toEqual(['opus', 'claude-fable-5']);
+    expect(models).toEqual([...DEFAULT_CLAUDE_MODELS, 'claude-fable-5']);
   });
 });

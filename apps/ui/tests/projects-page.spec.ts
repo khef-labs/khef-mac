@@ -71,8 +71,9 @@ test.describe('Projects Page', () => {
 
   test.beforeEach(async ({ page }) => {
     await page.goto('/projects')
-    await page.waitForLoadState('networkidle')
+    await page.waitForLoadState('domcontentloaded')
     await dismissSplash(page)
+    await expect(page.getByRole('heading', { name: 'Projects', exact: true })).toBeVisible()
   })
 
   test('should open and close create project panel', async ({ page }) => {
@@ -92,7 +93,7 @@ test.describe('Projects Page', () => {
     await expectNoVisibleErrors(page)
   })
 
-  test('should filter favorites and toggle star', async ({ page }) => {
+  test('should separate favorites and toggle star', async ({ page }) => {
     const favoriteCard = page.locator(
       `[data-testid="project-card"][data-project-id="${favoriteProjectId}"]`
     )
@@ -103,24 +104,22 @@ test.describe('Projects Page', () => {
     await expect(favoriteCard).toBeVisible()
     await expect(otherCard).toBeVisible()
 
+    const favoritesSection = page.getByTestId('favorite-projects-section')
+    const otherProjectsSection = page.getByTestId('other-projects-section')
+    await expect(favoritesSection.getByText('Favorites', { exact: true })).toBeVisible()
+    await expect(favoritesSection.locator(`[data-project-id="${favoriteProjectId}"]`).first()).toBeVisible()
+    await expect(otherProjectsSection.getByText('Other Projects', { exact: true })).toBeVisible()
+    await expect(otherProjectsSection.locator(`[data-project-id="${otherProjectId}"]`).first()).toBeVisible()
+
     await expect(favoriteCard.locator('[data-favorite="true"]')).toBeVisible()
     await expect(otherCard.locator('[data-favorite="true"]')).toHaveCount(0)
-
-    const filterButton = page.locator('[data-testid="favorite-filter"]')
-    await filterButton.click()
-    await page.waitForLoadState('networkidle')
-
-    await expect(favoriteCard).toBeVisible()
-    await expect(otherCard).toBeHidden()
-
-    await filterButton.click()
-    await page.waitForLoadState('networkidle')
 
     await otherCard.click({ button: 'right' })
     const addToFavorites = page.locator('[class*="menuItem"]', { hasText: 'Add to favorites' })
     await expect(addToFavorites).toBeVisible()
     await addToFavorites.click()
     await expect(otherCard.locator('[data-favorite="true"]')).toBeVisible()
+    await expect(favoritesSection.locator(`[data-project-id="${otherProjectId}"]`).first()).toBeVisible()
 
     await expectNoVisibleErrors(page)
   })

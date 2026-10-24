@@ -47,6 +47,7 @@ export async function setupTestDb() {
     DROP TABLE IF EXISTS session_team_members CASCADE;
     DROP TABLE IF EXISTS session_teams CASCADE;
     DROP TABLE IF EXISTS session_compactions CASCADE;
+    DROP TABLE IF EXISTS session_compaction_summaries CASCADE;
     DROP TABLE IF EXISTS session_chunks CASCADE;
     DROP TABLE IF EXISTS session_usage_daily CASCADE;
     DROP TABLE IF EXISTS sessions CASCADE;

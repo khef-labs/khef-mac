@@ -98,6 +98,42 @@ tool_timeout_sec = 60
 
 [mcp_servers.khef.env]
 KHEF_API_URL = "${API_URL}"
+
+[mcp_servers.khef.tools.get_current_session]
+approval_mode = "approve"
+
+[mcp_servers.khef.tools.claim_nickname]
+approval_mode = "approve"
+
+[mcp_servers.khef.tools.assume_session_identity]
+approval_mode = "approve"
+
+[mcp_servers.khef.tools.get_nickname]
+approval_mode = "approve"
+
+[mcp_servers.khef.tools.send_live_message]
+approval_mode = "approve"
+
+[mcp_servers.khef.tools.check_live_messages]
+approval_mode = "approve"
+
+[mcp_servers.khef.tools.delete_live_message]
+approval_mode = "approve"
+
+[mcp_servers.khef.tools.count_live_messages]
+approval_mode = "approve"
+
+[mcp_servers.khef.tools.say_to_voice]
+approval_mode = "approve"
+
+[mcp_servers.khef.tools.get_session_summary]
+approval_mode = "approve"
+
+[mcp_servers.khef.tools.create_kdag_job]
+approval_mode = "approve"
+
+[mcp_servers.khef.tools.run_kdag_job]
+approval_mode = "approve"
 EOF
 )
 
@@ -119,6 +155,8 @@ fi
 
 mkdir -p "${CODEX_DIR}/prompts"
 
+bash "${ROOT_DIR}/lib/shell/install-voice-hooks.sh" --api "${API_URL}" --nonfatal-untrusted
+
 if [[ ${INSTALL_CODEKS} -eq 1 ]]; then
   bash "${ROOT_DIR}/lib/shell/codeks.sh" --install
 fi
@@ -132,14 +170,16 @@ What this sets up:
 - Discoverable Codex instructions file at ${AGENTS_PATH}
 - khef MCP server path: ${MCP_ENTRY}
 - KHEF API URL: ${API_URL}
+- Khef Codex hooks at ${CODEX_DIR}/hooks.json
 
 Why this matters:
 - khef only shows Codex in the Assistants page after at least one global Codex config file is discovered.
 - On a fresh machine, creating ~/.codex/config.toml or ~/.codex/AGENTS.md is enough to make Codex discoverable.
 
 Next steps:
-1. Restart Codex so it reloads ~/.codex/config.toml.
-2. Restart the khef API, or open the Codex assistant page and trigger config discovery.
-3. In Codex, run /mcp and confirm the khef server appears.
-4. Run npm run db:seed:sync -- user to populate ~/.codex/AGENTS.md with khef-managed core rules and the shared ~/.khef/KF-GLOSSARY.md content.
+1. Open /hooks in Codex and trust ${CODEX_DIR}/hooks.json if prompted.
+2. Restart Codex so it reloads ~/.codex/config.toml and the trusted hooks.
+3. Restart the khef API, or open the Codex assistant page and trigger config discovery.
+4. In Codex, run /mcp and confirm the khef server appears.
+5. Run npm run db:seed:sync -- user to populate ~/.codex/AGENTS.md with khef-managed core rules and the shared ~/.khef/KF-GLOSSARY.md content.
 EOF

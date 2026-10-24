@@ -41,7 +41,7 @@ export async function listFolders(collectionId: string): Promise<KapiFolder[]> {
   return query<KapiFolder>(
     `SELECT * FROM kapi.folders
      WHERE collection_id = $1
-     ORDER BY updated_at DESC`,
+     ORDER BY LOWER(name) ASC, name ASC, handle ASC`,
     [collectionId]
   );
 }

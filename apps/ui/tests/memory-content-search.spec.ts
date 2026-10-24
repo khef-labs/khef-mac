@@ -197,6 +197,18 @@ test.describe('Memory in-content search (Cmd+F find)', () => {
       expect(afterBox.y).toBeLessThan(viewportHeight)
     }
 
+    const activeMatch = page.locator(
+      'mark[data-memory-search-match="true"][data-memory-search-active="true"]'
+    )
+    await expect(activeMatch).toHaveCount(1)
+    await expect(activeMatch).toHaveText(/zorblax/i)
+    await expect(activeMatch).toBeInViewport()
+
+    const highlightedBackground = await activeMatch.evaluate(
+      (element) => getComputedStyle(element).backgroundColor
+    )
+    expect(highlightedBackground).not.toBe('rgba(0, 0, 0, 0)')
+
     await expectNoVisibleErrors(page)
   })
 })
@@ -329,26 +341,23 @@ test.describe('Memory in-content search — failure modes (fixture)', () => {
     await sectionButton.click()
     await page.waitForTimeout(600)
 
-    // The SECOND duplicate heading must be the one the viewport landed on:
-    // its `y` should be close to the top of the viewport (within ~200px),
-    // while the FIRST duplicate should be off-screen (negative y after
-    // smooth-scroll, or below the viewport — either way, not where the
-    // viewport landed).
-    const firstBox = await allDuplicateHeadings.nth(0).boundingBox()
+    // The clicked result now centers the exact match rather than pinning its
+    // heading to the top. The active mark proves we landed in the second
+    // duplicate's body, not the identically-named first section.
     const secondBox = await allDuplicateHeadings.nth(1).boundingBox()
     const viewportHeight = page.viewportSize()?.height ?? 800
+    const activeMatch = page.locator(
+      'mark[data-memory-search-match="true"][data-memory-search-active="true"]'
+    )
 
     expect(secondBox).not.toBeNull()
     if (secondBox) {
-      // Second heading is on or near the top of the viewport.
       expect(secondBox.y).toBeGreaterThanOrEqual(-20)
       expect(secondBox.y).toBeLessThan(viewportHeight / 2)
     }
-    // The first duplicate must be clearly farther from the viewport top than
-    // the second — i.e. the user did NOT land on the first duplicate.
-    if (firstBox && secondBox) {
-      expect(Math.abs(secondBox.y)).toBeLessThan(Math.abs(firstBox.y))
-    }
+    await expect(activeMatch).toHaveCount(1)
+    await expect(activeMatch).toHaveText('zorblax-dup-second')
+    await expect(activeMatch).toBeInViewport()
   })
 
   test('inline-markdown heading: scrolls to a heading whose raw markdown differs from rendered text', async ({

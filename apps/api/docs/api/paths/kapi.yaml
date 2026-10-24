@@ -1,0 +1,108 @@
+FolderSections:
+  parameters:
+    - name: id
+      in: path
+      required: true
+      description: Service folder UUID
+      schema: { type: string, format: uuid }
+  get:
+    operationId: listKapiSections
+    tags: [kapi]
+    summary: List sections in a service folder
+    responses:
+      '200':
+        description: Sections in display order
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                sections:
+                  type: array
+                  items: { $ref: '#/components/schemas/KapiSection' }
+      '404':
+        description: Folder not found
+  post:
+    operationId: createKapiSection
+    tags: [kapi]
+    summary: Create a section in a service folder
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [name]
+            properties:
+              name: { type: string, maxLength: 200 }
+    responses:
+      '201':
+        description: Section created
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                section: { $ref: '#/components/schemas/KapiSection' }
+      '400':
+        description: Invalid section name
+      '404':
+        description: Folder not found
+
+SectionById:
+  parameters:
+    - name: id
+      in: path
+      required: true
+      description: Section UUID
+      schema: { type: string, format: uuid }
+  patch:
+    operationId: renameKapiSection
+    tags: [kapi]
+    summary: Rename a section
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [name]
+            properties:
+              name: { type: string, maxLength: 200 }
+    responses:
+      '200':
+        description: Section renamed
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                section: { $ref: '#/components/schemas/KapiSection' }
+      '400':
+        description: Invalid section name
+      '404':
+        description: Section not found
+  delete:
+    operationId: deleteKapiSection
+    tags: [kapi]
+    summary: Delete a section
+    description: Requests in the section remain in the folder with subfolder_id set to null.
+    responses:
+      '204':
+        description: Section deleted
+      '404':
+        description: Section not found
+
+components:
+  schemas:
+    KapiSection:
+      type: object
+      required: [id, folder_id, name, order_index]
+      properties:
+        id: { type: string, format: uuid }
+        folder_id: { type: string, format: uuid }
+        parent_id: { type: string, format: uuid, nullable: true }
+        name: { type: string }
+        order_index: { type: integer }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }

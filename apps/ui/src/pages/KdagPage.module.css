@@ -126,6 +126,13 @@
   color: var(--success);
 }
 
+/* --- Session Summary variant --- */
+.pillSessionSummary.pillSelected {
+  border-color: var(--brand-purple);
+  background: color-mix(in srgb, var(--brand-purple) 10%, transparent);
+  color: var(--brand-purple);
+}
+
 /* --- All variant --- */
 .pillAll.pillSelected {
   border-color: var(--accent);
@@ -569,14 +576,22 @@
    ═══════════════════════════════════ */
 .contextMenu {
   position: fixed;
-  min-width: 180px;
-  max-width: 220px;
+  width: 240px;
+  max-width: calc(100vw - 16px);
   padding: var(--space-1);
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
   z-index: 100;
+}
+
+.contextMenuControl {
+  display: flex;
+  width: 100%;
+
+  > button { width: 100%; }
+  > button > svg { order: 1; }
 }
 
 .contextMenuItem {
@@ -595,9 +610,11 @@
   text-align: left;
   transition: background 0.1s;
 
-  &:hover {
+  &:hover:not(:disabled) {
     background: var(--surface-hover);
   }
+
+  &:disabled { opacity: 0.5; cursor: default; }
 
   & > svg {
     color: var(--muted);

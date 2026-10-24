@@ -123,6 +123,40 @@ function getRawBlockKey(entry: SessionEntry, entryIndex: number, block: SessionC
   return `${entryKey}:${block.type}:${block.tool_use_id || block.name || blockIndex}`
 }
 
+function getSearchTerms(query: string): string[] {
+  return Array.from(new Set(query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean)))
+}
+
+function matchesSearchTerms(text: string, terms: string[]): boolean {
+  const haystack = text.toLocaleLowerCase()
+  return terms.every(term => haystack.includes(term))
+}
+
+function highlightedSearchText(text: string, terms: string[]) {
+  if (terms.length === 0) return text
+  const escaped = [...terms]
+    .sort((a, b) => b.length - a.length)
+    .map(term => term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  const parts = text.split(new RegExp(`(${escaped.join('|')})`, 'gi'))
+  const termSet = new Set(terms)
+  return parts.map((part, index) => termSet.has(part.toLocaleLowerCase())
+    ? <mark key={index} class={styles.searchHighlight}>{part}</mark>
+    : part
+  )
+}
+
+function rawEntrySearchText(entry: SessionEntry): string {
+  const content = entry.message?.content
+  const blocks = typeof content === 'string' ? [{ type: 'text', text: content }] : (content || [])
+  return (blocks as SessionContentBlock[]).map(block => [
+    block.text,
+    block.thinking,
+    block.name,
+    block.input ? JSON.stringify(block.input) : '',
+    typeof block.content === 'string' ? block.content : block.content ? JSON.stringify(block.content) : '',
+  ].filter(Boolean).join(' ')).join(' ')
+}
+
 const SessionCard = memo(function SessionCard({
   member,
   idx,
@@ -653,7 +687,7 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
     void handleMemberDrop(idx)
   }, [handleMemberDrop])
 
-  const lowerSearchQuery = searchQuery.toLowerCase()
+  const searchTerms = useMemo(() => getSearchTerms(searchQuery), [searchQuery])
 
   // Dragging a session should not re-parse the focused transcript on every hover update.
   const segments = useMemo(() => {
@@ -672,12 +706,10 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
         return true
       })
       .filter(s => {
-        if (!lowerSearchQuery) return true
-        return s.content.toLowerCase().includes(lowerSearchQuery)
-          || (s.toolName?.toLowerCase().includes(lowerSearchQuery) ?? false)
+        return matchesSearchTerms(`${s.toolName || ''} ${s.content}`, searchTerms)
       })
       .reverse()
-  }, [focusedChunks, showUser, showAssistant, showThinking, showTools, showBashOnly, showCommandsOnly, lowerSearchQuery])
+  }, [focusedChunks, showUser, showAssistant, showThinking, showTools, showBashOnly, showCommandsOnly, searchTerms])
 
   const sortedSegments = useMemo(
     () => (sortOrder === 'asc' ? [...segments].reverse() : segments),
@@ -691,14 +723,7 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
       if (!entry.message) return false
       if (!showUser && entry.type === 'user') return false
       if (!showAssistant && entry.type === 'assistant') return false
-      if (searchQuery) {
-        const text = typeof entry.message.content === 'string'
-          ? entry.message.content
-          : (entry.message.content || []).map((b: SessionContentBlock) =>
-              b.text || b.thinking || b.name || ''
-            ).join(' ')
-        if (!text.toLowerCase().includes(lowerSearchQuery)) return false
-      }
+      if (searchTerms.length > 0 && !matchesSearchTerms(rawEntrySearchText(entry), searchTerms)) return false
       if (showBashOnly) {
         if (entry.type !== 'assistant') return false
         const blocks = Array.isArray(entry.message.content) ? entry.message.content : []
@@ -725,9 +750,8 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
       return true
     })
   }, [
-    lowerSearchQuery,
+    searchTerms,
     rawEntries,
-    searchQuery,
     showAssistant,
     showBashOnly,
     showCommandsOnly,
@@ -867,6 +891,7 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
                 class={styles.focusToolbar}
                 searchQuery={searchQuery}
                 onSearchChange={setSearchQuery}
+                searchResultCount={viewMode === 'raw' ? filteredRawEntries.length : sortedSegments.length}
                 viewMode={viewMode}
                 onViewModeChange={setViewMode}
                 showTerminalToggle={true}
@@ -934,9 +959,9 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
                               style={{ cursor: 'default' }}
                             >
                               <Code size={12} />
-                              <span>Tool: {segment.toolName || 'unknown'}</span>
+                              <span>Tool: {highlightedSearchText(segment.toolName || 'unknown', searchTerms)}</span>
                             </div>
-                            <pre class={styles.toolBody}>{segment.content}</pre>
+                            <pre class={styles.toolBody}>{highlightedSearchText(segment.content, searchTerms)}</pre>
                           </div>
                         )
                       }
@@ -947,7 +972,7 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
                              segment.role === 'thinking' ? <><Bot size={12} /> Thinking</> :
                              <><Bot size={12} /> Assistant</>}
                           </div>
-                          <div class={styles.segmentContent}>{segment.content}</div>
+                          <div class={styles.segmentContent}>{highlightedSearchText(segment.content, searchTerms)}</div>
                         </div>
                       )
                     }}
@@ -981,7 +1006,7 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
                             const blockKey = getRawBlockKey(entry, i, block, bi)
 
                             if (block.type === 'text' && block.text) {
-                              return <div key={blockKey} class={styles.segmentContent}>{block.text}</div>
+                              return <div key={blockKey} class={styles.segmentContent}>{highlightedSearchText(block.text, searchTerms)}</div>
                             }
 
                             if (block.type === 'thinking' && block.thinking) {
@@ -989,7 +1014,7 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
                               return (
                                 <div key={blockKey} class={`${styles.segment} ${styles.thinking}`} style={{ marginTop: '4px' }}>
                                   <div class={styles.segmentHeader}><Bot size={12} /> <span>Thinking</span></div>
-                                  <div class={styles.segmentContent}>{block.thinking}</div>
+                                  <div class={styles.segmentContent}>{highlightedSearchText(block.thinking, searchTerms)}</div>
                                 </div>
                               )
                             }
@@ -1012,10 +1037,10 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
                                   >
                                     <ChevronRight size={12} class={clsx(styles.toolChevron, isExpanded && styles.toolChevronOpen)} />
                                     <Code size={12} />
-                                    <span>Tool: {block.name || 'unknown'}</span>
+                                    <span>Tool: {highlightedSearchText(block.name || 'unknown', searchTerms)}</span>
                                   </button>
                                   {isExpanded && (
-                                    <pre class={styles.toolBody}>{block.input ? JSON.stringify(block.input, null, 2) : '(no input)'}</pre>
+                                    <pre class={styles.toolBody}>{highlightedSearchText(block.input ? JSON.stringify(block.input, null, 2) : '(no input)', searchTerms)}</pre>
                                   )}
                                 </div>
                               )
@@ -1041,7 +1066,7 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
                                     <span>Tool Result</span>
                                   </button>
                                   {isExpanded && (
-                                    <pre class={styles.toolBody}>{resultStr}</pre>
+                                    <pre class={styles.toolBody}>{highlightedSearchText(resultStr, searchTerms)}</pre>
                                   )}
                                 </div>
                               )

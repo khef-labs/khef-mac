@@ -8,7 +8,8 @@ function json(body: unknown) {
   return { status: 200, contentType: 'application/json', body: JSON.stringify(body) }
 }
 
-test('turn context menu copies text or an addressable chunk reference', async ({ page }) => {
+test('turn context menu copies or saves an addressable chunk', async ({ page }) => {
+  let createdMemory: Record<string, unknown> | null = null
   await page.addInitScript(() => {
     Object.defineProperty(navigator, 'clipboard', {
       configurable: true,
@@ -38,6 +39,40 @@ test('turn context menu copies text or an addressable chunk reference', async ({
   await page.route('**/api/active-sessions*', (route) =>
     route.fulfill(json({ sessions: [] }))
   )
+  await page.route('**/api/projects', (route) =>
+    route.fulfill(json({
+      projects: [{
+        id: '019bfb22-c7f9-7fa8-8383-9da68a0620aa',
+        handle: 'khef',
+        name: 'Khef',
+        display_name: 'Khef',
+        description: null,
+        path: null,
+        is_favorite: false,
+        created_at: '2026-09-20T12:00:00.000Z',
+        updated_at: '2026-09-20T12:00:00.000Z',
+      }],
+    }))
+  )
+  await page.route('**/api/memory-types', (route) =>
+    route.fulfill(json({
+      memory_types: [
+        { type: 'project-note', parent_type: null, statuses: [] },
+        { type: 'knowledge', parent_type: null, statuses: [] },
+        { type: 'context', parent_type: 'knowledge', statuses: [] },
+      ],
+    }))
+  )
+  await page.route('**/api/projects/*/memories', async (route) => {
+    createdMemory = route.request().postDataJSON()
+    await route.fulfill(json({
+      memory: {
+        id: '019fcb55-d90f-7658-8b4a-f28c4453879a',
+        project_id: '019bfb22-c7f9-7fa8-8383-9da68a0620aa',
+        ...createdMemory,
+      },
+    }))
+  })
   await page.route(`**/api/sessions/${SESSION_ID}?*`, (route) =>
     route.fulfill(json({
       session: {
@@ -69,4 +104,27 @@ test('turn context menu copies text or an addressable chunk reference', async ({
   await page.getByRole('button', { name: 'Copy chunk reference' }).click()
   await expect.poll(() => page.evaluate(() => (window as Window & { __copiedText?: string }).__copiedText))
     .toBe(`chunk ${CHUNK_ID}`)
+
+  await turn.click({ button: 'right' })
+  await page.getByRole('button', { name: 'Save to memory' }).click()
+
+  const dialog = page.getByRole('dialog', { name: 'Save to memory' })
+  await expect(dialog).toBeVisible()
+  await expect(dialog.getByLabel('Project')).toHaveValue('019bfb22-c7f9-7fa8-8383-9da68a0620aa')
+  await expect(dialog.getByLabel('Title')).toHaveValue(TURN_TEXT)
+  await expect(dialog.getByLabel('Content')).toHaveValue(TURN_TEXT)
+  await dialog.getByLabel('Tags').fill('session, useful')
+  await dialog.getByRole('button', { name: 'Save', exact: true }).click()
+
+  await expect(dialog).toBeHidden()
+  await expect.poll(() => createdMemory).toEqual({
+    handle: 'copy-this-exact-turn-text',
+    title: TURN_TEXT,
+    content: TURN_TEXT,
+    type: 'project-note',
+    parent_type: null,
+    tags: ['session', 'useful'],
+  })
+  await expect(page.getByText('Saved to memory')).toBeVisible()
+  await expect(page.getByRole('button', { name: 'View' })).toBeVisible()
 })

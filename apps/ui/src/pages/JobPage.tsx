@@ -27,6 +27,7 @@ import { ConfirmModal, CopyButton, useToast, ModelCombobox } from '../components
 import { PageHeader } from '../components/layout'
 import { useDocumentTitle } from '../hooks'
 import { useKdagBackends } from '../hooks/useKdagBackends'
+import { CompactSummaryButton } from '../components/session/CompactSummaryButton'
 import styles from './JobPage.module.css'
 
 const POLL_INTERVAL = 3000
@@ -711,6 +712,16 @@ export function JobPage({ id }: Props) {
           </div>
 
           <div class={styles.actions}>
+            {job.job_type === 'session_summary' && selectedRun?.status === 'completed' &&
+              selectedRun.summary_snapshot_id && selectedRun.summary_session_id && (
+                <CompactSummaryButton
+                  key={selectedRun.id}
+                  sessionId={selectedRun.summary_session_id}
+                  snapshotId={selectedRun.summary_snapshot_id}
+                  disabled={isRunning || actionLoading}
+                  buttonClassName={styles.actionBtn}
+                />
+              )}
             {!isRunning && (
               <>
                 <select

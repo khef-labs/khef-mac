@@ -1,27 +1,27 @@
 ---
 name: kapi
-description: This skill should be used when the user asks to "test an API endpoint", "create a kapi folder", "add a kapi request", "build a request for {service} API", "scaffold a JWT signer", "save this curl", "run a request against {host}", or wants to check an HTTP call without leaving khef. Also triggers on bare "kapi", "create a kapi folder" (formerly "create a kapi def"/"definition"), "create a kapi collection", or requests to turn a curl/OpenAPI spec into saved requests.
+description: This skill should be used when the user asks to "test an API endpoint", "create a kapi folder", "create a kapi section", "group kapi requests", "add a kapi request", "build a request for {service} API", "scaffold a JWT signer", "save this curl", "run a request against {host}", or wants to check an HTTP call without leaving khef. Also triggers on bare "kapi", "create a kapi folder" (formerly "create a kapi def"/"definition"), "create a kapi collection", or requests to turn a curl/OpenAPI spec into saved requests.
 ---
 
 # Kapi — Built-in API Tool
 
-Kapi is khef's in-repo replacement for Postman/Insomnia/curl. It stores **Collections** (the top-level grouping), **Folders** (formerly "definitions" — the visual groups in the sidebar), **Requests**, **Environments** with secret-aware **EnvVars**, and a **Run history** in the `kapi.*` Postgres schema. Kapi collections are independent of khef projects — pick or create one before adding folders.
+Kapi is khef's in-repo replacement for Postman/Insomnia/curl. It stores **Collections** (the top-level grouping), **Folders** (services), optional **Sections** within folders, **Requests**, **Environments** with secret-aware **EnvVars**, and a **Run history** in the `kapi.*` Postgres schema. Kapi collections are independent of khef projects — pick or create one before adding folders.
 
 Requests execute server-side through `undici` with manual redirect handling (3xx surfaces to the caller — sidesteps the known undici auth-leakage CVE class).
 
 ## Resource model
 
 ```
-collection ──▶ folder (base_url, default_auth)
-                 └── request (method, path, headers, query, body,
-                              pre_script_content, post_script_content,
-                              test_script_content)
-collection ──▶ environment (one active at a time)
+collection ──▶ folder (service; base_url, default_auth)
+                 ├── section ──▶ request (optional grouping)
+                 └── ungrouped request
+                     (method, path, headers, query, body, scripts)
+collection ──▶ environment (one active at a time; alphabetical or custom order)
                  └── env_var (plaintext or is_secret=true, AES-256-GCM encrypted)
 collection ──▶ runs (append-only, redacted auth headers)
 ```
 
-Folders live in `kapi.folders` (renamed from `kapi.definitions` in migration 20260528125348). Nested subfolders inside a folder live in `kapi.subfolders` (renamed from `kapi.request_folders`) and are not exposed in the UI today.
+Folders live in `kapi.folders` (renamed from `kapi.definitions` in migration 20260528125348). Sections live in `kapi.subfolders` (renamed from `kapi.request_folders`). Requests point to a section through `subfolder_id`; leave it null for an ungrouped request. The UI shows sections as collapsible groups inside each folder. Deleting a section keeps its requests in the folder as ungrouped requests.
 
 Pre-, post-, and test-scripts are plain text columns on the request row — no separate scripts table, no attach/detach step. Execution order per run: pre → HTTP call → post → test. Post scripts are the side-effect slot (extract a response value into an env var); test scripts are the assertion slot. Deleting a request takes its scripts with it. To reuse a script across requests, use `copy_kapi_script` or regenerate via the `generate_kapi_*_script` tools.
 
@@ -44,17 +44,20 @@ For a new API you want to test:
      base_url: "{{host}}"
    )
    ```
-3. **Add requests** for each endpoint, using `{{var}}` placeholders for any path segment that varies across environments (host, account ID, project ID, etc.)
+3. **Add requests** for each endpoint, using `{{var}}` placeholders for any path segment that varies across environments (host, account ID, project ID, etc.). For a service with many endpoints, create sections first, then pass the returned section ID as `subfolder_id` when adding requests. Otherwise leave requests ungrouped.
    ```
+   create_kapi_section(folder_id: "<folder-uuid>", name: "Sessions")
    add_kapi_request(
      folder_id: "<uuid>",
+     subfolder_id: "<section-uuid>",
      name: "Get user",
      method: "GET",
      path: "/v2/users/{{userId}}",
      headers: [{key: "Accept", value: "application/json", enabled: true}]
    )
    ```
-4. **Create an environment + vars**. Always include `host` plus any IDs the requests reference. For multi-env setups (sandbox/staging/prod) clone the env and just swap the values — request paths never need to change.
+   Use `update_kapi_request(id: "<request-uuid>", subfolder_id: "<section-uuid>")` to move an existing request, or `subfolder_id: null` to ungroup it. A section must belong to the request's folder.
+4. **Create an environment + vars**. Always include `host` plus any IDs the requests reference. For multi-env setups (sandbox/staging/prod) clone the env and just swap the values — request paths never need to change. Environments display alphabetically by default. A collection can persist a custom order from the Environments & variables modal; newly created environments appear alphabetically when no override exists, or after explicitly ordered environments when an override is active.
    ```
    create_kapi_environment(collection_id, handle: "sandbox", name: "Sandbox", is_active: true)
    set_kapi_env_var(environment_id, key: "host", value: "https://api.sandbox.example.com")
@@ -121,16 +124,18 @@ Then any other request in the collection uses `{{access_token}}` in a header, pa
 | List / create collections | `list_kapi_collections`, `create_kapi_collection`, `update_kapi_collection`, `delete_kapi_collection` |
 | List folders in a collection | `list_kapi_folders` |
 | Create / modify folders | `create_kapi_folder`, `update_kapi_folder`, `delete_kapi_folder` |
+| Group requests within a folder | `list_kapi_sections`, `create_kapi_section`, `rename_kapi_section`, `delete_kapi_section` |
 | Create / modify requests | `add_kapi_request`, `update_kapi_request`, `delete_kapi_request`, `list_kapi_requests` |
 | Execute | `run_kapi_request`, `run_kapi_ad_hoc` |
 | History | `list_kapi_runs`, `get_kapi_run` |
-| Environments | `list_kapi_environments`, `create_kapi_environment`, `activate_kapi_environment` |
+| Environments | `list_kapi_environments`, `create_kapi_environment`, `activate_kapi_environment` (custom ordering is currently UI/REST only) |
 | Env vars | `set_kapi_env_var`, `list_kapi_env_vars` |
 | Scripts | `copy_kapi_script`, `generate_kapi_jwt_script`, `generate_kapi_client_credentials_script` (scripts live on the request row itself — use `update_kapi_request` with `pre_script_content` / `post_script_content` / `test_script_content` to set arbitrary content) |
 
 ## Important caveats
 
 - **Collection identifiers accept both UUIDs and handles.** Tools like `list_kapi_folders` resolve `collection_id: "stripe"` to the matching collection.
+- **Environment ordering** is alphabetical by default and independent of which environment is active. The UI's Environments & variables modal has up/down controls that persist a custom order per collection and a **Reset alphabetical** action. The equivalent REST call is `PUT /api/kapi/collections/:id/environments/order` with `{ "environment_ids": ["<uuid>", ...] }`; send `{ "environment_ids": null }` to reset. A custom-order array must contain every environment in the collection exactly once. There is no dedicated MCP reorder tool yet.
 - **Path parameters**: use `{{varName}}` placeholders (Postman-compatible). Not `:param`.
 - **Path storage**: if a request's `path` is already absolute (`https://…`), the runner uses it verbatim and skips the base_url join. Normal case: store relative paths and let `base_url` prepend.
 - **Redirects are not followed**. 3xx responses surface with `Location` intact — users testing OAuth / SAML flows want to see every hop.
@@ -149,11 +154,11 @@ Then any other request in the collection uses `{{access_token}}` in a header, pa
   - `getEnv(k)` / `setEnv(k, v)` — function aliases
   - `console.log / info / warn / error / debug` — all alias to `khef.log` with a small `[warn]` / `[error]` prefix where applicable
   - `fetch(url, { method, headers, body })` — host-bridged undici call returning a Response-lite `{ ok, status, headers, text(), json() }`. Useful for OAuth client_credentials prefetches before the main request. No redirect following; 15 s timeout; counts against the 5 s script wall-clock.
-- **UI**: the same resources are editable at `/kapi` (or `/kapi/<collection-handle>` for direct linking) — mention the link after creating things so the user can keep iterating visually. The collection dropdown sits at the top of the sidebar; its gear button opens the Collections modal for create/rename/delete. The Env dropdown beneath it has its own gear button for the Environments & variables modal.
+- **UI**: the same resources are editable at `/kapi` (or `/kapi/<collection-handle>` for direct linking) — mention the link after creating things so the user can keep iterating visually. The collection dropdown sits at the top of the sidebar; its gear button opens the Collections modal for create/rename/delete. The Env dropdown beneath it has its own gear button for the Environments & variables modal, including environment reordering and reset-to-alphabetical controls.
 
 ## Writing Playwright specs against the kapi UI
 
-Three traps cost real debugging time; the existing specs (`apps/ui/tests/kapi-env-refresh.spec.ts`, `kapi-response-tabs.spec.ts`) show the working patterns.
+Three traps cost real debugging time; the existing specs (`apps/ui/tests/kapi-env-refresh.spec.ts`, `kapi-response-tabs.spec.ts`, `kapi-folder-order.spec.ts`, and `kapi-environment-order.spec.ts`) show the working patterns.
 
 - **`networkidle` never settles on `/kapi`.** The app holds a persistent event stream open, so `page.waitForLoadState('networkidle')` burns the full timeout even though the page rendered immediately. Use `domcontentloaded` and then wait on a seeded row.
 - **Locate requests through the tree filter, not by clicking folders.** Only one folder auto-expands, folder headers *toggle*, and expansion state persists in `khef-state` across page loads — so a blind "expand if hidden" click can collapse an already-open folder, and a `count()` check that runs before the tree renders will do exactly that. Fill `[data-testid="kapi--tree-filter"]` with the request name instead; it surfaces matching rows regardless of folder state.
@@ -165,8 +170,8 @@ To exercise a **transport error** (no response, no headers, post/test scripts sk
 
 ## Anti-patterns
 
-- Don't create a new collection per request — group by API or organization (e.g. one collection per service or vendor).
-- Don't create a new folder per request — group by host/API inside the collection.
+- Don't create a new collection per request — group related services or vendors in a collection.
+- Don't create a new folder per request — use a folder for a service and sections for logical endpoint groups within it.
 - Don't put secrets in `headers` verbatim — reference an env var via `{{var}}`.
 - Don't call `query_kapi` (raw SQL) when a dedicated tool exists — it doesn't redact secrets on all columns as aggressively as the REST path.
 - Don't use the UI's "insecure TLS" toggle against anything outside localhost/sandbox hosts.

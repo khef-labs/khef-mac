@@ -336,6 +336,8 @@ interface SessionChunk {
    * session_compactions.event_at with the real time the /compact ran.
    */
   markerTimestamp?: Date;
+  /** Exact marker message, without unrelated turns sharing its chunk. */
+  markerContent?: string;
 }
 
 // ── Parsing ─────────────────────────────────────────────────────────
@@ -1096,6 +1098,31 @@ export async function parseCodexSession(
         continue;
       }
 
+      if (entry.type === 'compacted') {
+        // Newer Codex rollouts record the boundary as a top-level event. The
+        // replacement history commonly ends in an encrypted compaction item,
+        // so the event time is usable even when its summary is not readable.
+        if (accrueUsage) {
+          contextProseChars = 0;
+          contextToolResultChars = 0;
+          contextBaselineTokens = null;
+          contextBaselineAt = null;
+          contextBaselineSharedTokens = null;
+        }
+        const history = entry.payload?.replacement_history;
+        const compaction = Array.isArray(history)
+          ? [...history].reverse().find((item: any) => item?.type === 'compaction')
+          : null;
+        const plaintext = [entry.payload?.message, compaction?.text, compaction?.summary, compaction?.content]
+          .find((value) => typeof value === 'string' && value.trim());
+        const detail = plaintext?.trim()
+          || (compaction?.encrypted_content
+            ? 'Codex stored this compaction summary as encrypted_content; Khef cannot decrypt it.'
+            : 'Codex compacted prior context.');
+        addMessage('assistant', `[Tool: context_compaction] ${detail}`, entry.timestamp);
+        continue;
+      }
+
       // Legacy Codex message format.
       if (entry.type === 'message') {
         const role = entry.role as 'user' | 'assistant';
@@ -1265,36 +1292,38 @@ export function chunkMessages(messages: ParsedMessage[]): SessionChunk[] {
   let currentSize = 0;
   let currentMessageCount = 0;
   let currentMarkerTs: Date | undefined;
+  let currentMarkerContent: string | undefined;
   let chunkIndex = 0;
 
   for (const msg of messages) {
     const formatted = `${msg.role === 'user' ? 'User' : 'Assistant'}: ${msg.content}`;
     const msgSize = formatted.length;
+    const isMarker = CONTINUATION_RE.test(formatted) || CONTEXT_COMPACTION_RE.test(formatted);
 
-    // If adding this message exceeds target and we have content, start new chunk
-    if (currentSize + msgSize > CHUNK_TARGET_SIZE && currentContent.length > 0) {
+    // Each compaction starts its own chunk. Two short compactions can otherwise
+    // land in one chunk, while session_compactions stores only one event there.
+    if ((isMarker || currentSize + msgSize > CHUNK_TARGET_SIZE) && currentContent.length > 0) {
       chunks.push({
         chunkIndex,
         content: currentContent.join('\n\n'),
         messageCount: currentMessageCount,
         markerTimestamp: currentMarkerTs,
+        markerContent: currentMarkerContent,
       });
       chunkIndex++;
       currentContent = [];
       currentSize = 0;
       currentMessageCount = 0;
       currentMarkerTs = undefined;
+      currentMarkerContent = undefined;
     }
 
     // Record the timestamp of the first marker message in this chunk so the
     // compaction row can carry the real time the /compact ran. The formatted
     // string begins with "User: " / "Assistant: ", so the marker (if present)
     // sits at the start of the string and the `^` branch of the regex matches.
-    if (
-      currentMarkerTs === undefined &&
-      msg.timestamp &&
-      (CONTINUATION_RE.test(formatted) || CONTEXT_COMPACTION_RE.test(formatted))
-    ) {
+    if (currentMarkerContent === undefined && isMarker) {
+      currentMarkerContent = formatted;
       currentMarkerTs = msg.timestamp;
     }
 
@@ -1305,7 +1334,8 @@ export function chunkMessages(messages: ParsedMessage[]): SessionChunk[] {
 
   // Don't leave tiny trailing chunks - merge with previous if too small
   if (currentContent.length > 0) {
-    if (currentSize < CHUNK_MIN_SIZE && chunks.length > 0) {
+    if (currentSize < CHUNK_MIN_SIZE && chunks.length > 0
+        && currentMarkerContent === undefined && chunks[chunks.length - 1].markerContent === undefined) {
       const lastChunk = chunks[chunks.length - 1];
       lastChunk.content += '\n\n' + currentContent.join('\n\n');
       lastChunk.messageCount += currentMessageCount;
@@ -1314,12 +1344,14 @@ export function chunkMessages(messages: ParsedMessage[]): SessionChunk[] {
       if (lastChunk.markerTimestamp === undefined && currentMarkerTs !== undefined) {
         lastChunk.markerTimestamp = currentMarkerTs;
       }
+      if (lastChunk.markerContent === undefined) lastChunk.markerContent = currentMarkerContent;
     } else {
       chunks.push({
         chunkIndex,
         content: currentContent.join('\n\n'),
         messageCount: currentMessageCount,
         markerTimestamp: currentMarkerTs,
+        markerContent: currentMarkerContent,
       });
     }
   }
@@ -1480,10 +1512,11 @@ interface DetectedCompaction {
 export function detectCompactions(chunks: SessionChunk[]): DetectedCompaction[] {
   const out: DetectedCompaction[] = [];
   for (const chunk of chunks) {
-    if (CONTINUATION_RE.test(chunk.content)) {
-      out.push({ chunkIndex: chunk.chunkIndex, kind: 'continuation', content: chunk.content, eventAt: chunk.markerTimestamp });
-    } else if (CONTEXT_COMPACTION_RE.test(chunk.content)) {
-      out.push({ chunkIndex: chunk.chunkIndex, kind: 'context_compaction', content: chunk.content, eventAt: chunk.markerTimestamp });
+    const marker = chunk.markerContent ?? chunk.content;
+    if (CONTINUATION_RE.test(marker)) {
+      out.push({ chunkIndex: chunk.chunkIndex, kind: 'continuation', content: marker, eventAt: chunk.markerTimestamp });
+    } else if (CONTEXT_COMPACTION_RE.test(marker)) {
+      out.push({ chunkIndex: chunk.chunkIndex, kind: 'context_compaction', content: marker, eventAt: chunk.markerTimestamp });
     }
   }
   return out;
@@ -1944,11 +1977,29 @@ export async function upsertSession(
       const res = await client.query(
         `INSERT INTO session_compactions (session_id, chunk_index, kind, content, event_at)
         VALUES ($1, $2, $3, $4, $5)
-        ON CONFLICT (session_id, chunk_index) DO NOTHING`,
+        ON CONFLICT (session_id, chunk_index) DO UPDATE SET
+          kind = EXCLUDED.kind,
+          content = EXCLUDED.content,
+          event_at = EXCLUDED.event_at
+        WHERE (session_compactions.kind, session_compactions.content, session_compactions.event_at)
+          IS DISTINCT FROM (EXCLUDED.kind, EXCLUDED.content, EXCLUDED.event_at)`,
         [sessionId, compaction.chunkIndex, compaction.kind, compaction.content, compaction.eventAt ?? null]
       );
       if ((res.rowCount ?? 0) > 0) compactionsChanged = true;
     }
+
+    // A marker can disappear after truncation or parser corrections. Keep the
+    // model account only while the exact event still exists; chunk moves do not
+    // matter because the account is keyed by event_at.
+    await client.query(
+      `DELETE FROM session_compaction_summaries cs
+        WHERE cs.session_id = $1
+          AND NOT EXISTS (
+            SELECT 1 FROM session_compactions sc
+             WHERE sc.session_id = cs.session_id AND sc.event_at = cs.event_at
+          )`,
+      [sessionId]
+    );
 
     await client.query('COMMIT');
 

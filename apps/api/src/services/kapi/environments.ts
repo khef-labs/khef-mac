@@ -34,9 +34,69 @@ export async function listEnvironments(collectionId: string): Promise<KapiEnviro
   return query<KapiEnvironment>(
     `SELECT * FROM kapi.environments
      WHERE collection_id = $1
-     ORDER BY is_active DESC, updated_at DESC`,
+     ORDER BY sort_order ASC NULLS LAST,
+              LOWER(name) ASC,
+              name ASC,
+              handle ASC`,
     [collectionId]
   );
+}
+
+/**
+ * Persist an explicit environment order, or reset the collection to its
+ * default alphabetical order by passing null.
+ */
+export async function reorderEnvironments(
+  collectionId: string,
+  environmentIds: string[] | null
+): Promise<KapiEnvironment[]> {
+  const client = await getClient();
+  try {
+    await client.query('BEGIN');
+
+    if (environmentIds === null) {
+      await client.query(
+        `UPDATE kapi.environments SET sort_order = NULL WHERE collection_id = $1`,
+        [collectionId]
+      );
+    } else {
+      const existing = await client.query<{ id: string }>(
+        `SELECT id FROM kapi.environments WHERE collection_id = $1`,
+        [collectionId]
+      );
+      const existingIds = new Set(existing.rows.map((row) => row.id));
+      const requestedIds = new Set(environmentIds);
+      const isExactSet =
+        environmentIds.length === existingIds.size &&
+        requestedIds.size === environmentIds.length &&
+        environmentIds.every((id) => existingIds.has(id));
+
+      if (!isExactSet) {
+        throw new KapiError(
+          400,
+          'environment_ids must contain every environment in the collection exactly once'
+        );
+      }
+
+      await client.query(
+        `UPDATE kapi.environments AS environment
+         SET sort_order = ordered.position - 1
+         FROM unnest($2::uuid[]) WITH ORDINALITY AS ordered(id, position)
+         WHERE environment.collection_id = $1
+           AND environment.id = ordered.id`,
+        [collectionId, environmentIds]
+      );
+    }
+
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  return listEnvironments(collectionId);
 }
 
 export async function getEnvironmentById(id: string): Promise<KapiEnvironment | null> {

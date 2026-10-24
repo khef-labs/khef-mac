@@ -110,14 +110,26 @@ describe('chunkMessages marker timestamp capture', () => {
     expect(chunks[0].markerTimestamp).toBeUndefined();
   });
 
-  it('records only the first marker timestamp per chunk', () => {
-    // Two markers in one chunk (rare, but possible if both are tiny) — the
-    // earliest (first) one wins.
+    it('preserves both events and timestamps when consecutive compactions are tiny', () => {
+      // Compactions must not merge: storage associates one event with each chunk.
     const chunks = chunkMessages([
       { role: 'user', content: 'This session is being continued (one)', timestamp: ts('2026-05-14T01:00:00.000Z') },
       { role: 'assistant', content: '[Tool: context_compaction] (two)', timestamp: ts('2026-05-14T02:00:00.000Z') },
     ]);
-    expect(chunks).toHaveLength(1);
-    expect(chunks[0].markerTimestamp).toEqual(ts('2026-05-14T01:00:00.000Z'));
+      expect(chunks).toHaveLength(2);
+      expect(detectCompactions(chunks)).toEqual([
+        {
+          chunkIndex: 0,
+          kind: 'continuation',
+          content: 'User: This session is being continued (one)',
+          eventAt: ts('2026-05-14T01:00:00.000Z'),
+        },
+        {
+          chunkIndex: 1,
+          kind: 'context_compaction',
+          content: 'Assistant: [Tool: context_compaction] (two)',
+          eventAt: ts('2026-05-14T02:00:00.000Z'),
+        },
+      ]);
   });
 });

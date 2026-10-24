@@ -22,6 +22,15 @@ const NAV_GROUPS: NavGroup[] = [
     ],
   },
   {
+    label: 'Agent Context',
+    items: [
+      { key: 'agent-glossary', label: 'Glossary' },
+      { key: 'agent-rules', label: 'Rules' },
+      { key: 'agent-knowledge', label: 'Knowledge' },
+      { key: 'agent-context-sync', label: 'Sync Status' },
+    ],
+  },
+  {
     label: 'Pipeline',
     items: [
       { key: 'kdag', label: 'Kdag' },
@@ -56,7 +65,6 @@ const NAV_GROUPS: NavGroup[] = [
     label: 'Other',
     items: [
       { key: 'tts', label: 'Text-to-Speech' },
-      { key: 'agent-rules', label: 'Agent Rules' },
       { key: 'custom-types', label: 'Custom Types' },
     ],
   },

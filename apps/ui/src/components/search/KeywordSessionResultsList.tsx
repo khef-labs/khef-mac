@@ -108,7 +108,8 @@ export function KeywordSessionResultsList({ results, isLoading, hasQuery }: Keyw
                 rank {result.rank.toFixed(2)}
               </span>
               <span class={styles.chunk}>
-                chunk {result.chunk_index + 1}
+                {result.match_count} match{result.match_count !== 1 ? 'es' : ''}
+                {' · '}best in chunk {result.chunk_index + 1}
               </span>
             </div>
             {(result.summary || result.name) && (

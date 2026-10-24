@@ -5,6 +5,7 @@ interface VirtualRowProps {
   index: number
   itemKey: string | number
   onMeasure: (itemKey: string | number, height: number) => void
+  scrollIntoView: boolean
   children: ComponentChildren
 }
 
@@ -17,6 +18,8 @@ export interface VirtualListProps<T> {
   identity: unknown
   /** Stable identity for a row so measurements survive polling and reordering. */
   getItemKey?: (item: T, index: number) => string | number
+  /** Center this item in the scroll viewport when it becomes available. */
+  scrollToKey?: string | number | null
   overscan?: number
   renderItem: (item: T, index: number) => ComponentChildren
 }
@@ -31,7 +34,7 @@ function findScrollParent(el: HTMLElement | null): HTMLElement | null {
   return document.documentElement
 }
 
-function VirtualRow({ index, itemKey, onMeasure, children }: VirtualRowProps) {
+function VirtualRow({ index, itemKey, onMeasure, scrollIntoView, children }: VirtualRowProps) {
   const rowRef = useRef<HTMLDivElement>(null)
 
   useLayoutEffect(() => {
@@ -46,6 +49,10 @@ function VirtualRow({ index, itemKey, onMeasure, children }: VirtualRowProps) {
     return () => observer.disconnect()
   }, [index, itemKey, onMeasure, children])
 
+  useLayoutEffect(() => {
+    if (scrollIntoView) rowRef.current?.scrollIntoView({ block: 'center' })
+  }, [itemKey, scrollIntoView])
+
   return <div ref={rowRef}>{children}</div>
 }
 
@@ -55,6 +62,7 @@ export function VirtualList<T>({
   estimateHeight,
   identity,
   getItemKey,
+  scrollToKey,
   overscan = 6,
   renderItem,
 }: VirtualListProps<T>) {
@@ -122,6 +130,23 @@ export function VirtualList<T>({
     return sizesRef.current.get(getKey(index)) ?? estimateHeight
   }, [estimateHeight, getKey])
 
+  // Move the virtual window to the requested item using measured heights when
+  // available and estimates otherwise. VirtualRow centers it precisely after
+  // the row mounts.
+  useEffect(() => {
+    if (scrollToKey == null) return
+    const targetIndex = items.findIndex((_, index) => getKey(index) === scrollToKey)
+    const scrollParent = scrollParentRef.current
+    if (targetIndex < 0 || !scrollParent) return
+
+    let targetOffset = listOffset
+    for (let index = 0; index < targetIndex; index += 1) targetOffset += getSize(index)
+    scrollParent.scrollTo({
+      top: Math.max(0, targetOffset - scrollParent.clientHeight / 3),
+      behavior: 'auto',
+    })
+  }, [getKey, getSize, items, listOffset, scrollToKey])
+
   const handleMeasure = useCallback((itemKey: string | number, height: number) => {
     if (!height) return
     const prev = sizesRef.current.get(itemKey)
@@ -182,7 +207,13 @@ export function VirtualList<T>({
         const index = windowed.start + visibleIdx
         const itemKey = getKey(index)
         return (
-          <VirtualRow key={itemKey} index={index} itemKey={itemKey} onMeasure={handleMeasure}>
+          <VirtualRow
+            key={itemKey}
+            index={index}
+            itemKey={itemKey}
+            onMeasure={handleMeasure}
+            scrollIntoView={scrollToKey === itemKey}
+          >
             {renderItem(item, index)}
           </VirtualRow>
         )

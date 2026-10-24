@@ -14,6 +14,7 @@ import { query } from '../../db/client';
 import { sweepStuckClaims } from './sweep';
 import { processSchedules, ProcessSchedulesResult } from './schedules';
 import { processTriggers, ProcessTriggersResult } from './triggers';
+import { cleanupJobHistory, CLEANUP_INTERVAL_MS } from './retention';
 
 const log = logger.child({ component: 'task-runner' });
 
@@ -29,6 +30,7 @@ interface RunnerState {
   lastTickResult: ProcessSchedulesResult | null;
   lastTickTriggerResult: ProcessTriggersResult | null;
   stopping: boolean;
+  lastCleanupAt: number;
 }
 
 let state: RunnerState | null = null;
@@ -65,6 +67,7 @@ export function startTaskRunner(opts?: { intervalMs?: number }): TaskRunnerHandl
     lastTickResult: null,
     lastTickTriggerResult: null,
     stopping: false,
+    lastCleanupAt: 0,
   };
   state.timer = setInterval(tick, intervalMs);
   log.info({ intervalMs }, 'Task runner started');
@@ -105,6 +108,15 @@ async function tick(): Promise<void> {
     await sweepStuckClaims(state.intervalMs);
     state.lastTickResult = await processSchedules();
     state.lastTickTriggerResult = await processTriggers();
+    if (Date.now() - state.lastCleanupAt >= CLEANUP_INTERVAL_MS) {
+      state.lastCleanupAt = Date.now();
+      try {
+        const removed = await cleanupJobHistory();
+        log.info(removed, 'Expired Kdag job history cleaned up');
+      } catch (err) {
+        log.error({ err }, 'Kdag history cleanup failed; will retry next hour');
+      }
+    }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     state.lastTickError = message;

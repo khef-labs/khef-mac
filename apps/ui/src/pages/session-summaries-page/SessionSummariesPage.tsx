@@ -21,6 +21,7 @@ import {
 } from '../../lib/api'
 import { renderMarkdown } from '../../lib/markdown'
 import { ConfirmModal, LoadingMessage, useToast } from '../../components/ui'
+import { CompactSummaryButton } from '../../components/session/CompactSummaryButton'
 import { NotFoundPage } from '../NotFoundPage'
 import type { SessionDetail, SessionSummaryResponse, SessionSummary, SessionSummarySnapshot, SessionSummaryTrashItem, SessionCompaction } from '../../types'
 import styles from './SessionSummariesPage.module.css'
@@ -883,6 +884,9 @@ export function SessionSummariesPage({ id }: Props) {
           <span class={clsx(styles.statusDot, isActive && styles.statusDotActive)} />
           {nickname}
         </h1>
+          {session && currentSummary && ['claude-code', 'codex-cli'].includes(session.assistant.handle) && (
+            <CompactSummaryButton sessionId={session.id} snapshotId={currentSummary.id} disabled={jobActive} />
+          )}
       </div>
       <p class={styles.hint}>
         {identity
@@ -958,7 +962,7 @@ export function SessionSummariesPage({ id }: Props) {
       {activeTab === 'compactions' && (
         <section aria-label="Compactions">
           <p class={styles.paneHint}>
-            Context resets in this session — Claude /compact continuations and Codex context-compaction markers.
+            Context resets in this session — Claude /compact continuations and Codex context-compaction markers. Codex's own compaction item is encrypted; when the resumed model saves a readable account, it appears here.
           </p>
           {compactions.length === 0 && !q && (
             <div class={styles.empty}>
@@ -978,6 +982,7 @@ export function SessionSummariesPage({ id }: Props) {
               metaLeft={[
                 sourceLabel(c),
                 compactionDate(c.event_at),
+                c.has_model_summary ? 'Model-written account' : null,
                 `chunk ${c.chunk_index}`,
               ].filter(Boolean).join(' · ')}
               dump

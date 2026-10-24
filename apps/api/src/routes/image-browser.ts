@@ -10,8 +10,11 @@ import {
   getImageMetadata,
   listImages,
   streamImage,
+  streamThumbnail,
   validatePath,
   isImageFile,
+  listImageFolders,
+  shrinkImage,
 } from '../services/image-browser';
 
 interface MemoryTypeRow { id: string }
@@ -50,6 +53,18 @@ const imageBrowserRoutes: FastifyPluginAsync = async (fastify) => {
     }
   });
 
+  fastify.get<{ Querystring: { path: string } }>('/folders', async (request, reply) => {
+    try { return await listImageFolders(request.query.path); }
+    catch (err) { return sendImageError(reply, err); }
+  });
+
+  fastify.post<{ Body: { path: string; mode: 'optimize' | '1600' | '1200'; disposition: 'copy' | 'replace' } }>('/shrink', async (request, reply) => {
+    try {
+      const { path: source, mode, disposition } = request.body || {} as any;
+      return await shrinkImage(source, mode, disposition);
+    } catch (err) { return sendImageError(reply, err); }
+  });
+
   // GET /metadata?path=
   fastify.get<{ Querystring: { path: string } }>('/metadata', async (request, reply) => {
     try {
@@ -60,10 +75,12 @@ const imageBrowserRoutes: FastifyPluginAsync = async (fastify) => {
     }
   });
 
-  // GET /file?path= — binary stream (converts HEIC -> JPEG)
-  fastify.get<{ Querystring: { path: string } }>('/file', async (request, reply) => {
+  // GET /file?path=&thumb=1 — binary stream (converts HEIC -> JPEG)
+  fastify.get<{ Querystring: { path: string; thumb?: string } }>('/file', async (request, reply) => {
     try {
-      const result = await streamImage(request.query.path);
+      const result = request.query.thumb === '1'
+        ? await streamThumbnail(request.query.path)
+        : await streamImage(request.query.path);
       reply.header('Content-Type', result.mime);
       reply.header('Cache-Control', 'private, max-age=300');
       reply.header('Content-Length', String(result.bytes.length));

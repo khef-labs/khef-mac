@@ -11,6 +11,7 @@ import {
   Copy,
   Download,
   FileText,
+  FolderPlus,
   Lock,
   MessageSquareText,
   Search,
@@ -26,17 +27,24 @@ import {
   createKapiFolder,
   createKapiEnvironment,
   createKapiRequest,
+  createKapiSection,
   deleteKapiCollection,
   deleteKapiFolder,
   deleteKapiEnvVar,
   deleteKapiEnvironment,
   deleteKapiRequest,
+  deleteKapiSection,
   listKapiCollections,
   listKapiFolders,
+  sortKapiFolders,
   listKapiEnvVars,
   listKapiEnvironments,
+  reorderKapiEnvironments,
+  sortKapiEnvironments,
   listKapiRequests,
+  listKapiSections,
   renameKapiEnvVar,
+  renameKapiSection,
   runKapiRequest,
   updateKapiCollection,
   updateKapiFolder,
@@ -51,6 +59,7 @@ import type {
   KapiHttpMethod,
   KapiKeyValue,
   KapiRequest,
+  KapiSection,
   KapiRun,
 } from '../types/kapi'
 import { CodeEditor } from '../components/editor/CodeEditor'
@@ -59,10 +68,10 @@ import { loadStore, saveStore } from '../lib/store'
 import styles from './KapiPage.module.css'
 
 const METHODS: KapiHttpMethod[] = [
-  'GET',
   'POST',
   'PUT',
   'PATCH',
+  'GET',
   'DELETE',
   'HEAD',
   'OPTIONS',
@@ -129,14 +138,15 @@ function tryFormatJson(text: string | null): string {
 }
 
 interface CreateModalState {
-  kind: 'folder' | 'request'
+  kind: 'folder' | 'section' | 'request'
   folderId?: string
+  sectionId?: string
   /** When set, modal is in edit mode. The id targets the existing row. */
   editing?: { id: string; initial: Record<string, string> }
 }
 
 interface ContextMenuState {
-  kind: 'folder' | 'request'
+  kind: 'folder' | 'section' | 'request'
   id: string
   x: number
   y: number
@@ -154,7 +164,15 @@ export function KapiPage({ initialCollectionHandle }: Props) {
   // Folders / requests
   const [folders, setFolders] = useState<KapiFolder[]>([])
   const [requestsByDef, setRequestsByDef] = useState<Record<string, KapiRequest[]>>({})
+  const [sectionsByFolder, setSectionsByFolder] = useState<Record<string, KapiSection[]>>({})
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
+  const [expandedSections, setExpandedSections] = useState<Record<string, boolean>>({})
+  const [moveRequest, setMoveRequest] = useState<KapiRequest | null>(null)
+  const draggedRequest = useRef<KapiRequest | null>(null)
+  const requestOrderSaving = useRef(false)
+  const [dropTargetId, setDropTargetId] = useState<string | null>(null)
+  const [moveSectionId, setMoveSectionId] = useState('')
+  const [moveError, setMoveError] = useState<string | null>(null)
   const [activeRequest, setActiveRequest] = useState<KapiRequest | null>(null)
   const [activeFolder, setActiveFolder] = useState<KapiFolder | null>(null)
   const [treeFilter, setTreeFilter] = useState('')
@@ -259,7 +277,9 @@ export function KapiPage({ initialCollectionHandle }: Props) {
   useEffect(() => {
     setFolders([])
     setRequestsByDef({})
+    setSectionsByFolder({})
     setExpanded({})
+    setExpandedSections({})
     setActiveRequest(null)
     setActiveFolder(null)
     setEnvironments([])
@@ -366,6 +386,17 @@ export function KapiPage({ initialCollectionHandle }: Props) {
         .catch((err) => setLoadError(err.message))
     })
   }, [expanded, requestsByDef])
+
+  useEffect(() => {
+    const pending = Object.keys(expanded).filter(
+      (folderId) => expanded[folderId] && !sectionsByFolder[folderId]
+    )
+    pending.forEach((folderId) => {
+      listKapiSections(folderId)
+        .then((sections) => setSectionsByFolder((current) => ({ ...current, [folderId]: sections })))
+        .catch((err) => setLoadError(err.message))
+    })
+  }, [expanded, sectionsByFolder])
 
   // When active request changes, seed the draft
   useEffect(() => {
@@ -495,7 +526,7 @@ export function KapiPage({ initialCollectionHandle }: Props) {
           base_url: input.base_url || null,
         })
         setFolders((prev) =>
-          prev.map((d) => (d.id === editingId ? updated : d))
+          sortKapiFolders(prev.map((d) => (d.id === editingId ? updated : d)))
         )
       } else {
         const def = await createKapiFolder(activeCollection.id, {
@@ -503,8 +534,23 @@ export function KapiPage({ initialCollectionHandle }: Props) {
           name: input.name,
           base_url: input.base_url || null,
         })
-        setFolders((prev) => [def, ...prev])
+        setFolders((prev) => sortKapiFolders([...prev, def]))
         setExpanded((m) => ({ ...m, [def.id]: true }))
+      }
+    } else if (createModal.kind === 'section' && createModal.folderId) {
+      if (editingId) {
+        const updated = await renameKapiSection(editingId, input.name)
+        setSectionsByFolder((current) => ({
+          ...current,
+          [updated.folder_id]: (current[updated.folder_id] ?? []).map((section) => section.id === updated.id ? updated : section),
+        }))
+      } else {
+        const section = await createKapiSection(createModal.folderId, input.name)
+        setSectionsByFolder((current) => ({
+          ...current,
+          [section.folder_id]: [...(current[section.folder_id] ?? []), section],
+        }))
+        setExpandedSections((current) => ({ ...current, [section.id]: true }))
       }
     } else if (createModal.kind === 'request') {
       if (editingId) {
@@ -525,6 +571,7 @@ export function KapiPage({ initialCollectionHandle }: Props) {
           name: input.name,
           method: (input.method as KapiHttpMethod) || 'GET',
           path: input.path || '',
+          subfolder_id: createModal.sectionId ?? null,
         })
         setRequestsByDef((m) => ({
           ...m,
@@ -534,6 +581,18 @@ export function KapiPage({ initialCollectionHandle }: Props) {
       }
     }
     setCreateModal(null)
+  }
+
+  const onMoveRequest = async () => {
+    if (!moveRequest) return
+    const updated = await updateKapiRequest(moveRequest.id, { subfolder_id: moveSectionId || null })
+    setRequestsByDef((current) => ({
+      ...current,
+      [updated.folder_id]: (current[updated.folder_id] ?? []).map((request) => request.id === updated.id ? updated : request),
+    }))
+    if (activeRequest?.id === updated.id) setActiveRequest(updated)
+    if (moveSectionId) setExpandedSections((current) => ({ ...current, [moveSectionId]: true }))
+    setMoveRequest(null)
   }
 
   const onDelete = async (menu: ContextMenuState) => {
@@ -553,10 +612,29 @@ export function KapiPage({ initialCollectionHandle }: Props) {
         delete next[menu.id]
         return next
       })
+      setSectionsByFolder((current) => {
+        const next = { ...current }
+        delete next[menu.id]
+        return next
+      })
       if (activeRequest?.folder_id === menu.id) {
         setActiveRequest(null)
         setActiveFolder(null)
       }
+    } else if (menu.kind === 'section') {
+      const section = Object.values(sectionsByFolder).flat().find((item) => item.id === menu.id)
+      if (!section) return
+      if (!window.confirm(`Delete section "${section.name}"? Its requests will remain in the folder, ungrouped.`)) return
+      await deleteKapiSection(section.id)
+      setSectionsByFolder((current) => ({
+        ...current,
+        [section.folder_id]: (current[section.folder_id] ?? []).filter((item) => item.id !== section.id),
+      }))
+      setRequestsByDef((current) => ({
+        ...current,
+        [section.folder_id]: (current[section.folder_id] ?? []).map((request) => request.subfolder_id === section.id ? { ...request, subfolder_id: null } : request),
+      }))
+      if (activeRequest?.subfolder_id === section.id) setActiveRequest({ ...activeRequest, subfolder_id: null })
     } else {
       const req = Object.values(requestsByDef)
         .flat()
@@ -589,6 +667,10 @@ export function KapiPage({ initialCollectionHandle }: Props) {
           },
         },
       })
+    } else if (menu.kind === 'section') {
+      const section = Object.values(sectionsByFolder).flat().find((item) => item.id === menu.id)
+      if (!section) return
+      setCreateModal({ kind: 'section', folderId: section.folder_id, editing: { id: section.id, initial: { name: section.name } } })
     } else {
       const req = Object.values(requestsByDef)
         .flat()
@@ -711,10 +793,18 @@ export function KapiPage({ initialCollectionHandle }: Props) {
         input.copyFromActive && activeEnv ? activeEnv.id : undefined,
     })
     setEnvironments((prev) =>
-      input.activate
-        ? [env, ...prev.map((e) => ({ ...e, is_active: false }))]
-        : [env, ...prev]
+      sortKapiEnvironments(
+        input.activate
+          ? [env, ...prev.map((e) => ({ ...e, is_active: false }))]
+          : [env, ...prev]
+      )
     )
+  }
+
+  const onReorderEnvs = async (environmentIds: string[] | null) => {
+    if (!activeCollection) return
+    const ordered = await reorderKapiEnvironments(activeCollection.id, environmentIds)
+    setEnvironments(ordered)
   }
 
   const onDeleteEnv = async (id: string) => {
@@ -895,14 +985,23 @@ export function KapiPage({ initialCollectionHandle }: Props) {
     : folders.filter((def) => {
         if (defMatches(def)) return true
         const reqs = requestsByDef[def.id] ?? []
-        return reqs.some(reqMatches)
+        return reqs.some(reqMatches) || (sectionsByFolder[def.id] ?? []).some((section) => section.name.toLowerCase().includes(lowerFilter))
       })
   const requestsFor = (defId: string): KapiRequest[] => {
     const reqs = requestsByDef[defId] ?? []
     if (!lowerFilter) return reqs
     const def = folders.find((d) => d.id === defId)
     if (def && defMatches(def)) return reqs
-    return reqs.filter(reqMatches)
+    const matchingSections = new Set((sectionsByFolder[defId] ?? [])
+      .filter((section) => section.name.toLowerCase().includes(lowerFilter))
+      .map((section) => section.id))
+    return reqs.filter((request) => reqMatches(request) || !!request.subfolder_id && matchingSections.has(request.subfolder_id))
+  }
+  const sectionsFor = (folderId: string): KapiSection[] => {
+    const sections = sectionsByFolder[folderId] ?? []
+    if (!lowerFilter || folders.some((folder) => folder.id === folderId && defMatches(folder))) return sections
+    const visibleRequests = requestsFor(folderId)
+    return sections.filter((section) => section.name.toLowerCase().includes(lowerFilter) || visibleRequests.some((request) => request.subfolder_id === section.id))
   }
   const isExpanded = (defId: string) =>
     lowerFilter ? true : !!expanded[defId]
@@ -917,6 +1016,16 @@ export function KapiPage({ initialCollectionHandle }: Props) {
     missing.forEach((def) => {
       listKapiRequests(def.id)
         .then((reqs) => setRequestsByDef((m) => ({ ...m, [def.id]: reqs })))
+        .catch((err) => setLoadError(err.message))
+    })
+  }, [lowerFilter, folders])
+
+  useEffect(() => {
+    if (!lowerFilter) return
+    const missing = folders.filter((folder) => !sectionsByFolder[folder.id])
+    missing.forEach((folder) => {
+      listKapiSections(folder.id)
+        .then((sections) => setSectionsByFolder((current) => ({ ...current, [folder.id]: sections })))
         .catch((err) => setLoadError(err.message))
     })
   }, [lowerFilter, folders])
@@ -1152,6 +1261,102 @@ export function KapiPage({ initialCollectionHandle }: Props) {
 
   const responseActionsDisabled = !run || !responseBody
 
+  const canDropRequest = (target: KapiRequest) => {
+    const source = draggedRequest.current
+    return !!source && !requestOrderSaving.current && source.id !== target.id &&
+      source.folder_id === target.folder_id && source.subfolder_id === target.subfolder_id &&
+      source.method === target.method
+  }
+
+  const reorderRequest = async (target: KapiRequest) => {
+    if (!canDropRequest(target)) return
+    const source = draggedRequest.current!
+    draggedRequest.current = null
+    setDropTargetId(null)
+    const siblings = (requestsByDef[target.folder_id] ?? []).filter((request) =>
+      request.subfolder_id === target.subfolder_id && request.method === target.method)
+    const sourceIndex = siblings.findIndex((request) => request.id === source.id)
+    const targetIndex = siblings.findIndex((request) => request.id === target.id)
+    if (sourceIndex < 0 || targetIndex < 0) return
+    siblings.splice(sourceIndex, 1)
+    siblings.splice(targetIndex, 0, source)
+    const positions = new Map(siblings.map((request, index) => [request.id, index]))
+    requestOrderSaving.current = true
+    setLoadError(null)
+    try {
+      const results = await Promise.allSettled(siblings.map((request, order_index) =>
+        updateKapiRequest(request.id, { order_index })))
+      const failed = results.find((result) => result.status === 'rejected')
+      if (failed?.status === 'rejected') throw failed.reason
+      setRequestsByDef((current) => ({
+        ...current,
+        [target.folder_id]: current[target.folder_id].map((request) =>
+          positions.has(request.id) ? { ...request, order_index: positions.get(request.id)! } : request
+        ).sort((a, b) => a.order_index - b.order_index),
+      }))
+    } catch (error) {
+      setLoadError(`Could not save request order: ${error instanceof Error ? error.message : String(error)}`)
+      // A failed batch may have saved some positions. Refresh the stored order.
+      try {
+        const requests = await listKapiRequests(target.folder_id)
+        setRequestsByDef((current) => ({ ...current, [target.folder_id]: requests }))
+      } catch { /* Keep the save error visible. */ }
+    } finally {
+      requestOrderSaving.current = false
+    }
+  }
+
+  const renderRequestRow = (req: KapiRequest) => (
+    <div
+      key={req.id}
+      class={`${styles.req} ${activeRequest?.id === req.id ? styles.active : ''} ${dropTargetId === req.id ? styles.requestDropTarget : ''}`}
+      data-testid="kapi--request"
+      draggable
+      onDragStart={(event) => {
+        if (requestOrderSaving.current) { event.preventDefault(); return }
+        draggedRequest.current = req
+        event.dataTransfer!.effectAllowed = 'move'
+        event.dataTransfer!.setData('text/plain', req.id)
+      }}
+      onDragOver={(event) => {
+        if (!canDropRequest(req)) return
+        event.preventDefault()
+        event.dataTransfer!.dropEffect = 'move'
+        setDropTargetId(req.id)
+      }}
+      onDragLeave={() => setDropTargetId((current) => current === req.id ? null : current)}
+      onDrop={(event) => {
+        event.preventDefault()
+        void reorderRequest(req)
+      }}
+      onDragEnd={() => { draggedRequest.current = null; setDropTargetId(null) }}
+      onClick={() => onSelectRequest(req)}
+      onContextMenu={(event) => {
+        event.preventDefault()
+        setContextMenu({ kind: 'request', id: req.id, x: event.clientX, y: event.clientY })
+      }}
+    >
+      <span>{req.name}</span>
+    </div>
+  )
+
+  const renderMethodGroups = (requests: KapiRequest[], level: 'section' | 'folder') => {
+    if (requests.length === 0) return null
+    return <div class={level === 'section' ? styles.sectionRequests : styles.folderRequests} data-testid={`kapi--${level}-method-groups`}>
+      {METHODS.map((method) => {
+        const methodRequests = requests.filter((request) => request.method === method)
+        if (methodRequests.length === 0) return null
+        return <div key={method} class={styles.methodGroup} data-testid={`kapi--method-group-${method}`}>
+          <div class={styles.methodGroupHeader}>
+            <span class={`${styles.method} ${styles[method]}`}>{method}</span>
+            <span class={styles.methodGroupCount}>{methodRequests.length}</span>
+          </div>
+          {methodRequests.map((request) => renderRequestRow(request))}
+        </div>
+      })}
+    </div>
+  }
+
   return (
     <div class={styles.app}>
       <aside class={styles.sidebar} style={`width: ${sidebarWidth}px`}>
@@ -1310,7 +1515,19 @@ export function KapiPage({ initialCollectionHandle }: Props) {
                       <ChevronRight size={14} />
                     )}
                   </span>
-                  <span style="flex: 1">{def.name}</span>
+                  <span style="flex: 1" data-testid="kapi--folder-name">{def.name}</span>
+                  <button
+                    class={styles.iconBtn}
+                    title="New section"
+                    aria-label={`New section in ${def.name}`}
+                    onClick={(event) => {
+                      event.stopPropagation()
+                      setCreateModal({ kind: 'section', folderId: def.id })
+                      setExpanded((current) => ({ ...current, [def.id]: true }))
+                    }}
+                  >
+                    <FolderPlus size={14} />
+                  </button>
                   <button
                     class={styles.iconBtn}
                     title="New request"
@@ -1323,30 +1540,41 @@ export function KapiPage({ initialCollectionHandle }: Props) {
                     +
                   </button>
                 </div>
-                {isExpanded(def.id) &&
-                  requestsFor(def.id).map((req) => (
-                    <div
-                      key={req.id}
-                      class={`${styles.req} ${
-                        activeRequest?.id === req.id ? styles.active : ''
-                      }`}
-                      onClick={() => onSelectRequest(req)}
-                      onContextMenu={(e) => {
-                        e.preventDefault()
-                        setContextMenu({
-                          kind: 'request',
-                          id: req.id,
-                          x: e.clientX,
-                          y: e.clientY,
-                        })
-                      }}
-                    >
-                      <span class={`${styles.method} ${styles[req.method]}`}>
-                        {req.method}
-                      </span>
-                      <span>{req.name}</span>
+                {isExpanded(def.id) && <>
+                  {sectionsFor(def.id).map((section) => {
+                    const visibleRequests = requestsFor(def.id).filter((request) => request.subfolder_id === section.id)
+                    const sectionExpanded = !!lowerFilter || expandedSections[section.id] !== false
+                    return <div key={section.id} class={styles.sectionGroup}>
+                      <div
+                        class={styles.sectionHeader}
+                        data-testid="kapi--section"
+                        onClick={() => setExpandedSections((current) => ({ ...current, [section.id]: !sectionExpanded }))}
+                        onContextMenu={(event) => {
+                          event.preventDefault()
+                          setContextMenu({ kind: 'section', id: section.id, x: event.clientX, y: event.clientY })
+                        }}
+                      >
+                        <span class={styles.caret}>{sectionExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}</span>
+                        <span class={styles.sectionName}>{section.name}</span>
+                        <span class={styles.sectionCount}>{visibleRequests.length}</span>
+                        <button
+                          class={styles.iconBtn}
+                          title={`New request in ${section.name}`}
+                          onClick={(event) => {
+                            event.stopPropagation()
+                            setCreateModal({ kind: 'request', folderId: def.id, sectionId: section.id })
+                            setExpandedSections((current) => ({ ...current, [section.id]: true }))
+                          }}
+                        >+</button>
+                      </div>
+                      {sectionExpanded && renderMethodGroups(visibleRequests, 'section')}
                     </div>
-                  ))}
+                  })}
+                  {renderMethodGroups(
+                    requestsFor(def.id).filter((request) => !request.subfolder_id || !(sectionsByFolder[def.id] ?? []).some((section) => section.id === request.subfolder_id)),
+                    'folder',
+                  )}
+                </>}
               </div>
             ))
           )}
@@ -1372,6 +1600,10 @@ export function KapiPage({ initialCollectionHandle }: Props) {
             <div class={styles.breadcrumb}>
               <span>{activeFolder?.name}</span>
               <span>/</span>
+              {activeRequest.subfolder_id && (sectionsByFolder[activeRequest.folder_id] ?? []).some((section) => section.id === activeRequest.subfolder_id) && <>
+                <span>{(sectionsByFolder[activeRequest.folder_id] ?? []).find((section) => section.id === activeRequest.subfolder_id)?.name}</span>
+                <span>/</span>
+              </>}
               <b>{activeRequest.name}</b>
             </div>
 
@@ -1968,6 +2200,35 @@ export function KapiPage({ initialCollectionHandle }: Props) {
         />
       )}
 
+      {moveRequest && (
+        <div class={styles.modalBackdrop} onClick={() => setMoveRequest(null)}>
+          <form
+            class={styles.modal}
+            onClick={(event) => event.stopPropagation()}
+            onSubmit={async (event) => {
+              event.preventDefault()
+              try { await onMoveRequest() }
+              catch (error) { setMoveError(error instanceof Error ? error.message : String(error)) }
+            }}
+          >
+            <h3>Move request to section</h3>
+            <p>{moveRequest.name}</p>
+            <div class={styles.field}>
+              <label for="kapi-move-section">Section</label>
+              <select id="kapi-move-section" value={moveSectionId} onChange={(event) => setMoveSectionId(event.currentTarget.value)}>
+                <option value="">Ungrouped</option>
+                {(sectionsByFolder[moveRequest.folder_id] ?? []).map((section) => <option key={section.id} value={section.id}>{section.name}</option>)}
+              </select>
+            </div>
+            {moveError && <div class={styles.modalError}>{moveError}</div>}
+            <div class={styles.modalActions}>
+              <button type="button" onClick={() => setMoveRequest(null)}>Cancel</button>
+              <button type="submit">Move request</button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {envModalOpen && (
         <EnvModal
           environments={environments}
@@ -1977,6 +2238,7 @@ export function KapiPage({ initialCollectionHandle }: Props) {
           onSelectEnv={onSelectEnv}
           onCreateEnv={onCreateEnv}
           onDeleteEnv={onDeleteEnv}
+          onReorderEnvs={onReorderEnvs}
           onUpsertVar={onUpsertVar}
           onDeleteVar={onDeleteVar}
           onRenameVar={onRenameVar}
@@ -2011,8 +2273,20 @@ export function KapiPage({ initialCollectionHandle }: Props) {
               onEdit(menu)
             }}
           >
-            Edit
+            {contextMenu.kind === 'section' ? 'Rename' : 'Edit'}
           </button>
+          {contextMenu.kind === 'request' && <button
+            class={styles.contextItem}
+            onClick={() => {
+              const request = Object.values(requestsByDef).flat().find((item) => item.id === contextMenu.id)
+              setContextMenu(null)
+              if (request) {
+                setMoveError(null)
+                setMoveSectionId(request.subfolder_id ?? '')
+                setMoveRequest(request)
+              }
+            }}
+          >Move to section…</button>}
           <button
             class={`${styles.contextItem} ${styles.contextItemDanger}`}
             onClick={async () => {
@@ -2309,6 +2583,8 @@ function CreateModal({ state, onCancel, onSubmit }: CreateModalProps) {
           { key: 'name', label: 'Name', required: true },
           { key: 'base_url', label: 'Base URL (optional)' },
         ]
+      : state.kind === 'section'
+      ? [{ key: 'name', label: 'Section name', required: true, placeholder: 'e.g. Sessions' }]
       : [
           { key: 'name', label: 'Name', required: true },
           {
@@ -2368,12 +2644,8 @@ function CreateModal({ state, onCancel, onSubmit }: CreateModalProps) {
       >
         <h3>
           {isEditing
-            ? state.kind === 'folder'
-              ? 'Edit folder'
-              : 'Edit request'
-            : state.kind === 'folder'
-            ? 'New folder'
-            : 'New request'}
+            ? state.kind === 'folder' ? 'Edit folder' : state.kind === 'section' ? 'Rename section' : 'Edit request'
+            : state.kind === 'folder' ? 'New folder' : state.kind === 'section' ? 'New section' : 'New request'}
         </h3>
         {fields.map((f, idx) => (
           <div class={styles.field} key={f.key}>
@@ -2653,6 +2925,7 @@ interface EnvModalProps {
     copyFromActive: boolean
   }) => Promise<void>
   onDeleteEnv: (id: string) => Promise<void>
+  onReorderEnvs: (environmentIds: string[] | null) => Promise<void>
   onUpsertVar: (input: {
     key: string
     value: string
@@ -2670,6 +2943,7 @@ function EnvModal({
   onSelectEnv,
   onCreateEnv,
   onDeleteEnv,
+  onReorderEnvs,
   onUpsertVar,
   onDeleteVar,
   onRenameVar,
@@ -2677,6 +2951,28 @@ function EnvModal({
   const [newEnv, setNewEnv] = useState({ handle: '', name: '' })
   const [newEnvError, setNewEnvError] = useState<string | null>(null)
   const [copyFromActive, setCopyFromActive] = useState(true)
+
+  const reorderEnvironment = async (index: number, direction: -1 | 1) => {
+    const destination = index + direction
+    if (destination < 0 || destination >= environments.length) return
+    setNewEnvError(null)
+    const ids = environments.map((environment) => environment.id)
+    ;[ids[index], ids[destination]] = [ids[destination], ids[index]]
+    try {
+      await onReorderEnvs(ids)
+    } catch (err: unknown) {
+      setNewEnvError(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const resetEnvironmentOrder = async () => {
+    setNewEnvError(null)
+    try {
+      await onReorderEnvs(null)
+    } catch (err: unknown) {
+      setNewEnvError(err instanceof Error ? err.message : String(err))
+    }
+  }
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
@@ -2727,12 +3023,22 @@ function EnvModal({
         <div class={styles.envModalSection}>
           <div class={styles.envModalSectionHeader}>
             <span>Environments ({environments.length})</span>
+            {environments.some((environment) => environment.sort_order !== null) && (
+              <button
+                type="button"
+                class={styles.envOrderReset}
+                onClick={resetEnvironmentOrder}
+                data-testid="kapi--env-order-reset"
+              >
+                Reset alphabetical
+              </button>
+            )}
           </div>
           {environments.length === 0 ? (
             <div class={styles.varEmpty}>No environments yet.</div>
           ) : (
             <div class={styles.envList}>
-              {environments.map((env) => (
+              {environments.map((env, index) => (
                 <div
                   key={env.id}
                   class={`${styles.envListItem} ${
@@ -2752,11 +3058,42 @@ function EnvModal({
                   title={env.is_active ? 'Active environment' : 'Click to activate'}
                   style={env.is_active ? '' : 'cursor: pointer'}
                 >
-                  <span class={styles.envListItemName}>{env.name}</span>
+                  <span
+                    class={styles.envListItemName}
+                    data-testid="kapi--environment-name"
+                  >
+                    {env.name}
+                  </span>
                   <span class={styles.envListItemHandle}>{env.handle}</span>
                   {env.is_active && (
                     <span class={styles.envListItemBadge}>Active</span>
                   )}
+                  <span class={styles.envOrderControls}>
+                    <button
+                      type="button"
+                      class={styles.envOrderButton}
+                      aria-label={`Move ${env.name} up`}
+                      disabled={index === 0}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        void reorderEnvironment(index, -1)
+                      }}
+                    >
+                      <ChevronUp size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      class={styles.envOrderButton}
+                      aria-label={`Move ${env.name} down`}
+                      disabled={index === environments.length - 1}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        void reorderEnvironment(index, 1)
+                      }}
+                    >
+                      <ChevronDown size={13} />
+                    </button>
+                  </span>
                   <button
                     class={styles.varDeleteBtn}
                     title="Delete environment"

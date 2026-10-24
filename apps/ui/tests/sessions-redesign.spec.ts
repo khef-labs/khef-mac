@@ -5,6 +5,34 @@ import { expectNoVisibleErrors, resolveApiBase } from './utils/test-helpers'
 // settles — wait on concrete selectors instead of load state.
 
 test.describe('Sessions list redesign', () => {
+  for (const assistant of ['claude-code', 'codex-cli']) {
+    test(`sorts active sessions by context descending for ${assistant}`, async ({ page }) => {
+      const sessions = [
+        { id: 'low', nickname: 'low', transcript: { context_window_tokens: 100_000 } },
+        { id: 'unknown', nickname: 'unknown', transcript: null },
+        { id: 'high', nickname: 'high', transcript: { context_window_tokens: 900_000 } },
+        { id: 'middle', nickname: 'middle', transcript: { context_window_tokens: 500_000 } },
+        { id: 'agent-hidden', nickname: 'agent-hidden', transcript: { context_window_tokens: 950_000 } },
+      ]
+      await page.route('**/api/sse*', route => route.abort())
+      await page.route('**/api/sessions/counts', route => route.fulfill({ json: {
+        counts: [{ assistant_handle: assistant, assistant_name: assistant, total: 5, active: 5 }],
+      } }))
+      await page.route('**/api/active-sessions*', route => route.fulfill({ json: { sessions } }))
+      await page.route(/\/api\/sessions\?/, route => route.fulfill({ json: {
+        sessions: [], pagination: { total: 0, limit: 100, offset: 0 },
+      } }))
+      await page.goto(`/sessions?assistant=${assistant}`)
+      const rows = page.locator('[data-testid="sessions-section--active"] [data-testid^="active-session--"]')
+      await expect(rows).toHaveCount(4)
+      expect(await rows.evaluateAll(elements => elements.map(element => element.getAttribute('data-testid'))))
+        .toEqual(['active-session--high', 'active-session--middle', 'active-session--low', 'active-session--unknown'])
+      await page.getByTestId('sessions-section--hide-agents-filter').click()
+      await expect(rows).toHaveCount(5)
+      await expect(rows.first()).toHaveAttribute('data-testid', 'active-session--agent-hidden')
+    })
+  }
+
   test('collects active sessions and hides background agents and unnamed sessions by default', async ({ page, request }) => {
     const apiBase = await resolveApiBase(request)
     const [activeRes, sessionsRes] = await Promise.all([

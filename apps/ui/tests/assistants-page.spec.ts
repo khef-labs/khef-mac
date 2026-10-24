@@ -209,6 +209,135 @@ test.describe('Assistant Detail Page', () => {
   })
 })
 
+test.describe('Codex Assistant Detail Page', () => {
+  test('should surface Codex skills in the sidebar', async ({ page }) => {
+    await page.route('**/api/assistants/codex-cli', (route) =>
+      route.fulfill({ json: { assistant: { handle: 'codex-cli', name: 'Codex CLI' } } })
+    )
+    await page.route('**/api/assistants/codex-cli/commands**', (route) =>
+      route.fulfill({
+        json: {
+          commands: [
+            {
+              assistant_handle: 'codex-cli',
+              type: 'skill',
+              scope: 'user',
+              name: 'get-session-summary',
+              description: 'Load an archived session summary.',
+              file_path: '/Users/test/.codex/skills/get-session-summary/SKILL.md',
+              hash: 'test-hash',
+            },
+          ],
+        },
+      })
+    )
+
+    await page.goto('/assistants/codex-cli/configs')
+
+    const skillsLink = page.getByRole('link', { name: 'Skills', exact: true })
+    await expect(skillsLink).toBeVisible()
+
+    await skillsLink.click()
+    await expect(page).toHaveURL(/\/assistants\/codex-cli\/skills$/)
+    await expect(page.getByPlaceholder('Filter skills...')).toBeVisible()
+    await expect(page.getByText('get-session-summary', { exact: true })).toBeVisible()
+
+    await expectNoVisibleErrors(page)
+  })
+
+  test('should not show Output Styles for Codex', async ({ page }) => {
+    await page.route('**/api/assistants/codex-cli', (route) =>
+      route.fulfill({ json: { assistant: { handle: 'codex-cli', name: 'Codex CLI' } } })
+    )
+
+    await page.goto('/assistants/codex-cli/configs')
+    await expect(page.getByRole('link', { name: 'Skills', exact: true })).toBeVisible()
+    await expect(page.getByRole('link', { name: 'Output Styles', exact: true })).toHaveCount(0)
+  })
+})
+
+// API responses are mocked so these tests never write to the real
+// ~/.claude/output-styles/ through the dev API.
+test.describe('Output Styles', () => {
+  const style = {
+    assistant_handle: 'claude-code',
+    type: 'output-style',
+    scope: 'user',
+    name: 'ui-test-style',
+    description: 'Mocked output style for UI tests',
+    content: '# Test style\n\nWrite plainly.',
+    file_path: '/Users/test/.claude/output-styles/ui-test-style.md',
+    hash: 'test-hash',
+  }
+
+  test.beforeEach(async ({ page }) => {
+    await page.route('**/api/assistants/claude-code/commands**', (route) => {
+      const url = new URL(route.request().url())
+      if (url.pathname.endsWith(`/commands/${style.name}`)) {
+        return route.fulfill({ json: { command: style } })
+      }
+      return route.fulfill({ json: { commands: [style] } })
+    })
+  })
+
+  test('should list output styles in their sidebar section', async ({ page }) => {
+    await page.goto('/assistants/claude-code/configs')
+
+    const link = page.getByRole('link', { name: 'Output Styles', exact: true })
+    await expect(link).toBeVisible()
+    await link.click()
+
+    await expect(page).toHaveURL(/\/assistants\/claude-code\/output-styles$/)
+    await expect(page.getByPlaceholder('Filter output styles...')).toBeVisible()
+    await expect(page.locator(`[data-testid="output-style-card--${style.name}"]`)).toBeVisible()
+    await expect(page.getByText(style.description)).toBeVisible()
+
+    await expectNoVisibleErrors(page)
+  })
+
+  test('should open an output style detail page without a slash prefix', async ({ page }) => {
+    await page.goto('/assistants/claude-code/output-styles')
+
+    await page.locator(`[data-testid="output-style-card--${style.name}"]`).click()
+    await expect(page).toHaveURL(new RegExp(`/assistants/claude-code/output-styles/${style.name}\\?scope=user&type=output-style`))
+    await expect(page.locator('[data-testid="command-page--title"]')).toHaveText(style.name)
+    await expect(page.locator('[data-testid="command-page--file-path"]')).toHaveText(style.file_path)
+    await expect(page.locator('[data-testid="command-page--content-markdown"]')).toContainText('Write plainly.')
+
+    await expectNoVisibleErrors(page)
+  })
+
+  test('should open the new output style form from the add button', async ({ page }) => {
+    await page.goto('/assistants/claude-code/output-styles')
+
+    await page.locator('[data-testid="output-styles-section--add"]').click()
+    await expect(page).toHaveURL(/\/assistants\/claude-code\/output-styles\/new/)
+    await expect(page.locator('[data-testid="command-page--title"]')).toHaveText('New Output style')
+    await expect(page.getByPlaceholder('my-style')).toBeVisible()
+    // This page has no project, so the Scope choice (which would fail) is hidden
+    await expect(page.getByText('Scope', { exact: true })).toHaveCount(0)
+
+    await expectNoVisibleErrors(page)
+  })
+
+  test('should keep output styles out of the Commands section', async ({ page }) => {
+    await page.unroute('**/api/assistants/claude-code/commands**')
+    const command = { ...style, type: 'command', name: 'ui-test-command', description: 'Mocked command', file_path: '/Users/test/.claude/commands/ui-test-command.md' }
+    await page.route('**/api/assistants/claude-code/commands**', (route) =>
+      route.fulfill({ json: { commands: [command, style] } })
+    )
+
+    await page.goto('/assistants/claude-code/commands')
+
+    // Command cards show names with a leading slash
+    await expect(page.getByText('/ui-test-command', { exact: true })).toBeVisible()
+    await expect(page.getByText(`/${style.name}`, { exact: true })).toHaveCount(0)
+    await expect(page.getByText(style.name, { exact: true })).toHaveCount(0)
+
+    await expectNoVisibleErrors(page)
+  })
+})
+
 test.describe('Config Page', () => {
   test.describe.configure({ mode: 'serial' })
 

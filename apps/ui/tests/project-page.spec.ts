@@ -136,6 +136,45 @@ test.describe('Project Details Page', () => {
     await expectNoVisibleErrors(page)
   })
 
+  test('keeps the five newest pinned memories above search while filtering', async ({ page }) => {
+    test.skip(!projectUrl, 'No seeded project is available')
+    const projectId = projectUrl.split('/').at(-1)
+    const pinned = Array.from({ length: 5 }, (_, index) => ({
+      id: `00000000-0000-4000-8000-00000000000${index}`,
+      project_id: projectId,
+      title: `Pinned memory ${index + 1}`,
+      handle: `pinned-memory-${index + 1}`,
+      type: 'user-note',
+      created_at: index === 4 ? undefined : new Date(Date.UTC(2026, 9, 13 - index)).toISOString(),
+    }))
+    await page.route(/\/api\/memories(?:\?|$)/, async (route) => {
+      const params = new URL(route.request().url()).searchParams
+      if (params.get('pinned') === 'true' && params.get('limit') === '5') {
+        expect(params.get('sort')).toBe('created_at')
+        expect(params.get('order')).toBe('desc')
+        await route.fulfill({ json: {
+          memories: pinned,
+          pagination: { total_count: 6, limit: 5, offset: 0, has_more: true },
+        } })
+      } else {
+        await route.continue()
+      }
+    })
+
+    await page.goto(projectUrl)
+    const strip = page.getByTestId('project-page--recent-pinned')
+    await expect(strip).toBeVisible()
+    await expect(strip.getByRole('button', { name: /Open pinned memory/i })).toHaveCount(5)
+    await expect(strip.getByText('Pinned memory 1')).toBeVisible()
+    await expect(strip.getByText('Pinned memory 5')).toBeVisible()
+    await expect(strip).not.toContainText('Invalid Date')
+    await expect(strip.getByRole('button', { name: 'Open pinned memory: Pinned memory 1' })).toHaveCSS('width', '152px')
+
+    await page.locator('input[placeholder*="Search memories"]').fill('unrelated query')
+    await expect(strip).toBeVisible()
+    await expect(strip.getByRole('button', { name: 'View all' })).toHaveCount(0)
+  })
+
   test('should switch the default sort to relevance when searching', async ({ page }) => {
     test.skip(!projectUrl, 'No seeded project is available')
     await page.goto(projectUrl)

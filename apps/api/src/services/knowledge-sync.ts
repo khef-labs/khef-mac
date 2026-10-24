@@ -355,7 +355,7 @@ const CODEX_GLOSSARY_MARKER_END = '<!-- END KHEF GLOSSARY (AUTO-GENERATED) -->';
 const USER_GLOSSARY_TEMPLATE = `# User Glossary
 
 > Terms, abbreviations, and shorthand that Claude and Codex should understand across all projects.
-> Edit this file directly — it syncs to the khef config database automatically.
+> Manage this in Khef under Settings → Agent Context → Glossary, or edit the file directly.
 
 ## Terms
 

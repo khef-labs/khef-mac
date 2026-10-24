@@ -84,7 +84,7 @@ export interface TodayUsageResponse {
   seconds_until_reset: number;
   by_model: TodayUsageModel[];
   by_hour: Array<{ hour: number; spend_usd: number }>;
-  top_sessions: Array<{ nickname: string; project: string | null; spend_usd: number }>;
+  top_sessions: Array<{ nickname: string; project: string | null; spend_usd: number; estimated_cost_complete: boolean; cache_hit_rate: number | null }>;
   provider_quota: ProviderQuota | null;
   unpriced_models: UnpricedUsageModel[];
   estimated_cost_complete: boolean;
@@ -330,7 +330,7 @@ function roundMoney(value: number): number {
 
 interface UsageRow {
   day: string;
-  session_id: string;
+  session_id: string | null;
   nickname: string | null;
   project_handle: string | null;
   model: string;
@@ -445,7 +445,7 @@ export async function getTodayUsage(
     settings.timezone,
   );
 
-  const [rows, providerQuota] = await Promise.all([query<UsageRow>(`
+  const [rows, kdagRows, providerQuota] = await Promise.all([query<UsageRow>(`
     SELECT
       s.id::text AS session_id,
       s.nickname,
@@ -464,16 +464,37 @@ export async function getTodayUsage(
     WHERE a.handle = $3
       AND (d.day = $1::date OR (d.day = $2::date AND d.hour = 23))
     GROUP BY s.id, s.nickname, p.handle, d.day, d.model, d.hour
-  `, [day, previousDay, assistant]), getLatestProviderQuota(assistant, now)]);
+  `, [day, previousDay, assistant]), query<UsageRow>(`
+    SELECT NULL::text AS session_id, NULL::text AS nickname, NULL::text AS project_handle,
+      to_char(u.recorded_at AT TIME ZONE $3, 'YYYY-MM-DD') AS day, u.model,
+      EXTRACT(HOUR FROM u.recorded_at AT TIME ZONE $3)::integer AS hour,
+      SUM(u.input_tokens)::text AS input_tokens,
+      SUM(u.output_tokens)::text AS output_tokens,
+      SUM(u.cache_creation_tokens)::text AS cache_creation_tokens,
+      SUM(u.cache_read_tokens)::text AS cache_read_tokens
+    FROM kdag.prompt_usage u
+    WHERE u.recorded_at >= $1::timestamptz - INTERVAL '1 hour'
+      AND u.recorded_at < $2 AND u.assistant_handle = $4
+    GROUP BY u.model, to_char(u.recorded_at AT TIME ZONE $3, 'YYYY-MM-DD'),
+      EXTRACT(HOUR FROM u.recorded_at AT TIME ZONE $3)
+  `, [start, reset, settings.timezone, assistant]), getLatestProviderQuota(assistant, now)]);
 
   const models = new Map<string, TodayUsageModel>();
   const hours = Array.from({ length: 24 }, (_, hour) => ({ hour, spend_usd: 0 }));
-  const sessions = new Map<string, { nickname: string; project: string | null; spend_usd: number }>();
+  const sessions = new Map<string, {
+    nickname: string;
+    project: string | null;
+    spend_usd: number;
+    estimated_cost_complete: boolean;
+    input_tokens: number;
+    cache_read_tokens: number;
+    cache_creation_tokens: number;
+  }>();
   const unpriced = new Map<string, UnpricedUsageModel>();
   let spend = 0;
   let previousDayHour23Spend = 0;
 
-  for (const row of rows) {
+  for (const row of [...rows, ...kdagRows]) {
     const input = Number(row.input_tokens);
     const output = Number(row.output_tokens);
     const cacheCreate = Number(row.cache_creation_tokens);
@@ -517,13 +538,23 @@ export async function getTodayUsage(
     model.cache_creation_tokens += cacheCreate;
     models.set(row.model, model);
 
-    const session = sessions.get(row.session_id) ?? {
-      nickname: row.nickname || row.session_id.slice(0, 8),
-      project: row.project_handle,
-      spend_usd: 0,
-    };
-    session.spend_usd += rowSpend;
-    sessions.set(row.session_id, session);
+    if (row.session_id) {
+      const session = sessions.get(row.session_id) ?? {
+        nickname: row.nickname || row.session_id.slice(0, 8),
+        project: row.project_handle,
+        spend_usd: 0,
+        estimated_cost_complete: true,
+        input_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+      };
+      session.spend_usd += rowSpend;
+      session.estimated_cost_complete &&= estimate.priced;
+      session.input_tokens += input;
+      session.cache_read_tokens += cacheRead;
+      session.cache_creation_tokens += cacheCreate;
+      sessions.set(row.session_id, session);
+    }
   }
 
   const previousHourSpend = local.hour === 0
@@ -558,7 +589,15 @@ export async function getTodayUsage(
       .sort((a, b) => b.spend_usd - a.spend_usd),
     by_hour: hours.map((hour) => ({ ...hour, spend_usd: roundMoney(hour.spend_usd) })),
     top_sessions: [...sessions.values()]
-      .map((session) => ({ ...session, spend_usd: roundMoney(session.spend_usd) }))
+      .map((session) => ({
+        nickname: session.nickname,
+        project: session.project,
+        spend_usd: roundMoney(session.spend_usd),
+        estimated_cost_complete: session.estimated_cost_complete,
+        cache_hit_rate: session.input_tokens + session.cache_read_tokens + session.cache_creation_tokens > 0
+          ? session.cache_read_tokens / (session.input_tokens + session.cache_read_tokens + session.cache_creation_tokens)
+          : null,
+      }))
       .sort((a, b) => b.spend_usd - a.spend_usd)
       .slice(0, 10),
     provider_quota: providerQuota,

@@ -1,9 +1,10 @@
 import { useState, useEffect, useCallback, useRef } from 'preact/hooks'
 import { useLocation } from 'wouter-preact'
-import { RotateCcw, XCircle, Trash2, Loader, Layers } from 'lucide-preact'
+import { RotateCcw, XCircle, Trash2, Loader, Layers, ChevronDown, Check, X } from 'lucide-preact'
 import clsx from 'clsx'
 import {
   listKdagJobs,
+  listKdagJobTypes,
   listJobDefinitions,
   retryKdagJob,
   cancelKdagJob,
@@ -14,6 +15,7 @@ import {
 import { formatRelativeTime } from '../lib/format'
 import type {
   KdagJob,
+  KdagJobType,
   JobDefinitionSummary,
   Pagination,
 } from '../types'
@@ -55,6 +57,14 @@ export function JobsPage() {
   const [page, setPage] = useState(0)
   const [statusFilter, setStatusFilter] = useState<string[]>([])
   const [statusCounts, setStatusCounts] = useState<Record<string, number>>({})
+  const [jobTypeCounts, setJobTypeCounts] = useState<Record<string, number>>({})
+  const [jobTypes, setJobTypes] = useState<KdagJobType[]>([])
+  const [typeFilter, setTypeFilter] = useState(() => {
+    const params = new URLSearchParams(window.location.search)
+    return params.get('job_type') || ''
+  })
+  const [typeDropdownOpen, setTypeDropdownOpen] = useState(false)
+  const typeDropdownRef = useRef<HTMLDivElement>(null)
   const [definitions, setDefinitions] = useState<JobDefinitionSummary[]>([])
   const [definitionFilter, setDefinitionFilter] = useState<string[]>(() => {
     const params = new URLSearchParams(window.location.search)
@@ -84,7 +94,7 @@ export function JobsPage() {
 
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
-  // Load definitions for filter dropdown
+  // Load filter options
   useEffect(() => {
     // Ask for the route ceiling, not a page. Without an explicit limit the
     // route defaults to 20, which silently hides definitions past the 20th by
@@ -92,7 +102,34 @@ export function JobsPage() {
     listJobDefinitions({ sort: 'name', order: 'asc', limit: 500 })
       .then((data) => setDefinitions(data.definitions))
       .catch(() => {})
+    listKdagJobTypes()
+      .then((data) => setJobTypes(data.job_types.filter((type) => type.key !== 'session_rehydrate')))
+      .catch(() => {})
   }, [])
+
+  const changeTypeFilter = (type: string) => {
+    setTypeFilter(type)
+    setTypeDropdownOpen(false)
+    setPage(0)
+    const url = new URL(window.location.href)
+    if (type) url.searchParams.set('job_type', type)
+    else url.searchParams.delete('job_type')
+    window.history.replaceState(null, '', url.pathname + (url.search || ''))
+  }
+
+  const typeFilterLabel = typeFilter ? typeFilter.replaceAll('_', ' ') : 'All types'
+
+  // Close type dropdown on outside click
+  useEffect(() => {
+    if (!typeDropdownOpen) return
+    const handleClick = (e: MouseEvent) => {
+      if (typeDropdownRef.current && !typeDropdownRef.current.contains(e.target as Node)) {
+        setTypeDropdownOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', handleClick)
+    return () => document.removeEventListener('mousedown', handleClick)
+  }, [typeDropdownOpen])
 
   // Close definition dropdown on outside click
   useEffect(() => {
@@ -137,6 +174,7 @@ export function JobsPage() {
     try {
       const data = await listKdagJobs({
         status: statusFilter.length > 0 ? statusFilter.join(',') : undefined,
+        job_type: typeFilter || undefined,
         definition_key: definitionFilter.length > 0 ? definitionFilter.join(',') : undefined,
         sort: sortField,
         order: sortOrder,
@@ -146,13 +184,14 @@ export function JobsPage() {
       setJobs(data.jobs)
       setPagination(data.pagination)
       if (data.status_counts) setStatusCounts(data.status_counts)
+      if (data.job_type_counts) setJobTypeCounts(data.job_type_counts)
       setError(null)
     } catch (err) {
       console.warn('Failed to load jobs:', err)
     } finally {
       setLoaded(true)
     }
-  }, [statusFilter, definitionFilter, jobSort, page])
+  }, [statusFilter, typeFilter, definitionFilter, jobSort, page])
 
   // Initial load + filter changes
   useEffect(() => {
@@ -236,6 +275,7 @@ export function JobsPage() {
             : 'completed,failed,canceled,pending'
         await bulkDeleteKdagJobsByFilter({
           status: effectiveStatus,
+          job_type: typeFilter || undefined,
           definition_key: definitionFilter.length > 0 ? definitionFilter.join(',') : undefined,
         })
         setSelectedIds(new Set())
@@ -259,13 +299,13 @@ export function JobsPage() {
     } finally {
       setBulkDeleteIds(null)
     }
-  }, [bulkDeleteIds, bulkDeleteAllMatching, statusFilter, definitionFilter, fetchJobs])
+  }, [bulkDeleteIds, bulkDeleteAllMatching, statusFilter, typeFilter, definitionFilter, fetchJobs])
 
   // Clear selections on filter/page change
   useEffect(() => {
     setSelectedIds(new Set())
     setAllMatchingMode(false)
-  }, [statusFilter, definitionFilter, jobSort, page])
+  }, [statusFilter, typeFilter, definitionFilter, jobSort, page])
 
   const selectableJobs = jobs.filter((j) => {
     const s = j.latest_run?.status
@@ -313,10 +353,54 @@ export function JobsPage() {
         </div>
         <div class={styles.headerRight}>
           {loaded && <span class={styles.count}>{totalCount} job{totalCount !== 1 ? 's' : ''}</span>}
+          <div class={styles.typeFilter} ref={typeDropdownRef}>
+            <button
+              type="button"
+              class={clsx(styles.typeFilterButton, typeDropdownOpen && styles.typeFilterButtonOpen)}
+              aria-label={`Filter by job type: ${typeFilterLabel}`}
+              aria-haspopup="listbox"
+              aria-expanded={typeDropdownOpen}
+              onClick={() => {
+                setTypeDropdownOpen((open) => !open)
+                setDefDropdownOpen(false)
+                setDefSearch('')
+              }}
+            >
+              <span class={styles.typeFilterLabel}>{typeFilterLabel}</span>
+              <ChevronDown size={14} class={styles.typeFilterChevron} />
+            </button>
+            {typeDropdownOpen && (
+              <div class={styles.typeDropdown} role="listbox" aria-label="Job types">
+                {[{ key: '', description: 'Show every job type' }, ...jobTypes].map((type) => {
+                  const selected = type.key === typeFilter
+                  const label = type.key ? type.key.replaceAll('_', ' ') : 'All types'
+                  return (
+                    <button
+                      key={type.key || 'all'}
+                      type="button"
+                      role="option"
+                      aria-selected={selected}
+                      class={clsx(styles.typeDropdownItem, selected && styles.typeDropdownItemSelected)}
+                      onClick={() => changeTypeFilter(type.key)}
+                    >
+                      <span class={styles.typeDropdownCheck}>{selected && <Check size={13} />}</span>
+                      <span class={styles.typeDropdownText}>
+                        <span class={styles.typeDropdownName}>{label}</span>
+                        <span class={styles.typeDropdownDescription}>{type.description}</span>
+                      </span>
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+          </div>
           <div class={styles.defFilter} ref={defDropdownRef}>
             <div
               class={clsx(styles.defCombobox, defDropdownOpen && styles.defComboboxOpen)}
-              onClick={() => !defDropdownOpen && setDefDropdownOpen(true)}
+              onClick={() => {
+                setTypeDropdownOpen(false)
+                if (!defDropdownOpen) setDefDropdownOpen(true)
+              }}
             >
               {definitionFilter.length > 0 && (() => {
                 const MAX_VISIBLE = 2
@@ -356,6 +440,20 @@ export function JobsPage() {
                 }}
                 onFocus={() => setDefDropdownOpen(true)}
               />
+              {(definitionFilter.length > 0 || defSearch) && (
+                <button
+                  type="button"
+                  class={styles.defComboboxClear}
+                  aria-label="Clear definition filter"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    clearDefinitionFilter()
+                    setDefSearch('')
+                  }}
+                >
+                  <X size={14} />
+                </button>
+              )}
             </div>
             {defDropdownOpen && (
               <div class={styles.defDropdown}>
@@ -398,7 +496,33 @@ export function JobsPage() {
 
       <div class={styles.filters}>
         <div class={styles.statusPills}>
-          {(['running', 'queued', 'pending', 'completed', 'failed', 'canceled'] as const).map((s) => (
+          {(['running', 'queued', 'pending', 'completed'] as const).map((s) => (
+            <button
+              key={s}
+              type="button"
+              class={clsx(
+                styles.pill,
+                styles[`pill_${s}` as keyof typeof styles],
+                statusFilter.includes(s) && styles.pillSelected,
+              )}
+              onClick={() => toggleStatus(s)}
+            >
+              {s} <span class={styles.pillCount}>{statusCounts[s] ?? 0}</span>
+            </button>
+          ))}
+          <button
+            type="button"
+            class={clsx(
+              styles.pill,
+              styles.pill_sessionSummary,
+              typeFilter === 'session_summary' && styles.pillSelected,
+            )}
+            aria-pressed={typeFilter === 'session_summary'}
+            onClick={() => changeTypeFilter(typeFilter === 'session_summary' ? '' : 'session_summary')}
+          >
+            Session Summary <span class={styles.pillCount}>{jobTypeCounts.session_summary ?? 0}</span>
+          </button>
+          {(['failed', 'canceled'] as const).map((s) => (
             <button
               key={s}
               type="button"

@@ -268,6 +268,11 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
         p.name as project_name,
         jd.key as definition_key,
         jd.name as definition_name,
+        sess.name as session_name,
+        sess.nickname as session_nickname,
+          sess.id as session_id,
+          summary.id as summary_snapshot_id,
+          summary.session_id as summary_session_id,
         lr.id as run_id, lr.status as run_status, lr.model,
         lr.exit_code, lr.duration_ms, lr.error,
         lr.started_at as run_started_at, lr.completed_at as run_completed_at,
@@ -279,8 +284,22 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
       LEFT JOIN projects p ON p.id = j.project_id
       LEFT JOIN kdag.job_definitions jd ON jd.id = j.definition_id
       LEFT JOIN LATERAL (
+          SELECT s.id, s.name, s.nickname
+        FROM kdag.job_inputs ji
+        JOIN kdag.input_types it ON it.id = ji.input_type_id
+        JOIN sessions s ON s.id = ji.ref_id
+        WHERE ji.job_id = j.id AND ji.ref_type = 'session' AND it.key = 'transcript'
+        LIMIT 1
+      ) sess ON true
+      LEFT JOIN LATERAL (
         SELECT * FROM kdag.job_runs WHERE job_id = j.id ORDER BY created_at DESC LIMIT 1
       ) lr ON true
+        LEFT JOIN LATERAL (
+          SELECT sss.id, COALESCE(sss.source_session_id, sss.session_id) AS session_id
+          FROM session_summary_snapshots sss
+          WHERE sss.job_run_id = lr.id AND sss.trashed_at IS NULL
+          ORDER BY sss.created_at DESC LIMIT 1
+        ) summary ON true
       ${whereClause}
       ORDER BY ${(() => {
         const sortMap: Record<string, string> = {
@@ -326,15 +345,28 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
       GROUP BY COALESCE(lr.status, 'pending')
     `;
 
-    const [countResult, statusRows] = await Promise.all([
+    const jobTypeCountsSql = `
+      SELECT jt.key as job_type, COUNT(*)::int as count
+      FROM kdag.jobs j
+      JOIN kdag.job_types jt ON jt.id = j.job_type_id
+      GROUP BY jt.key
+    `;
+
+    const [countResult, statusRows, jobTypeRows] = await Promise.all([
       querySingle<{ count: string }>(countSql, countParams),
       query<{ status: string; count: number }>(statusCountsSql),
+      query<{ job_type: string; count: number }>(jobTypeCountsSql),
     ]);
     const total = parseInt(countResult?.count ?? '0', 10);
 
     const status_counts: Record<string, number> = {};
     for (const row of statusRows) {
       status_counts[row.status] = row.count;
+    }
+
+    const job_type_counts: Record<string, number> = {};
+    for (const row of jobTypeRows) {
+      job_type_counts[row.job_type] = row.count;
     }
 
     return {
@@ -350,6 +382,9 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
         project_id: j.project_id || null,
         project_handle: j.project_handle,
         project_name: j.project_name,
+        session_name: j.session_name || null,
+          session_id: j.session_id || null,
+        session_nickname: j.session_nickname || null,
         latest_run: j.run_id ? {
           id: j.run_id,
           status: j.run_status,
@@ -361,6 +396,8 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
           steps_completed: parseInt(j.steps_completed, 10),
           started_at: j.run_started_at,
           completed_at: j.run_completed_at,
+            summary_snapshot_id: j.summary_snapshot_id || null,
+            summary_session_id: j.summary_session_id || null,
         } : null,
         created_at: j.created_at,
       })),
@@ -371,6 +408,7 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
         has_more: offsetNum + limitNum < total,
       },
       status_counts,
+      job_type_counts,
     };
   });
 
@@ -379,7 +417,10 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
    */
   fastify.get('/jobs/types', async () => {
     const types = await query<{ key: string; description: string }>(
-      'SELECT key, description FROM kdag.job_types ORDER BY id'
+      `SELECT key, description
+         FROM kdag.job_types
+        WHERE key <> 'session_rehydrate'
+        ORDER BY id`
     );
     return { job_types: types };
   });
@@ -450,9 +491,16 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
     const runs = await query<any>(
       `SELECT jr.id, jr.status, jr.model, jr.exit_code, jr.error, jr.duration_ms,
               jr.started_at, jr.completed_at, jr.created_at,
+                summary.id AS summary_snapshot_id, summary.session_id AS summary_session_id,
               (SELECT COUNT(*) FROM kdag.job_steps s WHERE s.job_run_id = jr.id) as step_count,
               (SELECT COUNT(*) FROM kdag.job_steps s WHERE s.job_run_id = jr.id AND s.status = 'completed') as steps_completed
        FROM kdag.job_runs jr
+         LEFT JOIN LATERAL (
+           SELECT sss.id, COALESCE(sss.source_session_id, sss.session_id) AS session_id
+           FROM session_summary_snapshots sss
+           WHERE sss.job_run_id = jr.id AND sss.trashed_at IS NULL
+           ORDER BY sss.created_at DESC LIMIT 1
+         ) summary ON true
        WHERE jr.job_id = $1
        ORDER BY jr.created_at DESC`,
       [id]
@@ -563,6 +611,8 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
         output: outputsByRun[r.id] || null,
         started_at: r.started_at,
         completed_at: r.completed_at,
+          summary_snapshot_id: r.summary_snapshot_id || null,
+          summary_session_id: r.summary_session_id || null,
         created_at: r.created_at,
       })),
       output,

@@ -18,7 +18,7 @@ export function formatLiveMessageSent(data: any): string {
     const lines = data.messages.map((m: any) => {
       const delivery = deliveries.get(m.id) as any;
       const status = delivery
-        ? ` | instant: ${delivery.delivered ? 'yes' : 'no'}${delivery.delivery_method ? ` (${delivery.delivery_method})` : ''}${delivery.delivery_error ? `: ${delivery.delivery_error}` : ''}`
+        ? delivery.queued ? ` | queued: ${delivery.delivery_error || 'waiting for an idle session and empty prompt'}` : ` | instant: ${delivery.delivered ? 'yes' : 'no'}${delivery.delivery_method ? ` (${delivery.delivery_method})` : ''}${delivery.delivery_error ? `: ${delivery.delivery_error}` : ''}`
         : '';
       return `- ${m.to_session_id} (ID: ${m.id})${status}`;
     });

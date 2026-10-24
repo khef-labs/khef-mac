@@ -24,6 +24,9 @@ interface CheckQuery {
   peek?: string;
 }
 
+const FULL_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const APP_SENDERS = new Set(['khef-ui', 'khef:voice']);
+
 export default async function liveMessageRoutes(fastify: FastifyInstance) {
   // Health check
   fastify.get('/health', async (_request, reply) => {
@@ -90,8 +93,15 @@ export default async function liveMessageRoutes(fastify: FastifyInstance) {
     if (!from_session_id || !content) {
       return reply.status(400).send({ error: 'from_session_id and content are required' });
     }
+    if (!FULL_UUID_RE.test(from_session_id) && !APP_SENDERS.has(from_session_id)) {
+      return reply.status(400).send({
+        error: 'from_session_id must be a full session UUID or a recognized Khef app sender; nicknames and partial UUIDs are not allowed for sender identity',
+      });
+    }
 
-    const resolvedFrom = await resolveSessionId(from_session_id) || from_session_id;
+    // Sender identity must be exact. Resolving a nickname or prefix here can
+    // attribute the message to a different active session with the same name.
+    const resolvedFrom = from_session_id.toLowerCase();
 
     // Filter out self from recipients
     const recipients = resolvedToIds.filter(id => id !== resolvedFrom);
@@ -111,6 +121,7 @@ export default async function liveMessageRoutes(fastify: FastifyInstance) {
       to_session_id: r.message.to_session_id,
       message_id: r.message.id,
       delivered: r.delivered,
+      queued: r.queued,
       delivery_method: r.delivery_method,
       delivery_error: r.delivery_error,
     }));
@@ -217,6 +228,7 @@ export default async function liveMessageRoutes(fastify: FastifyInstance) {
     }
     return {
       delivered: result.delivered,
+      queued: result.queued,
       delivery_method: result.delivery_method,
       delivery_error: result.delivery_error,
       message: result.message,

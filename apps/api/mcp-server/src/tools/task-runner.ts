@@ -203,14 +203,14 @@ export const tools: Tool[] = [
   {
     name: "create_schedule",
     description:
-      "Create a new schedule. Required: name, cron_expression (5-field cron), and kdag_job_request (the same body shape POST /api/kdag/job accepts). The job_definition_id is derived from kdag_job_request — do not supply it. Default misfire_policy is 'fire_once'; default catch_up_max is 50. Default enabled=true.",
+      "Create a new schedule. Required: name, cron_expression (5-field cron or '@every Nm' for a fixed minute interval), and kdag_job_request (the same body shape POST /api/kdag/job accepts). The job_definition_id is derived from kdag_job_request — do not supply it. Default misfire_policy is 'fire_once'; default catch_up_max is 50. Default enabled=true.",
     inputSchema: {
       type: "object",
       properties: {
         name: { type: "string" },
         description: { type: "string" },
         enabled: { type: "boolean" },
-        cron_expression: { type: "string", description: "Standard 5-field cron, e.g. '*/15 * * * *'" },
+        cron_expression: { type: "string", description: "5-field cron or fixed interval, e.g. '@every 55m'" },
         timezone: { type: "string", description: "IANA tz name, default UTC" },
         kdag_job_request: {
           type: "object",
@@ -230,7 +230,7 @@ export const tools: Tool[] = [
   {
     name: "update_schedule",
     description:
-      "Update a schedule. Only the fields you pass are changed. If cron_expression or timezone change, next_run_at is recomputed from now. If kdag_job_request changes, job_definition_id is re-derived automatically.",
+      "Update a schedule. Only the fields you pass are changed. Enabling a disabled Ping Active Sessions schedule queues an immediate eligibility check and restarts its configured check cadence. If cron_expression or timezone change, next_run_at is recomputed from now. If kdag_job_request changes, job_definition_id is re-derived automatically.",
     inputSchema: {
       type: "object",
       properties: {

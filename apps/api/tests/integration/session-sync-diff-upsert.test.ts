@@ -163,6 +163,29 @@ describe('upsertSession diff-aware chunk write (DBG-002)', () => {
     expect(reconcileSpy).not.toHaveBeenCalled();
   });
 
+  it('repairs existing compaction content when a parser correction changes it', async () => {
+    const messages: ParsedMessage[] = [
+      bigMessage(0),
+      { role: 'assistant', content: '[Tool: context_compaction] Summary encrypted.' },
+      { role: 'assistant', content: 'After compaction' },
+    ];
+    await upsertSession(assistantId, parsedFor(messages, 1000), null);
+    const id = await sessionDbId();
+    await client.query(
+      `UPDATE session_compactions SET content = 'old surrounding chunk' WHERE session_id = $1`,
+      [id]
+    );
+    reconcileSpy.mockClear();
+
+    await upsertSession(assistantId, parsedFor(messages, 2000), null);
+
+    const result = await client.query<{ content: string }>(
+      'SELECT content FROM session_compactions WHERE session_id = $1', [id]
+    );
+    expect(result.rows).toEqual([{ content: 'Assistant: [Tool: context_compaction] Summary encrypted.' }]);
+    expect(reconcileSpy).toHaveBeenCalledTimes(1);
+  });
+
   it('preserves existing compaction rows and adds only new ones on append', async () => {
     const withMarker: ParsedMessage[] = [
       { role: 'user', content: 'This session is being continued from a previous conversation. ' + 'y'.repeat(1500) },
@@ -213,10 +236,13 @@ describe('upsertSession diff-aware chunk write (DBG-002)', () => {
     expect(maxIndex).toBeLessThan(after.length);
   });
 
-  it('does not leave a stale compaction row when a marker shifts chunk index', async () => {
-    // A short continuation marker (<CHUNK_MIN_SIZE) trailing a single big message
-    // merges into chunk 0 — the marker is detected at chunk_index 0.
-    const marker = { role: 'user' as const, content: 'This session is being continued from a previous conversation.' };
+  it('keeps an event summary when its marker shifts chunk index, then removes it with the marker', async () => {
+    const eventAt = new Date('2026-10-14T17:30:00.000Z');
+    const marker = {
+      role: 'user' as const,
+      content: 'This session is being continued from a previous conversation.',
+      timestamp: eventAt,
+    };
     const stateA: ParsedMessage[] = [bigMessage(0), marker];
     await upsertSession(assistantId, parsedFor(stateA, 1000), null);
     const id = await sessionDbId();
@@ -225,13 +251,13 @@ describe('upsertSession diff-aware chunk write (DBG-002)', () => {
       'SELECT chunk_index FROM session_compactions WHERE session_id = $1 ORDER BY chunk_index',
       [id]
     );
-    expect(rows.rows.map((r) => r.chunk_index)).toEqual([0]);
+    expect(rows.rows.map((r) => r.chunk_index)).toEqual([1]);
+    await client.query(
+      'INSERT INTO session_compaction_summaries (session_id, event_at, content) VALUES ($1, $2, $3)',
+      [id, eventAt, 'Retained context']
+    );
 
-    // Grow the transcript so a second big message fills chunk 1, and the same
-    // short marker now trails chunk 1 (merges into index 1). The marker moved
-    // 0 → 1. The old prune (chunk_index >= chunks.length) would leave the stale
-    // row at 0 AND insert a new one at 1 → a duplicate. The fix prunes any index
-    // not in the detected set, so exactly one row survives.
+    // Growing the transcript moves the same event from chunk 1 to chunk 2.
     const stateB: ParsedMessage[] = [bigMessage(0), bigMessage(1), marker];
     await upsertSession(assistantId, parsedFor(stateB, 2000), null);
 
@@ -240,6 +266,16 @@ describe('upsertSession diff-aware chunk write (DBG-002)', () => {
       [id]
     );
     expect(rows.rows).toHaveLength(1);
-    expect(rows.rows[0].chunk_index).toBe(1);
+    expect(rows.rows[0].chunk_index).toBe(2);
+    let summaries = await client.query<{ content: string }>(
+      'SELECT content FROM session_compaction_summaries WHERE session_id = $1', [id]
+    );
+    expect(summaries.rows).toEqual([{ content: 'Retained context' }]);
+
+    await upsertSession(assistantId, parsedFor(stateB.slice(0, 2), 500), null);
+    summaries = await client.query<{ content: string }>(
+      'SELECT content FROM session_compaction_summaries WHERE session_id = $1', [id]
+    );
+    expect(summaries.rows).toHaveLength(0);
   });
 });

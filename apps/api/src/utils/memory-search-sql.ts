@@ -464,6 +464,25 @@ export interface OuterFilterSpec {
 }
 
 /**
+ * Google editors add share-specific query strings and fragments after `/edit`.
+ * Treat those variants as the same document while retaining exact matching for
+ * external URLs that do not use that shape.
+ */
+export function normalizeExternalUrlForSearch(value: string): string {
+  return value.trim().replace(/(\/edit)(?:[/?#].*)$/, '$1');
+}
+
+export function externalUrlFilterCondition(paramIndex: number): string {
+  return `EXISTS (
+    SELECT 1 FROM memory_metadata mm_url
+    JOIN metadata md_url ON mm_url.metadata_id = md_url.id
+    WHERE mm_url.memory_id = m.id
+      AND md_url.field = 'external-source-url'
+      AND regexp_replace(mm_url.value, '(/edit)([/?#].*)$', '\\1') = $${paramIndex}
+  )`;
+}
+
+/**
  * Tag / handle / title constraints as pre-CTE conditions.
  *
  * The routes apply these AFTER the ranking CTE by appending joins and WHERE
@@ -509,10 +528,7 @@ export function outerFilterConditions(
   }
 
   if (spec.externalUrl) {
-    conditions.push(
-      `EXISTS (SELECT 1 FROM memory_metadata mm_url JOIN metadata md_url ON mm_url.metadata_id = md_url.id
-               WHERE mm_url.memory_id = m.id AND md_url.field = 'external-source-url' AND mm_url.value = $${idx})`,
-    );
+    conditions.push(externalUrlFilterCondition(idx));
     params.push(spec.externalUrl);
     idx++;
   }

@@ -55,6 +55,7 @@ try:
                         ),
                         "eventName": ev[0].lower() + ev[1:],
                         "command": h.get("command", ""),
+                        "matcher": g.get("matcher", ""),
                         "sourcePath": os.path.realpath(path),
                         "enabled": True,
                         "currentHash": "sha256:deadbeef",
@@ -208,10 +209,84 @@ out=$(run_installer "$h"); rc=$?
 [ "$rc" = "1" ] && ok "untrusted reports rc=1" || bad "untrusted reports rc=1" "rc=$rc"
 printf '%s' "$out" | grep -q "NOT TRUSTED" && ok "  says NOT TRUSTED" \
   || bad "  says NOT TRUSTED" "$out"
-printf '%s' "$out" | grep -q "user_prompt_submit:0:0" && ok "  surfaces the full key" \
+printf '%s' "$out" | grep -q "session_start:0:0" && ok "  surfaces the full key" \
   || bad "  surfaces the full key" "$(printf '%s' "$out" | grep -i key)"
 printf '%s' "$out" | grep -q "sha256:deadbeef" && ok "  surfaces the hash" \
   || bad "  surfaces the hash" "$(printf '%s' "$out" | grep -i hash)"
+rm -rf "$h"
+
+h=$(new_home); mkdir -p "$h/bin"; install_fake_codex "$h" untrusted
+out=$(run_installer "$h" --nonfatal-untrusted); rc=$?
+[ "$rc" = "0" ] && ok "nonfatal mode lets setup/refresh continue while trust is pending" \
+  || bad "nonfatal mode lets setup/refresh continue while trust is pending" "rc=$rc / $out"
+rm -rf "$h"
+
+# The generated document must carry both identity mechanisms in addition to
+# the original Voice handlers.
+h=$(new_home); mkdir -p "$h/bin"; install_fake_codex "$h" trusted
+run_installer "$h" >/dev/null
+shape=$(python3 - "$h/hooks.json" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+hooks = doc["hooks"]
+matcher = hooks["PreToolUse"][0].get("matcher", "")
+identity = hooks["PreToolUse"][0]["hooks"][0]["command"]
+start = hooks["SessionStart"][0]["hooks"][0]["command"]
+compact = hooks["SessionStart"][1]["hooks"][0]["command"]
+precompact = hooks["PreCompact"][0]["hooks"][0]["command"]
+prompt = hooks["UserPromptSubmit"][0]["hooks"][0]["command"]
+ok = (
+    set(hooks) == {"PreCompact", "SessionStart", "UserPromptSubmit", "PreToolUse", "Stop"}
+    and matcher.startswith("^mcp__khef__")
+    and "get_nickname" in matcher
+    and "mcp__khef__send_live_message" not in matcher
+    and "send_live_message" in matcher
+    and "caller_session_id" in identity
+    and "expected_session_id" in start
+    and "codex_exec" in start
+    and hooks["SessionStart"][1]["matcher"] == "^compact$"
+    and "codex-compaction-hook.py" in compact
+    and "codex-compaction-hook.py" in precompact
+    and "/api/voice/exchanges/arm" in prompt
+    and "/api/active-sessions/register-codex" in prompt
+)
+print("ok" if ok else "bad")
+PY
+)
+[ "$shape" = "ok" ] && ok "generated hooks include registration and MCP caller injection" \
+  || bad "generated hooks include registration and MCP caller injection" "shape=$shape"
+
+compact_cmd=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["hooks"]["SessionStart"][1]["hooks"][0]["command"])' "$h/hooks.json")
+precompact_cmd=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["hooks"]["PreCompact"][0]["hooks"][0]["command"])' "$h/hooks.json")
+transcript="$h/rollout.jsonl"
+printf '%s\n' '{"type":"session_meta","payload":{"originator":"codex_cli"}}' > "$transcript"
+prior_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+jq -cn --arg event "$prior_at" '{type:"compacted",timestamp:$event,payload:{message:""}}' >> "$transcript"
+jq -cn --arg path "$transcript" '{session_id:"compact-session",transcript_path:$path}' | KHEF_COMPACT_HOOK_STATE_DIR="$h/state" bash -c "$precompact_cmd"
+early_out=$(jq -cn --arg path "$transcript" '{session_id:"compact-session",source:"compact",transcript_path:$path}' | KHEF_COMPACT_HOOK_STATE_DIR="$h/state" bash -c "$compact_cmd")
+[ -z "$early_out" ] && ok "compact hook does not attribute a recent prior event" || bad "compact hook does not attribute a recent prior event" "$early_out"
+jq -cn --arg path "$transcript" '{session_id:"compact-session",transcript_path:$path}' | KHEF_COMPACT_HOOK_STATE_DIR="$h/state" bash -c "$precompact_cmd"
+event_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+jq -cn --arg event "$event_at" '{type:"compacted",timestamp:$event,payload:{message:""}}' >> "$transcript"
+compact_out=$(jq -cn --arg path "$transcript" '{session_id:"compact-session",source:"compact",transcript_path:$path}' | KHEF_COMPACT_HOOK_STATE_DIR="$h/state" bash -c "$compact_cmd")
+[ "$(printf '%s' "$compact_out" | jq -r '.hookSpecificOutput.additionalContext' | grep -c 'compact-session')" = "1" ] \
+  && printf '%s' "$compact_out" | jq -r '.hookSpecificOutput.additionalContext' | grep -q "$event_at" \
+  && ok "compact hook tells the resumed model to save its readable account" \
+  || bad "compact hook tells the resumed model to save its readable account" "$compact_out"
+stale_out=$(jq -cn --arg path "$transcript" '{session_id:"compact-session",source:"compact",transcript_path:$path}' | KHEF_COMPACT_HOOK_STATE_DIR="$h/state" bash -c "$compact_cmd")
+[ -z "$stale_out" ] && ok "compact hook does not reuse a consumed event" || bad "compact hook does not reuse a consumed event" "$stale_out"
+
+identity_cmd=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["hooks"]["PreToolUse"][0]["hooks"][0]["command"])' "$h/hooks.json")
+identity_out=$(printf '%s' '{"session_id":"current-session","tool_input":{"caller_session_id":"stale-session","content":"keep me"}}' | bash -c "$identity_cmd")
+identity_ok=$(printf '%s' "$identity_out" | jq -r '[.hookSpecificOutput.permissionDecision, .hookSpecificOutput.updatedInput.caller_session_id, .hookSpecificOutput.updatedInput.content] | join("|")')
+[ "$identity_ok" = "allow|current-session|keep me" ] \
+  && ok "identity hook preserves arguments and overwrites a stale caller UUID" \
+  || bad "identity hook preserves arguments and overwrites a stale caller UUID" "$identity_out"
+
+malformed_out=$(printf '%s' 'not-json' | bash -c "$identity_cmd"); malformed_rc=$?
+[ "$malformed_rc" = "0" ] && [ -z "$malformed_out" ] \
+  && ok "identity hook fails open on malformed input" \
+  || bad "identity hook fails open on malformed input" "rc=$malformed_rc out=$malformed_out"
 rm -rf "$h"
 
 h=$(new_home); mkdir -p "$h/bin"; install_fake_codex "$h" trusted

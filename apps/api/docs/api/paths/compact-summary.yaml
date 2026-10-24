@@ -1,0 +1,103 @@
+CompactSummary:
+  parameters:
+    - name: id
+      in: path
+      required: true
+      description: Physical session identifier. This action never redirects to another identity holder.
+      schema:
+        type: string
+  get:
+    operationId: getCompactSummaryStatus
+    tags: [synced-sessions]
+    summary: Check compact-and-load progress and session availability
+    responses:
+      '200':
+        description: Current operation and whether the session can start another action
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [operation, available, reason]
+              properties:
+                operation:
+                  allOf:
+                    - $ref: '#/CompactSummaryOperation'
+                  nullable: true
+                available:
+                  type: boolean
+                reason:
+                  type: string
+                  nullable: true
+      '400':
+        $ref: ../components/responses.yaml#/BadRequest
+  post:
+    operationId: compactAndLoadSummary
+    tags: [synced-sessions]
+    summary: Compact a live Claude Code or Codex session and load a saved summary
+    description: |
+      Requires a live, idle physical session and an accessible completed summary
+      snapshot. Sends /compact to its existing iTerm2 terminal or Khef-managed PTY.
+      Waits for a new compaction-completed lifecycle event, then invokes the
+      assistant's get-session-summary command or skill with the explicit snapshot
+      UUID. Ready requires a matching summary-fetch tool result and completed turn.
+      Duplicate operations are rejected. Commands are not replayed after API
+      restart. Progress is retained in process for 30 minutes after completion;
+      operations time out after ten minutes. A 202 response acknowledges tracking,
+      not completion. A delivery failure may already be reflected in its operation.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [snapshot_id]
+            properties:
+              snapshot_id:
+                type: string
+                format: uuid
+    responses:
+      '202':
+        description: Operation accepted; poll GET on the same URL
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                operation:
+                  $ref: '#/CompactSummaryOperation'
+      '400':
+        $ref: ../components/responses.yaml#/BadRequest
+      '404':
+        $ref: ../components/responses.yaml#/NotFound
+      '409':
+        description: Busy session, existing operation, or terminal unavailable
+        content:
+          application/json:
+            schema:
+              $ref: ../components/schemas.yaml#/Error
+
+CompactSummaryOperation:
+  type: object
+  required: [id, session_id, snapshot_id, phase, started_at, error, waiting_for_input]
+  properties:
+    id:
+      type: string
+      format: uuid
+    session_id:
+      type: string
+      format: uuid
+    snapshot_id:
+      type: string
+      format: uuid
+    phase:
+      type: string
+      enum: [compacting, loading, ready, failed]
+    started_at:
+      type: string
+      format: date-time
+    error:
+      type: string
+      nullable: true
+    waiting_for_input:
+      type: boolean
+      description: Compaction completed; waiting for the terminal draft to be cleared before loading.

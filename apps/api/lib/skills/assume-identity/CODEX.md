@@ -1,0 +1,31 @@
+---
+name: assume-identity
+description: Use when asked to assume or take over a named Khef session identity, become a named session, or make this Codex session the new holder of an identity.
+---
+
+# Assume Identity
+
+Make this physical Codex session the holder of a durable Khef session identity, then load the inherited context.
+
+1. Get the target name from the request. If none was given, ask for it. Do not guess a name or infer it from the current session. `me` and `all` are reserved.
+2. Call `assume_session_identity(name: "<name>")`. Omit `session_id`: Khef's trusted Codex `PreToolUse` hook supplies this session's UUID automatically. Leave `confirm_active_previous` unset. Keep `include_inherited_summary` at its default of `true`.
+3. If Khef reports a missing caller identity, treat it as a broken hook, not an invitation to guess the UUID. Check whether the Khef Codex hook is installed, enabled, and trusted in Codex `/hooks`; install it with `npm run codex:hooks:install` if missing. A newly installed or trusted hook may require restarting or resuming Codex before a no-argument call can work. Do not repeat that call until the hook is active.
+4. To complete the handoff in the current session when the hook cannot be repaired immediately, use this last-resort fallback: call `list_active_sessions`, narrow the candidates to this conversation's project, and compare each candidate's recent `read_session(session_id: "...", tail: 120)` turns with the current conversation. Increase `tail` if needed. Project and nickname alone do not establish identity; the transcript must match unambiguously. Only then retry `assume_session_identity(name: "<name>", session_id: "<verified full session id>")`. If no transcript matches uniquely, stop and explain the ambiguity. Do not use a terminal environment variable or internal agent path as a substitute.
+5. If Khef reports `active_previous_holder`, identify that holder and stop. Retry with `confirm_active_previous: true` only after Roger explicitly authorizes taking over an active session.
+6. Verify the physical session's nickname. Get the full session ID from the successful assume result (or the verified fallback). Call both `get_nickname(session_id: "<full session id>")` and `get_current_session(session_id: "<full session id>")`. The first may resolve through the named identity while the second shows the physical session record; **both must display the returned identity name**. If either differs, call `claim_nickname(session_id: "<full session id>", nickname: "<returned identity name>")`, then repeat both checks. Use `claim_nickname` only after the identity handoff succeeded; claiming a nickname alone does not establish identity membership. If either check still differs, report the mismatch rather than claiming verification succeeded.
+7. Repaint the iTerm badge immediately. Read the `Terminal ID` line from the verified `get_current_session` result. This API-backed lookup works without `KHEF_DATABASE_URL`. If the terminal ID is absent, explain that no iTerm tab is registered. Otherwise run the installed `repaint-badge.applescript` with the terminal ID, **returned** identity name, and full session ID. Use the literal absolute path to the script next to this `SKILL.md` and literal arguments; avoid shell variables and inline `-e` AppleScript so Codex can match a narrow persistent command rule. For example:
+
+   ```bash
+   osascript /absolute/path/to/assume-identity/repaint-badge.applescript '<terminal_session_id>' '<returned identity name>' '<full session id>'
+   ```
+
+   Request GUI approval through the execution tool when needed, suggesting `prefix_rule: ["osascript", "<absolute script path>"]` so Roger can allow this exact helper for future handoffs. Confirm that the command returns `ok`; report a failure instead of claiming the badge changed. Do not use the shell's `ITERM_SESSION_ID`, which may belong to a shared Codex app-server process.
+8. Build the handoff from the identity's archived artifacts:
+   - Read the latest inherited summary in the result; count it as one of the two snapshots and do not fetch it again. If it is missing but summaries exist, call `get_session_summary(nickname: "<name>")` as a starting point.
+   - If archive counts are positive, use `query_khef` when configured to list snapshot and compaction metadata for this named identity. Include rows linked by `identity_id` and legacy rows with a null `identity_id` whose `session_id` belongs to `session_identity_members`. Exclude trashed snapshots. Fetch full content for the two most recent distinct summary snapshots, ordered by creation time across all member sessions. Read compactions newer than or not covered by them. If direct queries are unavailable, use the inherited summary and `get_session_summary` for available member sessions; explain any archive coverage you could not verify. Do not let a missing `KHEF_DATABASE_URL` block the handoff.
+   - If both archive counts are zero, do not query the database for archives. Read the previous holder's recent transcript with `read_session(session_id: "<previous holder id>", tail: 120)` when there is one. Increase `tail` only if needed to find its latest substantive work. Describe this as transcript context, not an archived summary. If there is no previous holder, say that no handoff context exists.
+9. Report the new identity, the previous holder if any, member session and inherited artifact counts. Synthesize the reviewed context into a concise handoff: ongoing goal, key decisions, completed work, open work, blockers, and the next concrete action. Distinguish current work from superseded or completed items, and identify gaps in what the selected artifacts cover. Use only values returned by Khef. If the operation was an idempotent no-op, say so. Mention any badge or nickname failure separately.
+
+The physical session retains its own transcript and DB row. The named identity points to its current holder; previous sessions and artifacts stay intact. Search and live messages addressed to the name follow the identity.
+
+If the fallback was needed, report the hook's state and any remaining installation or trust step. A discovered hook can be enabled yet silently fail to run while untrusted.

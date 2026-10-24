@@ -196,6 +196,7 @@ AssistantsByIdCommands:
             - command
             - skill
             - prompt
+            - output-style
       - name: project
         in: query
         description: Project ID/handle/name (required for project scope)
@@ -223,8 +224,8 @@ AssistantsByIdCommands:
       - assistants
     summary: Create assistant command, skill, or prompt
     description: >-
-      Create a new command, skill, or prompt for an assistant. Claude Code supports commands and skills; Codex CLI
-      supports prompts (user scope only).
+      Create a new command, skill, prompt, or output style for an assistant. Claude Code supports commands, skills,
+      and output styles; Codex CLI supports prompts (user scope only) and skills.
     parameters:
       - name: handle
         in: path
@@ -297,6 +298,7 @@ AssistantsByIdCommandsById:
             - command
             - skill
             - prompt
+            - output-style
       - name: project
         in: query
         description: Project ID/handle/name (required for project scope)
@@ -354,6 +356,7 @@ AssistantsByIdCommandsById:
             - command
             - skill
             - prompt
+            - output-style
       - name: project
         in: query
         description: Project ID/handle/name (required for project scope)
@@ -423,6 +426,7 @@ AssistantsByIdCommandsById:
             - command
             - skill
             - prompt
+            - output-style
       - name: project
         in: query
         description: Project ID/handle/name (required for project scope)

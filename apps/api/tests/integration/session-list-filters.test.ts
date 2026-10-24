@@ -123,6 +123,21 @@ describe('GET /api/sessions — unnamed-session filters', () => {
     expect(ids).toEqual([]);
   });
 
+  it('session_ids returns only the exact comma-separated session IDs', async () => {
+    const ids = await fetchSeeded(`session_ids=${LABELED},${BARE_STUB}&limit=100`);
+    expect(ids.sort()).toEqual([LABELED, BARE_STUB].sort());
+  });
+
+  it('session_ids rejects more than 100 IDs', async () => {
+    const ids = Array.from({ length: 101 }, (_, index) => `session-${index}`).join(',');
+    const response = await app.inject({
+      method: 'GET',
+      url: `/api/sessions?session_ids=${ids}`,
+    });
+    expect(response.statusCode).toBe(400);
+    expect(JSON.parse(response.payload).error).toMatch(/at most 100/);
+  });
+
   it('sort=message_count orders by message count in both directions', async () => {
     const desc = await fetchSeeded('sort=message_count&order=desc&limit=100');
     expect(desc).toEqual([LABELED, NO_SUM, BARE_STUB, EMPTY_SUM]);

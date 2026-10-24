@@ -126,6 +126,10 @@ struct ReplyHistoryList: View {
                 footer
             }
         }
+        // Hidden, not just auto-hiding: with a mouse attached (or "Show scroll
+        // bars: Always") macOS draws permanent scroller tracks that clash with
+        // the panel. Wheel and trackpad scrolling still work.
+        .scrollIndicators(.never)
         .background(Theme.Palette.list)
         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.list))
         .overlay(
