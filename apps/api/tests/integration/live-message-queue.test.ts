@@ -3,7 +3,7 @@ import { randomUUID } from 'crypto';
 const terminal = vi.hoisted(() => vi.fn());
 vi.mock('../../src/services/live-message-terminal', () => ({ deliverLiveNudge: terminal, UNCERTAIN_DELIVERY_RETRY_MS: 15000 }));
 import { getRedis } from '../../src/services/redis';
-import { checkLiveMessages, clearLiveMessages, deleteLiveMessage, deliverLiveMessage, dismissLiveMessage, flushQueuedLiveMessages, redeliverLiveMessage, startLiveMessageWorker, stopLiveMessageWorker } from '../../src/services/live-messages';
+import { checkLiveMessages, clearLiveMessages, deleteLiveMessage, deliverLiveMessage, dismissLiveMessage, flushQueuedLiveMessages, redeliverLiveMessage, sendLiveMessage, startLiveMessageWorker, stopLiveMessageWorker } from '../../src/services/live-messages';
 
 const prefix = `test-live-queue:${randomUUID()}:`;
 const original = process.env.LIVE_MESSAGES_KEY_PREFIX;
@@ -44,6 +44,18 @@ describe('persistent live-message delivery queue', () => {
     expect(terminal).toHaveBeenCalledTimes(1);
     expect(terminal.mock.calls[0][1]).toContain('2 live messages');
     expect((await inbox()).every(m => m.delivery_state === 'notified')).toBe(true);
+  });
+  it('retries another recipient even when one terminal fails', async () => {
+    const broken = 'broken-terminal';
+    await sendLiveMessage('sender', broken, 'first', { deliveryState: 'queued' });
+    await sendLiveMessage('sender', recipient, 'second', { deliveryState: 'queued' });
+    terminal.mockImplementation(async (sessionId: string) => {
+      if (sessionId === broken) throw new Error('terminal unavailable');
+      return delivered;
+    });
+    await flushQueuedLiveMessages();
+    expect((await inbox())[0].delivery_state).toBe('notified');
+    expect((await checkLiveMessages(broken, { peek: true }))[0].delivery_state).toBe('sending');
   });
   it.each(['read', 'recall', 'dismiss', 'clear'])('never replays a queued message after %s', async action => {
     const { message } = await deliverLiveMessage('sender', recipient, 'gone');

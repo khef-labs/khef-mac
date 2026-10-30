@@ -55,6 +55,17 @@ export function useMemoryContentRenderer({
   const pendingScrollSlugRef = useRef<string | null>(null)
   const tocClickActiveUntilRef = useRef(0)
 
+  const renderSlideFragment = useCallback((content: string) => {
+    const maxWidth = memory?.metadata?.['svg-max-width']
+      ? parseInt(memory.metadata['svg-max-width'], 10)
+      : getSettings().diagram.defaultMaxWidth
+    const theme =
+      pickDiagramTheme(memory?.metadata?.['export-image-theme']) ??
+      pickDiagramTheme(projectMetadata?.['export-image-theme']) ??
+      globalDiagramTheme
+    return renderMarkdown(content, theme, maxWidth)
+  }, [memory?.metadata, projectMetadata, globalDiagramTheme])
+
   // Listen for storage changes to refresh diagram theme
   useEffect(() => {
     const handleStorage = (e: StorageEvent) => {
@@ -253,6 +264,7 @@ export function useMemoryContentRenderer({
 
   return {
     renderedContent,
+    renderSlideFragment,
     renderedEditContent,
     globalDiagramTheme,
     activeHeadingId,

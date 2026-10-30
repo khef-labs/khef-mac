@@ -28,9 +28,6 @@ interface ShortcutDeps {
   cancelEditingContent: () => void
   cancelEditingMetadata: () => void
 
-  // Slideshow
-  closeSlideshow: () => void
-
   // Content search
   openContentSearch: () => void
 
@@ -65,8 +62,7 @@ interface ShortcutDeps {
  *  2. Cmd+F content search toggle
  *  3. Arrow key prev/next navigation
  *  4. Main editing shortcuts (Esc, F slideshow, Cmd+E, Cmd+I, Cmd+Shift+I, Alt+C)
- *  5. Slideshow keys (arrows, Q)
- *  6. Cmd+S capture-phase listener
+ *  5. Cmd+S capture-phase listener
  */
 export function useMemoryPageShortcuts(deps: ShortcutDeps) {
   // Keep a stable ref to the full deps so the capture-phase listener
@@ -117,7 +113,7 @@ export function useMemoryPageShortcuts(deps: ShortcutDeps) {
       ) {
         return
       }
-      if (deps.isEditingContent || deps.isEditingMetadata) return
+      if (deps.isEditingContent || deps.isEditingMetadata || deps.isSlideshowOpen) return
 
       if (event.key === 'ArrowLeft') {
         event.preventDefault()
@@ -130,7 +126,7 @@ export function useMemoryPageShortcuts(deps: ShortcutDeps) {
 
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [deps.navigatePrev, deps.navigateNext, deps.isEditingContent, deps.isEditingMetadata])
+  }, [deps.navigatePrev, deps.navigateNext, deps.isEditingContent, deps.isEditingMetadata, deps.isSlideshowOpen])
 
   // 4. Main editing shortcuts
   useEffect(() => {
@@ -159,6 +155,7 @@ export function useMemoryPageShortcuts(deps: ShortcutDeps) {
         !event.altKey &&
         !deps.isEditingContent &&
         !deps.isEditingMetadata &&
+        !deps.isSlideshowOpen &&
         !deps.isViewingHistoricalSnapshot
       ) {
         const target = event.target as HTMLElement | null
@@ -240,29 +237,10 @@ export function useMemoryPageShortcuts(deps: ShortcutDeps) {
     deps.isViewingHistoricalSnapshot, deps.startEditingContent,
     deps.cancelEditingContent, deps.cancelEditingMetadata,
     deps.comments.captureSelection, deps.isContentDirty,
-    deps.isSlideshowOpen, deps.closeSlideshow,
+    deps.isSlideshowOpen,
   ])
 
-  // 5. Slideshow keys (arrows + Q to quit)
-  useEffect(() => {
-    if (!deps.isSlideshowOpen) return
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'ArrowLeft') {
-        event.preventDefault()
-        deps.navigatePrev()
-      } else if (event.key === 'ArrowRight') {
-        event.preventDefault()
-        deps.navigateNext()
-      } else if (event.key.toLowerCase() === 'q') {
-        event.preventDefault()
-        deps.closeSlideshow()
-      }
-    }
-    window.addEventListener('keydown', handleKeyDown)
-    return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [deps.isSlideshowOpen, deps.navigatePrev, deps.navigateNext, deps.closeSlideshow])
-
-  // 6. Capture-phase listener: intercept Cmd+S before the browser Save Page dialog
+  // 5. Capture-phase listener: intercept Cmd+S before the browser Save Page dialog
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey)) return

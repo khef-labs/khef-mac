@@ -37,7 +37,7 @@ import {
   getProjectPositionInfo,
 } from '../lib/projectNavContext'
 import { clearProjectReturn, loadSession, saveSession } from '../lib/store'
-import type { Memory, Pagination, SessionContext, MemoryType } from '../types'
+import type { Memory, Pagination, SessionContext, MemoryType, SearchParams } from '../types'
 import { ProjectContentStyleCard } from './memory-page/ProjectContentStyleCard'
 import styles from './ProjectPage.module.css'
 
@@ -522,9 +522,9 @@ export function ProjectPage({ projectId }: Props) {
               tag: filters.tag || undefined,
               handle: filters.handle || undefined,
               status: (filters.type || filters.subtype) ? filters.status || undefined : undefined,
-              sort: (filters.sort_field === 'slide_order' ? 'created_at' : filters.sort_field) as 'relevance' | 'updated_at' | 'created_at' | 'title',
+              sort: filters.sort_field as SearchParams['sort'],
               order: filters.sort_dir,
-              compact: filters.sort_field === 'slide_order' ? false : true,
+              compact: true,
               limit: pageSize,
               offset,
               created_after: dateFilters.created_after,
@@ -538,22 +538,7 @@ export function ProjectPage({ projectId }: Props) {
 
         if (cancelled) return
 
-        const memories = (() => {
-          if (filters.sort_field !== 'slide_order') return response.memories
-          return response.memories
-            .map((memory, index) => ({ memory, index }))
-            .sort((a, b) => {
-              const aVal = Number(a.memory.metadata?.['slide-order'])
-              const bVal = Number(b.memory.metadata?.['slide-order'])
-              const aNum = Number.isFinite(aVal) ? aVal : Number.POSITIVE_INFINITY
-              const bNum = Number.isFinite(bVal) ? bVal : Number.POSITIVE_INFINITY
-              if (aNum !== bNum) return aNum - bNum
-              return a.index - b.index
-            })
-            .map((item) => item.memory)
-        })()
-
-        setMemories(memories)
+        setMemories(response.memories)
         setPagination(response.pagination)
         setMissingMemoryCount(0)
       } catch (err: any) {
@@ -689,30 +674,13 @@ export function ProjectPage({ projectId }: Props) {
           tag: filters.tag || undefined,
           handle: filters.handle || undefined,
           status: (filters.type || filters.subtype) ? filters.status || undefined : undefined,
-          sort: (filters.sort_field === 'slide_order' ? 'created_at' : filters.sort_field) as any,
+          sort: filters.sort_field as SearchParams['sort'],
           order: filters.sort_dir === 'asc' ? 'asc' : undefined,
-          // slide_order needs metadata to re-sort client-side. compact responses
-          // omit metadata, which silently makes the sort fall back to API order.
-          compact: filters.sort_field === 'slide_order' ? false : true,
+          compact: true,
           limit: pagination.total_count,
           offset: 0,
         })
-        let allMemories = allResponse.memories
-        // Apply client-side slide order sort if needed
-        if (filters.sort_field === 'slide_order') {
-          allMemories = allMemories
-            .map((memory, index) => ({ memory, index }))
-            .sort((a, b) => {
-              const aVal = Number(a.memory.metadata?.['slide-order'])
-              const bVal = Number(b.memory.metadata?.['slide-order'])
-              const aNum = Number.isFinite(aVal) ? aVal : Number.POSITIVE_INFINITY
-              const bNum = Number.isFinite(bVal) ? bVal : Number.POSITIVE_INFINITY
-              if (aNum !== bNum) return aNum - bNum
-              return a.index - b.index
-            })
-            .map((item) => item.memory)
-        }
-        const ids = allMemories.map((m) => m.id)
+        const ids = allResponse.memories.map((m) => m.id)
         setNavContext(ids, memoryId, source)
       } catch {
         // Fallback to current page

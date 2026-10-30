@@ -4,7 +4,7 @@
   position: fixed;
   top: 0;
   bottom: 0;
-  left: 240px; /* AppShell sidebar width */
+  left: var(--app-sidebar-width, 240px);
   right: 0;
   z-index: 4;
   display: grid;

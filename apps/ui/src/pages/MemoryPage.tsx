@@ -6,6 +6,7 @@ import { ConfirmModal, useToast } from '../components/ui'
 import { AddToCollectionModal } from '../components/shared'
 import { SnapshotDiffViewer } from '../components/diff'
 import { useDocumentTitle } from '../hooks'
+import { getNextMemoryId, getPrevMemoryId } from '../lib/navContext'
 import {
   getMemory,
   getMemoryGraph,
@@ -83,6 +84,7 @@ export function MemoryPage({ id }: Props) {
   const [isSyncingKnowledge, setIsSyncingKnowledge] = useState(false)
   const [showSlideshowConfirm, setShowSlideshowConfirm] = useState(false)
   const [isSlideshowOpen, setIsSlideshowOpen] = useState(false)
+  const [slideshowStartAtEnd, setSlideshowStartAtEnd] = useState(false)
 
   const [showDeleteSnapshotConfirm, setShowDeleteSnapshotConfirm] = useState(false)
   const [showRestoreSnapshotConfirm, setShowRestoreSnapshotConfirm] = useState(false)
@@ -391,12 +393,25 @@ export function MemoryPage({ id }: Props) {
   }, [isEditingContent, isLoading])
 
   const openSlideshow = useCallback(() => {
+    setSlideshowStartAtEnd(false)
     setIsSlideshowOpen(true)
   }, [])
 
   const closeSlideshow = useCallback(() => {
     setIsSlideshowOpen(false)
   }, [])
+
+  const slideshowNext = useCallback(() => {
+    if (!getNextMemoryId()) return
+    setSlideshowStartAtEnd(false)
+    navigateNext()
+  }, [navigateNext])
+
+  const slideshowPrev = useCallback(() => {
+    if (!getPrevMemoryId()) return
+    setSlideshowStartAtEnd(true)
+    navigatePrev()
+  }, [navigatePrev])
 
 
 
@@ -468,7 +483,6 @@ export function MemoryPage({ id }: Props) {
     startEditingContent: editor.startEditingContent,
     cancelEditingContent: editor.cancelEditingContent,
     cancelEditingMetadata: meta.cancelEditingMetadata,
-    closeSlideshow,
     openContentSearch: contentSearch.openContentSearch,
     setDiagramViewerSvg,
     setDiagramViewerTheme,
@@ -482,25 +496,36 @@ export function MemoryPage({ id }: Props) {
   })
 
 
+  const slideshowOverlay = isSlideshowOpen && memory && (
+    <MemorySlideshowOverlay
+      requestedId={id}
+      memoryId={memory.id}
+      memoryType={memory.type}
+      content={memory.content}
+      renderFragment={renderer.renderSlideFragment}
+      navPosition={navPosition}
+      startAtEnd={slideshowStartAtEnd}
+      onClose={closeSlideshow}
+      onNext={slideshowNext}
+      onPrev={slideshowPrev}
+      onDiagramClick={(svg, theme) => {
+        setDiagramViewerSvg(svg)
+        setDiagramViewerTheme(theme)
+      }}
+    />
+  )
+
   if (isLoading) {
     return (
-      <div class={styles.page}>
-        <div class={styles.loading}>
-          <div class={styles.loadingSpinner} />
-          <span style={{ color: 'var(--muted)', fontSize: 'var(--text-sm)' }}>{loadingMessage}</span>
+      <>
+        <div class={styles.page}>
+          <div class={styles.loading}>
+            <div class={styles.loadingSpinner} />
+            <span style={{ color: 'var(--muted)', fontSize: 'var(--text-sm)' }}>{loadingMessage}</span>
+          </div>
         </div>
-        {isSlideshowOpen && (
-          <MemorySlideshowOverlay
-            renderedContent={renderer.renderedContent}
-            navPosition={navPosition}
-            onClose={closeSlideshow}
-            onDiagramClick={(svg, theme) => {
-              setDiagramViewerSvg(svg)
-              setDiagramViewerTheme(theme)
-            }}
-          />
-        )}
-      </div>
+        {slideshowOverlay}
+      </>
     )
   }
 
@@ -513,6 +538,7 @@ export function MemoryPage({ id }: Props) {
   }
 
   return (
+    <>
     <div class={styles.page}>
       <MemoryTopNav
         memory={memory}
@@ -649,6 +675,11 @@ export function MemoryPage({ id }: Props) {
         handleInlineSubmit={handleInlineSubmit}
         setShowDiscardContentConfirm={setShowDiscardContentConfirm}
         onMemoryChange={setMemory}
+        onCanvasNavigate={(direction) => {
+          if (meta.isEditingMetadata || isSlideshowOpen) return
+          if (direction === 'next') navigateNext()
+          else navigatePrev()
+        }}
         projectMetadata={project?.metadata}
       />
 
@@ -843,18 +874,6 @@ export function MemoryPage({ id }: Props) {
         />
       )}
 
-      {isSlideshowOpen && (
-        <MemorySlideshowOverlay
-          renderedContent={renderer.renderedContent}
-          navPosition={navPosition}
-          onClose={closeSlideshow}
-          onDiagramClick={(svg, theme) => {
-            setDiagramViewerSvg(svg)
-            setDiagramViewerTheme(theme)
-          }}
-        />
-      )}
-
       {showAddToCollection && memory && (
         <AddToCollectionModal
           memoryId={memory.id}
@@ -864,5 +883,7 @@ export function MemoryPage({ id }: Props) {
         />
       )}
     </div>
+    {slideshowOverlay}
+    </>
   )
 }

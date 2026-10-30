@@ -258,7 +258,7 @@ export interface MemorySearchParams {
   q?: string;
   search_mode?: SearchMode;
   // Sorting
-  sort?: string; // 'relevance' | 'updated_at' | 'created_at' | 'title'
+  sort?: string; // 'relevance' | 'updated_at' | 'created_at' | 'title' | 'slide_order'
   order?: string; // 'asc' | 'desc' (ignored for relevance)
   limit?: string;
   offset?: string;

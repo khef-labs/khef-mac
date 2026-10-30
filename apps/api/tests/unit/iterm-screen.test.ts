@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { hasOnlyGhostSuggestion, type ItermScreen, type ItermStyle } from '../../src/services/iterm-screen';
+import { hasEmptyPromptAtCursor, hasOnlyGhostSuggestion, type ItermScreen, type ItermStyle } from '../../src/services/iterm-screen';
 
 function screen(text = 'fix the claude compact stall', style: ItermStyle = { faint: true }): ItermScreen {
   const value = `❯\u00a0${text}`;
@@ -46,5 +46,20 @@ describe('iTerm ghost suggestion recognition', () => {
     unicode.contents[1].codePointsPerCell = [{ repeats: 2 }, { numCodePoints: 2, repeats: 1 }, { numCodePoints: 1, repeats: 1 }, { numCodePoints: 0, repeats: 1 }];
     unicode.contents[1].style = [{ repeats: 2 }, { repeats: 3, faint: true }];
     expect(hasOnlyGhostSuggestion(unicode)).toBe(true);
+  });
+});
+
+describe('iTerm empty prompt cursor recognition', () => {
+  it('accepts a blank prompt at the cursor and rejects old prompts and drafts', () => {
+    const blank = screen('', {});
+    expect(hasEmptyPromptAtCursor(blank)).toBe(true);
+    const oldPrompt = screen('', {}); oldPrompt.cursor.y = 100;
+    expect(hasEmptyPromptAtCursor(oldPrompt)).toBe(false);
+    expect(hasEmptyPromptAtCursor(screen('unsent draft', {}))).toBe(false);
+  });
+  it('rejects a blank first row with a continuation draft', () => {
+    const wrapped = screen('', {}); wrapped.contents[1].continuation = 2;
+    wrapped.contents.splice(2, 0, { text: 'more input' });
+    expect(hasEmptyPromptAtCursor(wrapped)).toBe(false);
   });
 });

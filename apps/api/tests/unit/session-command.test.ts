@@ -10,10 +10,11 @@ vi.mock('../../src/services/pty-daemon', () => ({
   writeCommandToPty: vi.fn(async () => {}),
 }));
 vi.mock('../../src/services/iterm-screen', () => ({
+  hasEmptyPromptAtCursor: vi.fn(() => false),
   hasOnlyGhostSuggestion: vi.fn(() => false),
   readItermScreen: vi.fn(async () => ({})),
 }));
-import { hasOnlyGhostSuggestion } from '../../src/services/iterm-screen';
+import { hasEmptyPromptAtCursor, hasOnlyGhostSuggestion } from '../../src/services/iterm-screen';
 import { hasEmptyAssistantPrompt, submitSessionCommand, assertSessionCommandReady, SessionCommandNotSubmittedError } from '../../src/services/session-command';
 import { writeCommandToPty, ptyHasPendingInput } from '../../src/services/pty-daemon';
 import type { ActiveSessionRow } from '../../src/services/active-sessions';
@@ -46,6 +47,18 @@ describe('session command delivery', () => {
     exec.mockImplementation((_command, _args, _options, callback) => callback(null, { stdout: '› unsent draft\n' }));
     await expect(submitSessionCommand({ terminal_session_id: 'guid' } as ActiveSessionRow, '/compact')).rejects.toThrow('empty assistant prompt');
     expect(exec).toHaveBeenCalledTimes(1);
+  });
+
+  it('requires live cursor proof when a stale transcript reports busy', async () => {
+    exec.mockImplementation((_command, args, _options, callback) => callback(null, {
+      stdout: args[1].includes('return contents') ? '› \n' : 'ok\n',
+    }));
+    const session = { terminal_session_id: 'guid' } as ActiveSessionRow;
+    await expect(submitSessionCommand(session, 'message', undefined, { requireCursorProof: true })).rejects.toThrow('cursor at an empty');
+    expect(exec).toHaveBeenCalledTimes(1);
+    vi.mocked(hasEmptyPromptAtCursor).mockReturnValueOnce(true);
+    expect(await submitSessionCommand(session, 'message', undefined, { requireCursorProof: true })).toBe(true);
+    expect(exec).toHaveBeenCalledTimes(3);
   });
 
   it('allows a verified ghost suggestion without accepting it with Tab', async () => {

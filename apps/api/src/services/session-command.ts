@@ -3,7 +3,7 @@ import { promisify } from 'util';
 import { mkdtemp, writeFile, rm } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { hasOnlyGhostSuggestion, readItermScreen } from './iterm-screen';
+import { hasEmptyPromptAtCursor, hasOnlyGhostSuggestion, readItermScreen } from './iterm-screen';
 import type { ActiveSessionRow } from './active-sessions';
 import { findPtyIdByPid, ptyHasPendingInput, writeCommandToPty } from './pty-daemon';
 
@@ -70,7 +70,7 @@ async function runItermScript(script: string, args: string[] = [], writing = fal
   }
 }
 
-export async function assertSessionCommandReady(session: ActiveSessionRow): Promise<string | undefined> {
+export async function assertSessionCommandReady(session: ActiveSessionRow, opts?: { requireCursorProof?: boolean }): Promise<string | undefined> {
   const guid = terminalGuid(session);
   if (guid) {
     const stdout = await runItermScript(terminalScript(guid, 'return contents of s'));
@@ -84,6 +84,15 @@ export async function assertSessionCommandReady(session: ActiveSessionRow): Prom
       }
       throw new SessionCommandNotReadyError('The terminal must show an empty assistant prompt. Clear its input before retrying.');
     }
+    if (opts?.requireCursorProof) {
+      try {
+        if (!hasEmptyPromptAtCursor(await readItermScreen(guid))) {
+          throw new SessionCommandNotReadyError('Waiting for the cursor at an empty assistant prompt.');
+        }
+      } catch (error) {
+        throw new SessionCommandNotReadyError((error as Error).message);
+      }
+    }
     return screen;
   }
   const pty = session.pid ? await findPtyIdByPid(session.pid) : null;
@@ -95,9 +104,10 @@ export async function submitSessionCommand(
   session: ActiveSessionRow,
   command: string,
   beforeWrite?: () => Promise<boolean>,
+  opts?: { requireCursorProof?: boolean },
 ): Promise<boolean> {
   if (/[\x00-\x1f\x7f]/.test(command)) throw new Error('Command must be a single line.');
-  const screen = await assertSessionCommandReady(session);
+  const screen = await assertSessionCommandReady(session, opts);
   const guid = terminalGuid(session);
   if (guid) {
     // Reading a terminal can take seconds. Revalidate the turn and inbox after

@@ -268,6 +268,9 @@ export function useSpeechSynthesis(): UseSpeechSynthesisReturn {
   useEffect(() => {
     return () => {
       if (isSupported) {
+        // Ignore late utterance events and delayed speakFrom callbacks after navigation.
+        generationRef.current++
+        chunksRef.current = []
         speechSynthesis.cancel()
       }
     }
@@ -336,7 +339,13 @@ export function useSpeechSynthesis(): UseSpeechSynthesisReturn {
     currentChunkRef.current = 0
     setChunks(newChunks)
 
-    if (newChunks.length === 0) return
+    if (newChunks.length === 0) {
+      setIsSpeaking(false)
+      setIsPaused(false)
+      setCurrentChunkIndex(-1)
+      setSpokenCharIndex(-1)
+      return
+    }
 
     setIsSpeaking(true)
     setIsPaused(false)

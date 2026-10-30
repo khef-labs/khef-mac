@@ -228,7 +228,7 @@
   position: fixed;
   bottom: 28px;
   right: 0;
-  left: calc(240px + 200px); /* AppShell sidebar + SectionNav sidebar */
+  left: calc(var(--app-sidebar-width, 240px) + 200px); /* AppShell sidebar + SectionNav sidebar */
   z-index: 6;
   display: flex;
   align-items: center;

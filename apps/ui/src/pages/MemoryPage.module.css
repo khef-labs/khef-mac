@@ -424,79 +424,6 @@
   background-color: var(--accent-subtle);
 }
 
-.ttsMenuContainer {
-  position: relative;
-}
-
-.ttsMenuOptions {
-  position: absolute;
-  top: 100%;
-  left: 0;
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  padding: var(--space-2);
-  min-width: 200px;
-  margin-top: var(--space-1);
-  opacity: 0;
-  visibility: hidden;
-  transform: translateY(-4px);
-  transition: all var(--transition-fast);
-  z-index: 100;
-}
-
-.ttsMenuContainer:hover .ttsMenuOptions {
-  opacity: 1;
-  visibility: visible;
-  transform: translateY(0);
-}
-
-.ttsControls {
-  display: flex;
-  gap: var(--space-1);
-  margin-bottom: var(--space-2);
-}
-
-.ttsControlButton {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: var(--space-2);
-  font-size: var(--text-sm);
-  color: var(--muted);
-  background-color: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  cursor: pointer;
-  transition: all var(--transition-fast);
-
-  &:hover:not(:disabled) {
-    border-color: var(--accent);
-    color: var(--accent);
-  }
-
-  &:disabled {
-    opacity: 0.4;
-    cursor: not-allowed;
-  }
-}
-
-.ttsControlButtonPrimary {
-  background-color: var(--accent);
-  border-color: var(--accent);
-  color: white;
-
-  &:hover:not(:disabled) {
-    background-color: var(--accent-hover);
-    border-color: var(--accent-hover);
-    color: white;
-  }
-}
-
 /* TTS highlight tracker — applied via data-tts-active attribute */
 .contentMarkdown [data-tts-active] {
   background: color-mix(in srgb, var(--accent) 12%, transparent);
@@ -825,8 +752,9 @@
 }
 
 .slideshowSurface {
-  width: min(1080px, 92vw);
-  max-height: calc(100vh - var(--space-12));
+  position: relative;
+  width: min(1440px, 96vw);
+  height: min(810px, calc(100vh - 96px));
   background: var(--bg);
   border: 1px solid var(--border);
   border-radius: var(--radius-xl);
@@ -834,16 +762,96 @@
   align-items: flex-start;
   justify-content: flex-start;
   margin: auto 0;
-  padding: var(--space-8);
-  overflow: auto;
+  padding: 0;
+  overflow: hidden;
 }
 
 .slideshowContent {
   width: 100%;
+  max-width: 1080px;
+  height: 100%;
+  margin-inline: auto;
+  overflow: auto;
+  padding: var(--space-8);
   color: var(--fg);
   font-size: var(--text-lg);
   line-height: 1.7;
   animation: slideshowFadeIn 0.15s ease-out;
+}
+
+.slideshowPane {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.slideshowPaneActive,
+.slideshowPaneOutgoing {
+  opacity: 1;
+}
+
+.slideshowPaneActive {
+  pointer-events: auto;
+  z-index: 1;
+}
+
+.slideshowMarkdownPane {
+  background: var(--bg);
+}
+
+.slideshowPaneCrossfade {
+  animation: slideshowPaneCrossfade 0.45s ease both;
+}
+
+@keyframes slideshowPaneCrossfade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.slideshowFragment {
+  animation: slideshowFadeIn 0.4s ease-out both;
+}
+
+.slideshowControls {
+  position: absolute;
+  bottom: var(--space-4);
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--fg);
+  font-size: var(--text-sm);
+  z-index: 1;
+}
+
+.slideshowControls button {
+  min-width: 32px;
+  min-height: 32px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.slideshowControls button:hover,
+.slideshowControls button:focus-visible {
+  background: var(--accent-subtle);
+  color: var(--accent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .slideshowContent,
+  .slideshowFragment,
+  .slideshowPaneCrossfade {
+    animation: none;
+  }
 }
 
 .slideshowCounter {

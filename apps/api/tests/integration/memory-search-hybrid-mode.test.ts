@@ -61,6 +61,8 @@ describe('GET /api/memories — retrieval mode', () => {
   const realQuery = dbClient.query;
   /** Executions of the exact-identifier preflight query. */
   let preflightCalls = 0;
+  /** Lexical queries still running after an early semantic failure. */
+  let pendingLexicalQueries = 0;
 
   beforeAll(async () => {
     await setupTestDb();
@@ -74,14 +76,20 @@ describe('GET /api/memories — retrieval mode', () => {
     // `matching_memories` is the lexical ranking CTE and appears in no other
     // query this route issues, so this counts lexical passes exactly.
     vi.spyOn(dbClient, 'query').mockImplementation((async (sql: any, params: any) => {
-      if (typeof sql === 'string' && sql.includes('matching_memories')) lexicalSqlCalls++;
+      const isLexical = typeof sql === 'string' && sql.includes('matching_memories');
+      if (isLexical) {
+        lexicalSqlCalls++;
+        pendingLexicalQueries++;
+      }
       // The preflight is the only query that compares the normalized handle
       // expression, so this counts it exactly.
       if (typeof sql === 'string' && sql.includes('btrim(regexp_replace(lower(coalesce(m.handle')
           && sql.includes('LIMIT 10')) preflightCalls++;
-      return (dbClient.query as any).getMockImplementation
-        ? await realQuery(sql, params)
-        : await realQuery(sql, params);
+      try {
+        return await realQuery(sql, params);
+      } finally {
+        if (isLexical) pendingLexicalQueries--;
+      }
     }) as any);
   });
 
@@ -364,6 +372,11 @@ describe('GET /api/memories — retrieval mode', () => {
         method: 'GET', url: '/api/memories?q=widget&mode=hybrid&compact=true',
       });
       expect(res.statusCode).toBe(500);
+      // The hybrid route reports a fatal semantic error immediately. Its
+      // lexical leg can still be finishing; let it release DB locks before
+      // the next test truncates the fixture tables.
+      await vi.waitFor(() => expect(lexicalSqlCalls).toBeGreaterThan(0));
+      await vi.waitFor(() => expect(pendingLexicalQueries).toBe(0));
     });
   });
 

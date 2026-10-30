@@ -1,0 +1,56 @@
+import { Pause, Play, Square, Volume2 } from 'lucide-preact'
+import clsx from 'clsx'
+import type { UseSpeechSynthesisReturn } from '../../hooks/useSpeechSynthesis'
+import styles from './SpeechControls.module.css'
+
+interface SpeechControlsProps {
+  tts: Pick<UseSpeechSynthesisReturn, 'isSupported' | 'isSpeaking' | 'isPaused' | 'pause' | 'resume' | 'stop'>
+  onRead: () => void
+  inline?: boolean
+  buttonClass?: string
+  activeButtonClass?: string
+}
+
+/** Playback UI shared by memory content and individual transcript segments. */
+export function SpeechControls({ tts, onRead, inline = false, buttonClass, activeButtonClass }: SpeechControlsProps) {
+  if (!tts.isSupported) return null
+  const playing = tts.isSpeaking && !tts.isPaused
+  const label = playing ? 'Pause reading' : tts.isPaused ? 'Resume reading' : 'Read aloud'
+  const play = () => tts.isPaused ? tts.resume() : onRead()
+
+  return (
+    <div class={clsx(styles.container, inline && styles.inline)} onClick={(event) => event.stopPropagation()}>
+      <button
+        type="button"
+        class={clsx(styles.button, buttonClass, tts.isSpeaking && [styles.active, activeButtonClass])}
+        onClick={() => playing ? tts.pause() : play()}
+        title={label}
+        aria-label={label}
+      >
+        {playing ? <Pause size={14} /> : <Volume2 size={14} />}
+      </button>
+      {inline ? tts.isSpeaking && (
+        <button type="button" class={styles.button} onClick={tts.stop} title="Stop reading" aria-label="Stop reading">
+          <Square size={14} />
+        </button>
+      ) : (
+        <div class={styles.options}>
+          <div class={styles.controls}>
+            <button type="button" class={clsx(styles.controlButton, !tts.isSpeaking && styles.primary)}
+              onClick={play} disabled={playing} title="Play" aria-label="Play">
+              <Play size={14} />
+            </button>
+            <button type="button" class={styles.controlButton} onClick={tts.pause}
+              disabled={!tts.isSpeaking || tts.isPaused} title="Pause" aria-label="Pause">
+              <Pause size={14} />
+            </button>
+            <button type="button" class={styles.controlButton} onClick={tts.stop}
+              disabled={!tts.isSpeaking} title="Stop" aria-label="Stop">
+              <Square size={14} />
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}

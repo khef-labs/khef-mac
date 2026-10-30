@@ -72,6 +72,7 @@ async function runPostMemorySqlSeeds(client: Client): Promise<void> {
   const seedFiles = [
     'seeds/samples_relations.sql',
     'seeds/samples_collections.sql',
+    'seeds/khef_demo_canvas_collection.sql',
   ];
 
   console.log('\nSeeding relations and collections...');

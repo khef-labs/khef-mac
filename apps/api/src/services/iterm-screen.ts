@@ -98,6 +98,26 @@ function cells(line: ItermLine): { text: string; style?: ItermStyle }[] {
   return result;
 }
 
+/** Prove the cursor is in a blank composer, rather than on an old prompt in scrollback. */
+export function hasEmptyPromptAtCursor(screen: ItermScreen): boolean {
+  if (!screen.cursor || !screen.contents?.length) return false;
+  const startY = screen.windowedCoordRange?.coordRange?.start?.y ?? screen.numLinesAboveScreen;
+  if (startY === undefined) return false;
+  const y = screen.cursor.y - startY;
+  const line = screen.contents[y];
+  const prompt = (line?.text ?? '').match(/^\s*[❯›>]\s?/);
+  if (!prompt || (line?.text ?? '').slice(prompt[0].length).trim()) return false;
+  const row = cells(line!);
+  let prefix = '';
+  let inputStart = 0;
+  while (inputStart < row.length && prefix.length < prompt[0].length) prefix += row[inputStart++].text;
+  if (prefix !== prompt[0] || screen.cursor.x !== inputStart) return false;
+  for (let n = y + 1; screen.contents[n - 1]?.continuation === 2; n++) {
+    if (!screen.contents[n] || (screen.contents[n].text ?? '').trim()) return false;
+  }
+  return true;
+}
+
 /** A ghost suggestion has no entered text and a cursor at the input's start. */
 export function hasOnlyGhostSuggestion(screen: ItermScreen): boolean {
   if (!screen.cursor || !screen.contents?.length) return false;

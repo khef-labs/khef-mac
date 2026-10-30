@@ -12,7 +12,6 @@ export function getRedis(): Redis {
       maxRetriesPerRequest: 3,
       lazyConnect: true,
       retryStrategy(times) {
-        if (times > 5) return null; // stop retrying
         return Math.min(times * 200, 2000);
       },
     });
@@ -54,10 +53,12 @@ export function getRedisSubscriber(): Redis {
 export async function connectRedis(): Promise<boolean> {
   try {
     const redis = getRedis();
-    await redis.connect();
+    // PING initiates a lazy connection and also works if another caller has
+    // already started it. The client keeps reconnecting after a startup miss.
+    await redis.ping();
     return true;
   } catch (err) {
-    logger.warn({ err }, 'Redis unavailable — live messaging disabled');
+    logger.warn({ err }, 'Redis unavailable — live messaging will retry');
     return false;
   }
 }

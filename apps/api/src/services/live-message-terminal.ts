@@ -39,13 +39,22 @@ export async function deliverLiveNudge(
     }
     if (compactSummaryService.isRunning(sessionId)) throw new SessionCommandNotReadyError('Waiting for Compact & Load Summary to finish.');
     const path = await resolveLiveTranscriptPath(session);
-    if (!(await readCompactSummaryTail(path)).idle) throw new SessionCommandNotReadyError('Waiting for the recipient to finish responding.');
+    // iTerm exposes the actual composer. A transcript can miss a completion
+    // event even after the prompt is clear, so only daemon PTYs need the
+    // transcript as their primary idle signal.
+    const hasItermPrompt = !!session.terminal_session_id;
+    const initialTranscript = await readCompactSummaryTail(path);
+    if (!hasItermPrompt && !initialTranscript.idle) {
+      throw new SessionCommandNotReadyError('Waiting for the recipient to finish responding.');
+    }
+    const transcriptSizeAtInspection = (await stat(path)).size;
     const barrier = awaitingTurn.get(sessionId);
     if (barrier?.pid === session.pid) {
       if (barrier.cursor.path !== path) barrier.cursor = new CompactSummaryCursor(path);
       await barrier.cursor.read(barrier.state);
+      const promptCanResolveBarrier = hasItermPrompt && Date.now() >= barrier.startDeadline;
       const retryUnstartedWrite = !barrier.state.activitySeen && Date.now() >= barrier.startDeadline;
-      if (!retryUnstartedWrite && (!barrier.state.activitySeen || !barrier.state.idle)) {
+      if (!promptCanResolveBarrier && !retryUnstartedWrite && (!barrier.state.activitySeen || !barrier.state.idle)) {
         throw new SessionCommandNotReadyError('Waiting for the previous message turn to finish.');
       }
     }
@@ -56,7 +65,10 @@ export async function deliverLiveNudge(
     method = session.terminal_session_id ? 'iterm' : 'daemon-pty';
     let submitted: boolean;
     try { submitted = await submitSessionCommand(session, text, async () => {
-      if (compactSummaryService.isRunning(sessionId) || !(await readCompactSummaryTail(path)).idle) {
+      const currentTranscript = await readCompactSummaryTail(path);
+      const transcriptChanged = (await stat(path)).size !== transcriptSizeAtInspection;
+      if (compactSummaryService.isRunning(sessionId) ||
+          !currentTranscript.idle && (!hasItermPrompt || transcriptChanged)) {
         throw new SessionCommandNotReadyError('Waiting for the recipient to finish responding.');
       }
       if (!await stillPending()) return false;
@@ -66,7 +78,7 @@ export async function deliverLiveNudge(
       if (awaitingTurn.size >= 256) awaitingTurn.delete(awaitingTurn.keys().next().value!);
       awaitingTurn.set(sessionId, { pid, cursor, state, startDeadline: Date.now() + TURN_START_WAIT_MS });
       return true;
-    }); }
+    }, { requireCursorProof: hasItermPrompt && !initialTranscript.idle }); }
     catch (error) {
       if (error instanceof SessionCommandNotReadyError || error instanceof SessionCommandNotSubmittedError) awaitingTurn.delete(sessionId);
       throw error;

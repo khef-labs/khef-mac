@@ -33,6 +33,47 @@ describe('Global Memories Search', () => {
     await client.query('TRUNCATE projects CASCADE');
   });
 
+    it('sorts slide metadata before pagination in lists and keyword searches', async () => {
+      const projectRes = await app.inject({
+        method: 'POST', url: '/api/projects', payload: { name: 'Slide Sort Test' }
+      });
+      const projectId = JSON.parse(projectRes.payload).project.id;
+
+      for (const [handle, slideOrder] of [
+        ['slide-ten', '10'], ['slide-twenty', '20'], ['slide-one', '1'], ['unranked', null]
+      ] as const) {
+        const created = await app.inject({
+          method: 'POST',
+          url: `/api/projects/${projectId}/memories`,
+          payload: { handle, title: handle, content: 'slide deck', type: 'context' }
+        });
+        expect(created.statusCode).toBe(201);
+        if (slideOrder !== null) {
+          const memoryId = JSON.parse(created.payload).memory.id;
+          const updated = await app.inject({
+            method: 'PUT',
+            url: `/api/memories/${memoryId}/metadata/slide-order`,
+            payload: { value: slideOrder }
+          });
+          expect(updated.statusCode).toBe(200);
+        }
+      }
+
+      for (const q of ['', '&q=slide']) {
+        const first = await app.inject({ method: 'GET', url: `/api/memories?project_id=${projectId}&sort=slide_order&order=asc&compact=true&limit=2${q}` });
+        const second = await app.inject({ method: 'GET', url: `/api/memories?project_id=${projectId}&sort=slide_order&order=asc&compact=true&limit=2&offset=2${q}` });
+        expect(first.statusCode).toBe(200);
+        expect(second.statusCode).toBe(200);
+        expect([...JSON.parse(first.payload).memories, ...JSON.parse(second.payload).memories].map((m: { handle: string }) => m.handle))
+          .toEqual(['slide-one', 'slide-ten', 'slide-twenty', 'unranked']);
+      }
+
+      const descending = await app.inject({ method: 'GET', url: `/api/memories?project_id=${projectId}&sort=slide_order&order=desc&compact=true` });
+      expect(descending.statusCode).toBe(200);
+      expect(JSON.parse(descending.payload).memories.map((m: { handle: string }) => m.handle))
+        .toEqual(['slide-twenty', 'slide-ten', 'slide-one', 'unranked']);
+    });
+
   describe('Cross-Project Search', () => {
     it('should search across all projects when project_id is not provided', async () => {
       // Create two projects

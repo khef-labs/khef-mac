@@ -58,6 +58,7 @@ apps/api/db/seed/memories/*/*/
 !apps/api/db/seed/memories/*/context/
 !apps/api/db/seed/memories/*/pattern/
 !apps/api/db/seed/memories/*/reference/
+!apps/api/db/seed/memories/khef-demo/canvas/
 
 # Backend: generated docs
 apps/api/docs/api/openapi.bundled.yaml

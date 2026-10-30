@@ -38,12 +38,24 @@ describe('guarded live-message delivery', () => {
     mocks.session.mockResolvedValue({ status: 'active', pid: process.pid, assistant_handle, terminal_session_id: 'guid' });
     if (assistant_handle === 'codex-cli') await writeFile(path, row({ type: 'event_msg', payload: { type: 'task_complete' } }));
     expect(await deliverLiveNudge(id, 'hello')).toMatchObject({ delivered: true, queued: false, delivery_method: 'iterm' });
-    expect(mocks.submit).toHaveBeenCalledWith(expect.objectContaining({ assistant_handle }), 'hello', expect.any(Function));
+    expect(mocks.submit).toHaveBeenCalledWith(expect.objectContaining({ assistant_handle }), 'hello', expect.any(Function), { requireCursorProof: false });
   });
-  it('waits during an assistant response', async () => {
+  it('waits during a daemon PTY assistant response', async () => {
+    mocks.session.mockResolvedValue({ status: 'active', pid: process.pid, assistant_handle: 'claude-code', terminal_session_id: null });
     await appendFile(path, row({ type: 'user', message: { content: 'working' } }));
     expect(await deliverLiveNudge(id, 'hello')).toMatchObject({ delivered: false, queued: true });
     expect(mocks.submit).not.toHaveBeenCalled();
+  });
+  it.each(['claude-code', 'codex-cli'])('delivers to a clear %s iTerm prompt when the transcript missed completion', async assistant_handle => {
+    mocks.session.mockResolvedValue({ status: 'active', pid: process.pid, assistant_handle, terminal_session_id: 'guid' });
+    await appendFile(path, row({ type: 'user', message: { content: 'work completed, but no end event was recorded' } }));
+    expect(await deliverLiveNudge(id, 'hello')).toMatchObject({ delivered: true, delivery_method: 'iterm' });
+    expect(mocks.submit).toHaveBeenCalledWith(expect.any(Object), 'hello', expect.any(Function), { requireCursorProof: true });
+  });
+  it('keeps a message queued when the iTerm composer contains a draft despite a stale transcript', async () => {
+    await appendFile(path, row({ type: 'user', message: { content: 'working' } }));
+    mocks.submit.mockRejectedValueOnce(new SessionCommandNotReadyError('The terminal must show an empty assistant prompt.'));
+    expect(await deliverLiveNudge(id, 'hello')).toMatchObject({ delivered: false, queued: true });
   });
   it('waits during compaction', async () => {
     mocks.running.mockReturnValue(true);
@@ -83,13 +95,14 @@ describe('guarded live-message delivery', () => {
     } finally { clock.mockRestore(); }
   });
 
-  it('waits for a real turn to finish even after the turn-start deadline passes', async () => {
+  it('waits for a busy terminal even after the turn-start deadline passes', async () => {
     await deliverLiveNudge(id, 'first');
     await appendFile(path, row({ type: 'user', message: { content: 'first' } }));
     const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 16_000);
     try {
+      mocks.submit.mockRejectedValueOnce(new SessionCommandNotReadyError('The terminal must show an empty assistant prompt.'));
       expect((await deliverLiveNudge(id, 'second')).queued).toBe(true);
-      expect(mocks.submit).toHaveBeenCalledTimes(1);
+      expect(mocks.submit).toHaveBeenCalledTimes(2);
       await appendFile(path, row({ type: 'assistant', message: { stop_reason: 'end_turn' } }));
       expect((await deliverLiveNudge(id, 'second')).delivered).toBe(true);
     } finally { clock.mockRestore(); }
@@ -105,14 +118,17 @@ describe('guarded live-message delivery', () => {
     expect(mocks.submit).toHaveBeenCalledTimes(2);
   });
 
-  it('keeps waiting after the uncertain retry delay when a turn actually started', async () => {
+  it('keeps waiting after an uncertain write when the terminal is still busy', async () => {
     mocks.submit.mockImplementationOnce(async (_session, _text, beforeWrite) => { await beforeWrite(); throw new Error('write timed out'); });
     await deliverLiveNudge(id, 'hello');
     await appendFile(path, row({ type: 'user', message: { content: 'hello' } }));
     const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 16_000);
-    try { expect(await deliverLiveNudge(id, 'hello')).toMatchObject({ delivered: false, queued: true }); }
+    try {
+      mocks.submit.mockRejectedValueOnce(new SessionCommandNotReadyError('The terminal must show an empty assistant prompt.'));
+      expect(await deliverLiveNudge(id, 'hello')).toMatchObject({ delivered: false, queued: true });
+    }
     finally { clock.mockRestore(); }
-    expect(mocks.submit).toHaveBeenCalledTimes(1);
+    expect(mocks.submit).toHaveBeenCalledTimes(2);
   });
 
   it('does not strand subsequent messages behind a turn when the write could not start', async () => {

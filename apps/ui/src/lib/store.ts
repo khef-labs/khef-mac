@@ -71,6 +71,10 @@ export interface KhefState {
   mcpDismissedServers: string[]
   // Splash
   splashSeen: boolean
+  // App navigation
+  shell: {
+    sidebarCollapsed: boolean
+  }
   // Database explorer
   dbx: {
     scriptsHeight: number
@@ -213,6 +217,9 @@ const DEFAULTS: KhefState = {
   },
   mcpDismissedServers: [],
   splashSeen: false,
+  shell: {
+    sidebarCollapsed: false,
+  },
   dbx: {
     // Section heights must stay >= the SECTION_HEIGHT_MIN enforced in
     // DbxPage.tsx (96px). Below that the section's filter + items get
@@ -516,6 +523,7 @@ export function loadStore(): KhefState {
     export: { ...DEFAULTS.export, ...(l.export ?? {}) },
     mcpDismissedServers: (l.mcpDismissedServers as string[] | undefined) ?? DEFAULTS.mcpDismissedServers,
     splashSeen: (l.splashSeen as boolean | undefined) ?? DEFAULTS.splashSeen,
+    shell: { ...DEFAULTS.shell, ...(l.shell ?? {}) },
     dbx: { ...DEFAULTS.dbx, ...(l.dbx ?? {}) },
     kapi: { ...DEFAULTS.kapi, ...migrateLegacyKapi(l.kapi) },
     diff: { ...DEFAULTS.diff, ...migrateLegacyDiff(l.diff) },

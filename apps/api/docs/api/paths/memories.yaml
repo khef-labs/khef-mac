@@ -75,7 +75,7 @@ ProjectsByIdMemories:
           default: keyword
       - name: sort
         in: query
-        description: Sort field (when q is present, defaults to relevance)
+          description: Sort field (when q is present, defaults to relevance). slide_order sorts numeric slide-order metadata, with missing values last.
         schema:
           type: string
           enum:
@@ -83,6 +83,7 @@ ProjectsByIdMemories:
             - updated_at
             - created_at
             - title
+              - slide_order
       - name: order
         in: query
         description: Sort order (ignored for relevance)

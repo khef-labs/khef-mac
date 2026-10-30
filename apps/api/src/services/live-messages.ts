@@ -264,8 +264,18 @@ let worker: ReturnType<typeof setTimeout> | undefined;
 let workerRun: Promise<void> | undefined;
 let workerStopped = true;
 export async function flushQueuedLiveMessages(): Promise<void> {
-  for (const inbox of await listAllInboxes()) {
-    if (inbox.messages.some(m => ['queued', 'failed', 'sending'].includes(m.delivery_state ?? ''))) await flushLiveMessageSession(inbox.to_session_id);
+  const pending = (await listAllInboxes()).filter(inbox =>
+    inbox.messages.some(m => ['queued', 'failed', 'sending'].includes(m.delivery_state ?? '')));
+  // One broken or slow terminal must not prevent other recipients from being
+  // retried. Bound concurrency to avoid overwhelming iTerm's AppleScript API.
+  for (let index = 0; index < pending.length; index += 4) {
+    const batch = pending.slice(index, index + 4);
+    const results = await Promise.allSettled(batch.map(inbox => flushLiveMessageSession(inbox.to_session_id)));
+    results.forEach((result, offset) => {
+      if (result.status === 'rejected') {
+        logger.warn({ err: result.reason, sessionId: batch[offset].to_session_id }, 'Live message recipient retry failed');
+      }
+    });
   }
 }
 export function startLiveMessageWorker(): void {

@@ -23,6 +23,8 @@ import type { ViewMode, SortOrder } from '../components/session'
 import { useKdagBackends } from '../hooks/useKdagBackends'
 import { CODEX_FAMILY_MODELS, ModelSelectOptions, modelDisplayName } from '../components/ui/ModelSelectOptions'
 import { useLiveUpdates } from '../hooks/useLiveUpdates'
+import { useSpeechSynthesis } from '../hooks/useSpeechSynthesis'
+import { SpeechControls } from '../components/shared/SpeechControls'
 import { SessionContextMenu } from '../components/shared/SessionContextMenu'
 import { buildTypeHierarchy, getTypeLabel } from '../lib/memoryTypes'
 import { getContextUsageLevel } from '../lib/contextUsage'
@@ -256,6 +258,13 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
   const [, setLocation] = useLocation()
   const [session, setSession] = useState<SessionDetail | null>(null)
   const [chunks, setChunks] = useState<SessionChunk[]>([])
+  const tts = useSpeechSynthesis()
+  const [speakingSegmentKey, setSpeakingSegmentKey] = useState<string | null>(null)
+  // One controller for the page, rather than one global speech queue per card.
+  useEffect(() => {
+    tts.stop()
+    setSpeakingSegmentKey(null)
+  }, [id, tts.stop])
   const [isLoading, setIsLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [searchQuery, setSearchQuery] = useState('')
@@ -1446,6 +1455,28 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
   const parsedContextOpen = searchContextTarget?.viewMode === 'parsed'
   const displayedSegments = parsedContextOpen ? visibleSegments : matchingSegments
 
+  useEffect(() => {
+    if (speakingSegmentKey && (viewMode !== 'parsed' || !displayedSegments.some(segment => segment.key === speakingSegmentKey))) {
+      tts.stop()
+      setSpeakingSegmentKey(null)
+    }
+  }, [viewMode, displayedSegments, speakingSegmentKey, tts.stop])
+
+  const speechControls = (segment: ParsedSegment) => (
+    <SpeechControls
+      inline
+      tts={{
+        ...tts,
+        isSpeaking: speakingSegmentKey === segment.key && tts.isSpeaking,
+        isPaused: speakingSegmentKey === segment.key && tts.isPaused,
+      }}
+      onRead={() => {
+        setSpeakingSegmentKey(segment.key)
+        tts.speak(segment.content)
+      }}
+    />
+  )
+
   // Parsed view only: pre-render markdown for prose segments (user, assistant,
   // thinking) into an HTML map. Tool blocks stay as raw <pre> — markdown would
   // mangle command output/JSON. Rendering is async, so we build the map in an
@@ -2301,6 +2332,7 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
                         <span>Assistant</span>
                       </>
                     )}
+                    {speechControls(segment)}
                   </div>
                   {searchTerms.length > 0 ? (
                     <div class={`${styles.segmentContent} ${styles.searchExcerpt}`}>

@@ -1,6 +1,7 @@
 import type { RefObject } from 'preact'
 import { useMemo } from 'preact/hooks'
-import { Copy, Pencil, Search, X, ImagePlus, ListTree, MessageSquareText, Send, Save, Volume2, Pause, Play, Square } from 'lucide-preact'
+import { Copy, Pencil, Search, X, ImagePlus, ListTree, MessageSquareText, Send, Save } from 'lucide-preact'
+import { SpeechControls } from '../../components/shared/SpeechControls'
 import { ContentStyleMenu } from './ContentStyleMenu'
 import clsx from 'clsx'
 import { CodeEditor } from '../../components/editor'
@@ -111,6 +112,7 @@ interface Props {
   // Actions
   setShowDiscardContentConfirm: (v: boolean) => void
   onMemoryChange?: (next: Memory) => void
+  onCanvasNavigate: (direction: 'next' | 'prev') => void
   projectMetadata?: Record<string, string> | null
 }
 
@@ -148,6 +150,7 @@ export function MemoryContentSection({
   handleInlineSubmit,
   setShowDiscardContentConfirm,
   onMemoryChange,
+  onCanvasNavigate,
   projectMetadata,
 }: Props) {
   const renderedContentWithSearchMatches = useMemo(
@@ -284,65 +287,12 @@ export function MemoryContentSection({
               buttonClass={styles.editButton}
             />
 
-            {tts.isSupported && (
-              <div class={styles.ttsMenuContainer}>
-                <button
-                  class={clsx(styles.editButton, tts.isSpeaking && styles.editButtonActive)}
-                  onClick={() => {
-                    if (tts.isSpeaking && !tts.isPaused) {
-                      tts.pause()
-                    } else if (tts.isPaused) {
-                      tts.resume()
-                    } else {
-                      tts.speak(memory?.content || '')
-                    }
-                  }}
-                  title={
-                    tts.isSpeaking && !tts.isPaused
-                      ? 'Pause'
-                      : tts.isPaused
-                        ? 'Resume'
-                        : 'Read aloud'
-                  }
-                >
-                  {tts.isSpeaking && !tts.isPaused ? <Pause size={14} /> : <Volume2 size={14} />}
-                </button>
-                <div class={styles.ttsMenuOptions}>
-                  <div class={styles.ttsControls}>
-                    <button
-                      class={clsx(styles.ttsControlButton, !tts.isSpeaking && styles.ttsControlButtonPrimary)}
-                      onClick={() => {
-                        if (tts.isPaused) {
-                          tts.resume()
-                        } else if (!tts.isSpeaking) {
-                          tts.speak(memory?.content || '')
-                        }
-                      }}
-                      disabled={tts.isSpeaking && !tts.isPaused}
-                      title="Play"
-                    >
-                      <Play size={14} />
-                    </button>
-                    <button
-                      class={styles.ttsControlButton}
-                      onClick={() => tts.pause()}
-                      disabled={!tts.isSpeaking || tts.isPaused}
-                      title="Pause"
-                    >
-                      <Pause size={14} />
-                    </button>
-                    <button
-                      class={styles.ttsControlButton}
-                      onClick={() => tts.stop()}
-                      disabled={!tts.isSpeaking}
-                      title="Stop"
-                    >
-                      <Square size={14} />
-                    </button>
-                  </div>
-                </div>
-              </div>
-            )}
+            <SpeechControls
+              tts={tts}
+              onRead={() => tts.speak(memory?.content || '')}
+              buttonClass={styles.editButton}
+              activeButtonClass={styles.editButtonActive}
+            />
             <button
               class={styles.editButton}
               onClick={onCloneMemory}
@@ -525,7 +475,7 @@ export function MemoryContentSection({
               )}
             </>
           ) : memory?.type && CANVAS_TYPES.has(memory.type) && memory?.content ? (
-            <CanvasViewer content={memory.content} />
+            <CanvasViewer content={memory.content} onPageNavigate={onCanvasNavigate} />
           ) : !renderer.renderedContent && memory?.content ? (
             <div class={styles.contentLoading}>
               <div class={styles.contentSpinner} />

@@ -225,7 +225,7 @@ export interface SearchParams {
   externalUrl?: string
   handle?: string
   status?: string
-  sort?: 'relevance' | 'updated_at' | 'created_at' | 'created_at_asc' | 'title'
+  sort?: 'relevance' | 'updated_at' | 'created_at' | 'created_at_asc' | 'title' | 'slide_order'
   order?: 'asc' | 'desc'
   compact?: boolean
   limit?: number

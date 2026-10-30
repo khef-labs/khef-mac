@@ -2,7 +2,7 @@
 .wrapper {
   position: fixed;
   top: 0;
-  left: 240px; /* AppShell sidebar width */
+  left: var(--app-sidebar-width, 240px);
   right: 0;
   bottom: var(--page-meta-footer-height, 36px); /* room for PageMetaFooter bar; 0 when hidden */
   display: flex;

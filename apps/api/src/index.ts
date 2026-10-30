@@ -250,10 +250,10 @@ const start = async () => {
     // Start active session background scanner
     startBackgroundScanner();
 
-    // Connect Redis for live messaging (non-blocking)
-    connectRedis().then(connected => {
-      if (connected && process.env.NODE_ENV !== 'test') startLiveMessageWorker();
-    }).catch((err) => {
+    // Start the retry worker even when Redis is temporarily unavailable at
+    // startup. The client reconnects and the worker then drains stored inboxes.
+    if (process.env.NODE_ENV !== 'test') startLiveMessageWorker();
+    connectRedis().catch((err) => {
       logger.warn({ err }, 'Redis connection error');
     });
 

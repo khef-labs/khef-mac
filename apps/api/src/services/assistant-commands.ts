@@ -811,7 +811,7 @@ export interface SyncResult {
   action: 'created' | 'updated' | 'unchanged';
 }
 
-const CODEX_BUILT_IN_SKILLS = new Set(['assume-identity', 'get-session-summary']);
+const CODEX_BUILT_IN_SKILLS = new Set(['assume-identity', 'get-session-summary', 'khef-canvas-slides']);
 
 export function syncBuiltInSkills(assistantHandle: string): SyncResult[] {
   if (assistantHandle !== 'claude-code' && assistantHandle !== 'codex-cli') {

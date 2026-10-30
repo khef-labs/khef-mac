@@ -211,7 +211,7 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
 
     // Sorting parameters
     const isSearching = !!(q && q.trim());
-    const sortKey = ((): 'relevance' | 'updated_at' | 'created_at' | 'title' => {
+    const sortKey = ((): 'relevance' | 'updated_at' | 'created_at' | 'title' | 'slide_order' => {
       if (isSearching) return (sort as any) || 'relevance';
       return (sort as any) || 'updated_at';
     })();
@@ -223,6 +223,12 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
       }
       return (order.toLowerCase() === 'asc' ? 'asc' : 'desc');
     })();
+    const slideOrderExpr = `(
+        SELECT CASE WHEN mm_slide.value ~ '^[0-9]+$' THEN mm_slide.value::numeric END
+        FROM memory_metadata mm_slide
+        JOIN metadata md_slide ON md_slide.id = mm_slide.metadata_id
+        WHERE mm_slide.memory_id = m.id AND md_slide.field = 'slide-order'
+      )`;
 
     // Resolve project if provided (UUID-only for project_id; name/handle via dedicated params)
     // project_id supports comma-separated UUIDs for multi-project filtering
@@ -528,7 +534,9 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
             ? `ORDER BY m.updated_at ${orderKey.toUpperCase()}, m.id ASC`
             : sortKey === 'created_at'
               ? `ORDER BY m.created_at ${orderKey.toUpperCase()}, m.id ASC`
-              : `ORDER BY m.title ${orderKey.toUpperCase()}, m.id ASC`}
+              : sortKey === 'slide_order'
+                ? `ORDER BY ${slideOrderExpr} ${orderKey.toUpperCase()} NULLS LAST, m.created_at ASC, m.id ASC`
+                : `ORDER BY m.title ${orderKey.toUpperCase()}, m.id ASC`}
         LIMIT $${params.length + 1} OFFSET $${params.length + 2}
       `;
       // Hybrid and semantic modes fuse a fixed candidate window from both
@@ -692,6 +700,8 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
             ? `ORDER BY m.created_at ${orderKey.toUpperCase()}, m.id ASC`
             : sortKey === 'title'
               ? `ORDER BY m.title ${orderKey.toUpperCase()}, m.id ASC`
+              : sortKey === 'slide_order'
+                ? `ORDER BY ${slideOrderExpr} ${orderKey.toUpperCase()} NULLS LAST, m.created_at ASC, m.id ASC`
               : `ORDER BY m.updated_at DESC, m.id ASC`}
         LIMIT $${params.length + 1} OFFSET $${params.length + 2}
       `;
