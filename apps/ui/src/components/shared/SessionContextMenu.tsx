@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'preact/hooks'
-import { Copy, Sparkles, ExternalLink, Terminal, EyeOff, Save, AlignLeft, Minimize2 } from 'lucide-preact'
+import { Copy, Sparkles, ExternalLink, Terminal, EyeOff, Save, MessageSquareText, AlignLeft, Minimize2 } from 'lucide-preact'
 import styles from './MemoryContextMenu.module.css'
 
 interface SessionContextMenuProps {
@@ -23,6 +23,7 @@ interface SessionContextMenuProps {
   onCopyResume?: (sessionId: string) => void
   onRemove?: (sessionId: string) => void
   onSaveToMemory?: (text: string) => void
+  onReplyWithMessage?: (text: string) => void
 }
 
 export function SessionContextMenu({
@@ -44,6 +45,7 @@ export function SessionContextMenu({
   onCopyResume,
   onRemove,
   onSaveToMemory,
+  onReplyWithMessage,
 }: SessionContextMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null)
 
@@ -113,6 +115,7 @@ export function SessionContextMenu({
     const menuWidth = onSummarize ? 290 : 220
     const itemCount = 1 +
       (copyText !== undefined ? 1 : 0) +
+      (copyText !== undefined && onReplyWithMessage ? 1 : 0) +
       (copyText !== undefined && onSaveToMemory ? 1 : 0) +
       (onSummarize ? 1 : 0) +
       (onSummarizeCompactLoad ? 1 : 0) +
@@ -214,6 +217,19 @@ export function SessionContextMenu({
         >
           <span>Save to memory</span>
           <Save size={14} class={styles.copyIcon} />
+        </button>
+      )}
+      {copyText !== undefined && onReplyWithMessage && (
+        <button
+          type="button"
+          class={styles.menuItem}
+          onClick={() => {
+            onReplyWithMessage(copyText)
+            onClose()
+          }}
+        >
+          <span>Reply with message</span>
+          <MessageSquareText size={14} class={styles.copyIcon} />
         </button>
       )}
       <button

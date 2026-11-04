@@ -8,8 +8,9 @@ function json(body: unknown) {
   return { status: 200, contentType: 'application/json', body: JSON.stringify(body) }
 }
 
-test('turn context menu copies or saves an addressable chunk', async ({ page }) => {
+test('turn context menu copies, saves, or replies to an addressable chunk', async ({ page }) => {
   let createdMemory: Record<string, unknown> | null = null
+  let sentMessage: Record<string, unknown> | null = null
   await page.addInitScript(() => {
     Object.defineProperty(navigator, 'clipboard', {
       configurable: true,
@@ -37,8 +38,12 @@ test('turn context menu copies or saves an addressable chunk', async ({ page }) 
     route.fulfill(json({ entries: [], total_count: 0 }))
   )
   await page.route('**/api/active-sessions*', (route) =>
-    route.fulfill(json({ sessions: [] }))
+    route.fulfill(json({ sessions: [{ id: SESSION_ID, pid: 12345, pid_is_self: false, status: 'active' }] }))
   )
+  await page.route(`**/api/live-messages/${SESSION_ID}`, async (route) => {
+    sentMessage = route.request().postDataJSON()
+    await route.fulfill(json({ messages: [{ id: 'message-1' }], recipients: 1 }))
+  })
   await page.route('**/api/projects', (route) =>
     route.fulfill(json({
       projects: [{
@@ -85,7 +90,7 @@ test('turn context menu copies or saves an addressable chunk', async ({ page }) 
         project: { id: '019bfb22-c7f9-7fa8-8383-9da68a0620aa', handle: 'khef', display_name: 'Khef', name: 'khef' },
         assistant: { handle: 'codex-cli', name: 'Codex CLI' },
         file_path: `/tmp/${SESSION_ID}.jsonl`,
-        status: 'ended',
+        status: 'active',
       },
       chunks: [{ id: CHUNK_ID, chunk_index: 0, message_count: 1, content: `Assistant: ${TURN_TEXT}` }],
     }))
@@ -127,4 +132,40 @@ test('turn context menu copies or saves an addressable chunk', async ({ page }) 
   })
   await expect(page.getByText('Saved to memory')).toBeVisible()
   await expect(page.getByRole('button', { name: 'View' })).toBeVisible()
+
+  await turn.click({ button: 'right' })
+  await page.getByRole('button', { name: 'Reply with message' }).click()
+  const replyDialog = page.getByRole('dialog', { name: 'Reply with message' })
+  await expect(replyDialog).toBeVisible()
+  const messageInput = replyDialog.getByLabel('Message')
+  const quoted = `> ${TURN_TEXT}\n\n`
+  await expect(messageInput).toHaveValue(quoted)
+  await expect(replyDialog.getByRole('button', { name: 'Send message' })).toBeDisabled()
+  await messageInput.fill(`${quoted}Please review this correction.`)
+  await replyDialog.click({ position: { x: 5, y: 5 } })
+  await expect(messageInput).toHaveValue(`${quoted}Please review this correction.`)
+  await page.keyboard.press('Escape')
+  await expect(replyDialog).toBeHidden()
+
+  await turn.click({ button: 'right' })
+  await page.getByRole('button', { name: 'Reply with message' }).click()
+  await messageInput.fill(`${quoted}Please review this correction.`)
+  await page.keyboard.press('Escape')
+  await expect(replyDialog).toBeHidden()
+
+  await turn.click({ button: 'right' })
+  await page.getByRole('button', { name: 'Reply with message' }).click()
+  await messageInput.fill(`${quoted}Please review this correction.`)
+  await replyDialog.getByRole('button', { name: 'Cancel' }).click()
+  await expect(replyDialog).toBeHidden()
+
+  await turn.click({ button: 'right' })
+  await page.getByRole('button', { name: 'Reply with message' }).click()
+  await messageInput.fill(`${quoted}Please review this correction.`)
+  await replyDialog.getByRole('button', { name: 'Send message' }).click()
+  await expect(replyDialog).toBeHidden()
+  await expect.poll(() => sentMessage).toEqual({
+    from_session_id: 'khef-ui',
+    content: `${quoted}Please review this correction.`.trim(),
+  })
 })

@@ -1,4 +1,5 @@
 import { FastifyPluginAsync } from 'fastify';
+import { searchSemanticPassages } from '../services/within-memory-semantic';
 import { query, getClient } from '../db/client';
 import { Memory } from '../types';
 import { normalizeWebsearchQuery } from '../utils/search-query';
@@ -124,7 +125,7 @@ function formatWithinMemorySearch(result: WithinMemorySearchResult): string {
   for (const section of result.sections) {
     lines.push(`${'#'.repeat(Math.max(2, section.level + 1))} ${section.heading}`);
     for (const hit of section.hits) {
-      lines.push(`> ${hit.excerpt}`);
+      lines.push(`> [${hit.source}] ${hit.excerpt}`);
       lines.push('');
     }
   }
@@ -132,7 +133,7 @@ function formatWithinMemorySearch(result: WithinMemorySearchResult): string {
   return lines.join('\n').trimEnd();
 }
 
-async function searchWithinMemory(memory: MemoryRow, queryText: string): Promise<WithinMemorySearchResult> {
+async function searchKeywordWithinMemory(memory: MemoryRow, queryText: string): Promise<WithinMemorySearchResult> {
   const searchRows = await query<SearchMatchRow>(
     `WITH search_query AS (
        SELECT websearch_to_tsquery('english', $2) AS q
@@ -201,7 +202,8 @@ async function searchWithinMemory(memory: MemoryRow, queryText: string): Promise
       existing.hits.push({
         excerpt,
         match_start: match.start,
-        match_end: match.end
+          match_end: match.end,
+          source: 'keyword'
       });
     }
 
@@ -220,7 +222,8 @@ async function searchWithinMemory(memory: MemoryRow, queryText: string): Promise
         hits: [{
           excerpt: generateExcerpt(memory.content, 240),
           match_start: 0,
-          match_end: 0
+          match_end: 0,
+          source: 'keyword'
         }]
       });
     }
@@ -242,6 +245,83 @@ async function searchWithinMemory(memory: MemoryRow, queryText: string): Promise
     match_count: sectionsWithHits.reduce((sum, section) => sum + section.hits.length, 0),
     sections: sectionsWithHits,
     markdown: ''
+  };
+  result.markdown = formatWithinMemorySearch(result);
+  return result;
+}
+
+async function searchWithinMemory(
+  memory: MemoryRow,
+  queryText: string,
+  mode: 'keyword' | 'semantic' | 'hybrid',
+): Promise<WithinMemorySearchResult> {
+  const keyword = mode === 'semantic'
+    ? {
+        memory_id: memory.id,
+        title: memory.title,
+        query: queryText,
+        match_count: 0,
+        sections: [],
+        markdown: '',
+      } satisfies WithinMemorySearchResult
+    : await searchKeywordWithinMemory(memory, queryText);
+  if (mode === 'keyword') return keyword;
+
+  const semantic = await searchSemanticPassages(memory.id, memory.content, queryText);
+  const parsedSections = parseMarkdownSections(memory.content);
+  const fallbackSection = {
+    heading: 'Document body', level: 1, start: 0, end: memory.content.length,
+  };
+  const sections = new Map<string, WithinMemorySearchSectionResult>();
+  for (const section of keyword.sections) {
+    sections.set(`${section.start}:${section.heading}`, { ...section, hits: [...section.hits] });
+  }
+
+  const semanticKeys: string[] = [];
+  for (const passage of semantic.passages) {
+    const section = findSectionForOffset(parsedSections, passage.start) ?? fallbackSection;
+    const key = `${section.start}:${section.heading}`;
+    if (!sections.has(key)) {
+      sections.set(key, {
+        heading: section.heading,
+        level: section.level,
+        start: section.start,
+        end: section.end,
+        hits: [],
+      });
+    }
+    if (!semanticKeys.includes(key)) semanticKeys.push(key);
+    sections.get(key)!.hits.push({
+      excerpt: passage.excerpt,
+      match_start: passage.start,
+      match_end: passage.end,
+      source: 'semantic',
+      anchor_text: passage.anchor_text,
+      score: passage.score,
+    });
+  }
+
+  const orderedKeys = [...semanticKeys, ...[...sections.keys()].filter((key) => !semanticKeys.includes(key))];
+  const orderedSections = orderedKeys.map((key) => {
+    const section = sections.get(key)!;
+    return {
+      ...section,
+      hits: section.hits.sort((a, b) =>
+        (a.source === 'semantic' ? 0 : 1) - (b.source === 'semantic' ? 0 : 1)
+        || (b.score ?? 0) - (a.score ?? 0)
+        || a.match_start - b.match_start),
+    };
+  });
+  const result: WithinMemorySearchResult = {
+    memory_id: memory.id,
+    title: memory.title,
+    query: queryText,
+    match_count: orderedSections.reduce((total, section) => total + section.hits.length, 0),
+    keyword_count: keyword.match_count,
+    semantic_count: semantic.passages.length,
+    semantic_status: semantic.status,
+    sections: orderedSections,
+    markdown: '',
   };
   result.markdown = formatWithinMemorySearch(result);
   return result;
@@ -448,7 +528,7 @@ const memorySectionsRoutes: FastifyPluginAsync = async (fastify) => {
   // GET /api/memories/:memoryId/search
   fastify.get<{
     Params: { memoryId: string };
-    Querystring: { q?: string };
+    Querystring: { q?: string; mode?: string };
   }>('/:memoryId/search', async (request, reply) => {
     let { memoryId } = request.params;
     const queryText = request.query.q?.trim();
@@ -469,9 +549,14 @@ const memorySectionsRoutes: FastifyPluginAsync = async (fastify) => {
       return reply.code(400).send({ error: 'q is required' });
     }
 
+    const mode = request.query.mode ?? 'keyword';
+    if (!['keyword', 'semantic', 'hybrid'].includes(mode)) {
+      return reply.code(400).send({ error: 'mode must be keyword, semantic, or hybrid' });
+    }
+
     try {
       const memory = await fetchMemory(memoryId);
-      return await searchWithinMemory(memory, queryText);
+      return await searchWithinMemory(memory, queryText, mode as 'keyword' | 'semantic' | 'hybrid');
     } catch (error: any) {
       if (error.statusCode === 404) {
         return reply.code(404).send({ error: error.message });

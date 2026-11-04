@@ -1,10 +1,15 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import Fastify, { FastifyInstance } from 'fastify';
 import { Client } from 'pg';
 import { setupTestDb, cleanupTestDb, TEST_DATABASE_URL } from '../setup';
 
 // Set env before importing routes so db client uses correct URL
 process.env.DATABASE_URL = TEST_DATABASE_URL;
+
+const semanticMock = vi.hoisted(() => vi.fn());
+vi.mock('../../src/services/within-memory-semantic', () => ({
+  searchSemanticPassages: semanticMock,
+}));
 
 import projectRoutes from '../../src/routes/projects';
 import projectMemoryRoutes from '../../src/routes/project-memories';
@@ -63,6 +68,8 @@ Final thoughts here.`;
   });
 
   beforeEach(async () => {
+    semanticMock.mockReset();
+    semanticMock.mockResolvedValue({ status: 'indexing', passages: [] });
     await client.query('TRUNCATE projects CASCADE');
 
     // Create a test project
@@ -262,8 +269,57 @@ Final thoughts here.`;
       expect(body.sections).toHaveLength(1);
       expect(body.sections[0].heading).toBe('API Changes');
       expect(body.sections[0].hits[0].excerpt).toContain('**endpoints**');
+        expect(body.sections[0].hits[0].source).toBe('keyword');
       expect(body.markdown).toContain('## API Changes');
     });
+
+      it('keeps keyword results available while semantic indexing is pending', async () => {
+        const response = await app.inject({
+          method: 'GET',
+          url: `/api/memories/${memoryId}/search?q=endpoints&mode=hybrid`,
+        });
+        expect(response.statusCode).toBe(200);
+        const body = JSON.parse(response.payload);
+        expect(body.semantic_status).toBe('indexing');
+        expect(body.keyword_count).toBe(1);
+        expect(body.semantic_count).toBe(0);
+        expect(body.sections[0].hits[0].source).toBe('keyword');
+      });
+
+      it('labels and ranks semantic passages ahead of keyword hits in the same section', async () => {
+        const start = testDocument.indexOf('Here are the API changes');
+        semanticMock.mockResolvedValueOnce({
+          status: 'ready',
+          passages: [{
+            start,
+            end: start + 24,
+            excerpt: 'Here are the API changes',
+            anchor_text: 'Here are the API changes',
+            score: 0.78,
+          }],
+        });
+        const response = await app.inject({
+          method: 'GET',
+          url: `/api/memories/${memoryId}/search?q=endpoints&mode=hybrid`,
+        });
+
+        expect(response.statusCode).toBe(200);
+        const body = JSON.parse(response.payload);
+        expect(body.semantic_status).toBe('ready');
+        expect(body.keyword_count).toBe(1);
+        expect(body.semantic_count).toBe(1);
+        expect(body.sections).toHaveLength(1);
+        expect(body.sections[0].hits.map((hit: any) => hit.source)).toEqual(['semantic', 'keyword']);
+        expect(body.sections[0].hits[0].anchor_text).toBe('Here are the API changes');
+      });
+
+      it('rejects unknown within-memory search modes', async () => {
+        const response = await app.inject({
+          method: 'GET',
+          url: `/api/memories/${memoryId}/search?q=endpoints&mode=unknown`,
+        });
+        expect(response.statusCode).toBe(400);
+      });
 
     it('should return multiple matching sections when the term appears in more than one section', async () => {
       const response = await app.inject({

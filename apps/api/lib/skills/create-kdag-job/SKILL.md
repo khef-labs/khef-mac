@@ -320,7 +320,7 @@ Every fire attempt is a claim-first ledger row (`kdag.schedule_fires` / `kdag.tr
 | Update definition | `update_job_definition(key, ...)` |
 | List input types | `list_kdag_input_types` |
 | Register input type | `create_kdag_input_type(key, description?, format?)` |
-| Create job | `create_kdag_job(definition_key, inputs)` — or `create_kdag_job(job_type: "session_summary", session_id: "me", mode)` for a session summary; the `/summarize-session` skill wraps this |
+| Create job | `create_kdag_job(definition_key, inputs)` — or `create_kdag_job(job_type: "session_summary", session_id: "me", mode)` for a session summary |
 | Dry-run job | `create_kdag_job(..., dry_run: true)` — same body, returns the plan (chunks, transcript chars, map_reduce batch count) without creating a job |
 | Run job | `run_kdag_job(job_id)` |
 | Check status/output | `get_kdag_job(job_id)` |

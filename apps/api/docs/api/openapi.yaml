@@ -136,6 +136,8 @@ paths:
     $ref: paths/memories.yaml#/MemoriesByIdSaveToDrive
   /api/memories/{memoryId}/outline:
     $ref: paths/memories.yaml#/MemoriesByIdOutline
+  /api/memories/{memoryId}/search:
+    $ref: paths/memories.yaml#/MemoriesByIdSearch
   /api/memories/{memoryId}/sections/{heading}:
     $ref: paths/memories.yaml#/MemoriesByIdSectionsById
   /api/memories/{memoryId}/comments:

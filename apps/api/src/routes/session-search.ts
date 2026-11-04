@@ -2051,9 +2051,30 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
     return { deleted_count: result.length };
   });
 
-  /**
-   * POST /api/sessions/sync - Trigger manual sync
-   */
+  /** Sync one known session file so a visible page can recover missed watcher events. */
+  fastify.post('/:id/sync', async (
+    request: FastifyRequest<{ Params: { id: string } }>,
+    reply: FastifyReply
+  ) => {
+    if (!isUuid(request.params.id)) {
+      return reply.status(400).send({ error: 'Invalid session ID' });
+    }
+    const session = await querySingle<{ file_path: string }>(
+      'SELECT file_path FROM sessions WHERE id = $1',
+      [request.params.id]
+    );
+    if (!session) return reply.status(404).send({ error: 'Session not found' });
+    if (!session.file_path || !fs.existsSync(session.file_path)) {
+      return reply.status(404).send({ error: 'Session file not found' });
+    }
+    const result = await syncOneSessionFile(session.file_path, await loadSessionProjectMap());
+    if (!result || result.sessionId !== request.params.id) {
+      return reply.status(400).send({ error: 'Session file does not match session' });
+    }
+    return result;
+  });
+
+  /** POST /api/sessions/sync - Trigger manual sync. */
   fastify.post('/sync', async (
     request: FastifyRequest<{ Querystring: { force?: string; assistant?: string; modified_since?: string } }>,
     reply: FastifyReply

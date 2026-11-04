@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from 'preact/hooks'
-import { Loader, Inbox, Copy, Send, Trash2, RefreshCw, CircleDot, CheckCheck } from 'lucide-preact'
+import { Loader, Inbox, Copy, Send, Zap, Trash2, RefreshCw, CircleDot, CheckCheck } from 'lucide-preact'
 import clsx from 'clsx'
 import { PageHeader } from '../../components/layout'
 import { useToast, ConfirmModal } from '../../components/ui'
@@ -28,6 +28,7 @@ export function LiveMessagesPage() {
   const [confirmAction, setConfirmAction] = useState<
     | { kind: 'dismiss'; sessionId: string; messageId: string }
     | { kind: 'clear'; sessionId: string; count: number }
+    | { kind: 'force'; sessionId: string; messageId: string; alreadyNotified: boolean }
     | null
   >(null)
 
@@ -74,14 +75,14 @@ export function LiveMessagesPage() {
     }
   }
 
-  async function handleRedeliver(sessionId: string, messageId: string) {
+  async function handleRedeliver(sessionId: string, messageId: string, force = false) {
     setBusyId(messageId)
     try {
-      const res = await redeliverLiveMessage(sessionId, messageId)
+      const res = await redeliverLiveMessage(sessionId, messageId, force)
       if (res.delivered) {
-        showToast(`Re-delivered via ${res.delivery_method ?? 'terminal'}`)
+        showToast(`${force ? 'Force delivered' : 'Re-delivered'} via ${res.delivery_method ?? 'terminal'}`)
       } else if (res.queued) {
-        showToast('Queued — will deliver when the prompt is clear')
+        showToast(res.delivery_error ? `Queued — ${res.delivery_error}` : 'Queued — retrying delivery')
       } else {
         showToast(res.delivery_error ?? 'Recipient not reachable — copy and relay manually', undefined, { variant: 'error' })
       }
@@ -125,6 +126,7 @@ export function LiveMessagesPage() {
     setConfirmAction(null)
     if (!action) return
     if (action.kind === 'dismiss') handleDismiss(action.sessionId, action.messageId)
+    else if (action.kind === 'force') handleRedeliver(action.sessionId, action.messageId, true)
     else handleClearInbox(action.sessionId)
   }
 
@@ -138,7 +140,7 @@ export function LiveMessagesPage() {
       <div class={styles.header}>
         <div class={styles.headerIntro}>
           <h1 class={styles.title} data-testid="live-messages--title">Live Messages</h1>
-          <p class={styles.subtitle}>Messages deliver automatically when the recipient finishes responding and clears their prompt. View, copy, re-deliver, or dismiss.</p>
+          <p class={styles.subtitle}>Messages deliver automatically when the recipient finishes responding and clears their prompt. View, copy, re-deliver, force delivery, or dismiss.</p>
         </div>
         <button class={styles.refreshBtn} onClick={fetchList} title="Refresh">
           <RefreshCw size={14} /> Refresh
@@ -213,12 +215,18 @@ export function LiveMessagesPage() {
                           <span class={styles.fromLabel}>from {m.from_session_id.slice(0, 8)}…</span>
                           <span class={styles.ts}>{formatRelativeTime(m.created_at)}</span>
                         </div>
-                        {m.delivery_state && <div class={styles.messageMeta} title={m.delivery_error}>
-                          {m.delivery_state === 'queued' ? 'Queued — waiting for a clear prompt'
+                        {m.delivery_state && <div class={styles.messageMeta}>
+                          {m.delivery_state === 'queued' ? 'Queued — retrying delivery'
                             : m.delivery_state === 'notified' ? 'Delivered — awaiting read'
-                            : m.delivery_state === 'sending' ? 'Delivery in progress or unconfirmed'
+                            : m.delivery_state === 'sending' ? 'Delivery attempt in progress'
                             : 'Delivery unconfirmed — check recipient before retrying'}
                         </div>}
+                        {m.delivery_error && m.delivery_state !== 'notified' && (
+                          <div class={styles.messageMeta}>Last attempt: {m.delivery_error}</div>
+                        )}
+                        {m.delivery_state === 'queued' && !m.delivery_error && (
+                          <div class={styles.messageMeta}>No delivery reason recorded yet.</div>
+                        )}
                         <div class={styles.messageBody}>{m.content}</div>
                         <div class={styles.messageActions}>
                           <button onClick={() => handleCopy(m.content)} title="Copy message content">
@@ -230,6 +238,13 @@ export function LiveMessagesPage() {
                             title="Re-attempt terminal delivery"
                           >
                             <Send size={13} /> Re-deliver
+                          </button>
+                          <button
+                            onClick={() => setConfirmAction({ kind: 'force', sessionId: selected.to_session_id, messageId: m.id, alreadyNotified: m.delivery_state === 'notified' })}
+                            disabled={busyId === m.id}
+                            title="Manually send this message without iTerm prompt inspection"
+                          >
+                            <Zap size={13} /> Force delivery
                           </button>
                           <button
                             class={styles.danger}
@@ -275,13 +290,15 @@ export function LiveMessagesPage() {
 
       {confirmAction && (
         <ConfirmModal
-          title={confirmAction.kind === 'dismiss' ? 'Dismiss message' : 'Clear inbox'}
+          title={confirmAction.kind === 'dismiss' ? 'Dismiss message' : confirmAction.kind === 'force' ? 'Force delivery' : 'Clear inbox'}
           message={
             confirmAction.kind === 'dismiss'
               ? 'Remove this message from the inbox? This cannot be undone.'
+              : confirmAction.kind === 'force'
+                ? `Send this message without checking whether the recipient's prompt is empty? It may submit typed text or interrupt a response. Confirm the terminal is idle first.${confirmAction.alreadyNotified ? ' This message was already delivered, so the recipient may see it twice.' : ''}`
               : `Remove all ${confirmAction.count} message${confirmAction.count === 1 ? '' : 's'} from this inbox? This cannot be undone.`
           }
-          confirmLabel={confirmAction.kind === 'dismiss' ? 'Dismiss' : 'Clear all'}
+          confirmLabel={confirmAction.kind === 'dismiss' ? 'Dismiss' : confirmAction.kind === 'force' ? 'Force delivery' : 'Clear all'}
           cancelLabel="Cancel"
           variant="danger"
           onConfirm={runConfirmedAction}

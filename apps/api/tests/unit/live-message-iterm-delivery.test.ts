@@ -34,23 +34,30 @@ describe('guarded live-message delivery', () => {
   });
   afterEach(async () => { await rm(dir, { recursive: true, force: true }); });
 
-  it.each(['claude-code', 'codex-cli'])('submits only at an idle %s prompt', async assistant_handle => {
+    it.each(['claude-code', 'codex-cli'])('submits only at an idle %s prompt', async assistant_handle => {
     mocks.session.mockResolvedValue({ status: 'active', pid: process.pid, assistant_handle, terminal_session_id: 'guid' });
     if (assistant_handle === 'codex-cli') await writeFile(path, row({ type: 'event_msg', payload: { type: 'task_complete' } }));
     expect(await deliverLiveNudge(id, 'hello')).toMatchObject({ delivered: true, queued: false, delivery_method: 'iterm' });
-    expect(mocks.submit).toHaveBeenCalledWith(expect.objectContaining({ assistant_handle }), 'hello', expect.any(Function), { requireCursorProof: false });
+      expect(mocks.submit).toHaveBeenCalledWith(expect.objectContaining({ assistant_handle }), 'hello', expect.any(Function),
+        assistant_handle === 'codex-cli' ? { requireCursorProof: false, forcePrompt: true } : { requireCursorProof: false });
   });
+    it('passes a manual prompt override only for an explicit force delivery', async () => {
+      expect(await deliverLiveNudge(id, 'hello', undefined, { forcePrompt: true })).toMatchObject({ delivered: true });
+      expect(mocks.submit).toHaveBeenCalledWith(expect.any(Object), 'hello', expect.any(Function),
+        { requireCursorProof: false, forcePrompt: true });
+    });
   it('waits during a daemon PTY assistant response', async () => {
     mocks.session.mockResolvedValue({ status: 'active', pid: process.pid, assistant_handle: 'claude-code', terminal_session_id: null });
     await appendFile(path, row({ type: 'user', message: { content: 'working' } }));
     expect(await deliverLiveNudge(id, 'hello')).toMatchObject({ delivered: false, queued: true });
     expect(mocks.submit).not.toHaveBeenCalled();
   });
-  it.each(['claude-code', 'codex-cli'])('delivers to a clear %s iTerm prompt when the transcript missed completion', async assistant_handle => {
+    it.each(['claude-code', 'codex-cli'])('delivers to a clear %s iTerm prompt when the transcript missed completion', async assistant_handle => {
     mocks.session.mockResolvedValue({ status: 'active', pid: process.pid, assistant_handle, terminal_session_id: 'guid' });
     await appendFile(path, row({ type: 'user', message: { content: 'work completed, but no end event was recorded' } }));
     expect(await deliverLiveNudge(id, 'hello')).toMatchObject({ delivered: true, delivery_method: 'iterm' });
-    expect(mocks.submit).toHaveBeenCalledWith(expect.any(Object), 'hello', expect.any(Function), { requireCursorProof: true });
+      expect(mocks.submit).toHaveBeenCalledWith(expect.any(Object), 'hello', expect.any(Function),
+        assistant_handle === 'codex-cli' ? { requireCursorProof: false, forcePrompt: true } : { requireCursorProof: true });
   });
   it('keeps a message queued when the iTerm composer contains a draft despite a stale transcript', async () => {
     await appendFile(path, row({ type: 'user', message: { content: 'working' } }));

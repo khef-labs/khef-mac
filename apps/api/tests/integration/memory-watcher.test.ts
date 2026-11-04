@@ -233,4 +233,25 @@ describe('memory watcher notifications', () => {
     await __runMemoryWatcherTickForTest();
     expect(getNotification(id)).toBeUndefined();
   });
+
+    it('does not start another process scan while one tick is still running', async () => {
+      let signalStarted: (() => void) | undefined;
+      let release: (() => void) | undefined;
+      const started = new Promise<void>(resolve => { signalStarted = resolve });
+      const blocked = new Promise<void>(resolve => { release = resolve });
+      let scans = 0;
+      __setMemoryWatcherProcessSourceForTest(async () => {
+        scans++;
+        signalStarted?.();
+        await blocked;
+        return itermRows(8 * GB);
+      });
+
+      const first = __runMemoryWatcherTickForTest();
+      await started;
+      await __runMemoryWatcherTickForTest();
+      expect(scans).toBe(1);
+      release?.();
+      await first;
+    });
 });

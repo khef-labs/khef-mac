@@ -8,33 +8,38 @@ import {
 import clsx from 'clsx'
 import {
   getSessionTeam, getSession, deleteSessionTeam, removeTeamMember,
-  addTeamMembers, reorderTeamMembers, broadcastToTeam, sendLiveMessage, triggerSessionSync,
-  getSessions, updateSessionTeam, getActiveSessions, getSessionTranscript,
+  addTeamMembers, reorderTeamMembers, broadcastToTeam, sendLiveMessage, triggerSessionSync, syncSession,
+    getSessions, updateSessionTeam, getActiveSessions, getSessionTranscript, getProjects, createMemory,
 } from '../lib/api'
 import type { SessionTeam, SessionTeamMember } from '../lib/api'
 import type { SessionDetail, SessionChunk, SessionEntry, SessionContentBlock } from '../types'
 import { formatRelativeTime } from '../lib/format'
+import { renderMarkdown } from '../lib/markdown'
 import { ArchiveBadge, ChatInput, SessionTerminal, SessionToolbar } from '../components/session'
 import type { ViewMode } from '../components/session'
 import { LoadingMessage, ConfirmModal, useToast, VirtualList } from '../components/ui'
 import { useLiveUpdates } from '../hooks/useLiveUpdates'
 import { useDocumentTitle } from '../hooks'
+import { SessionContextMenu } from '../components/shared/SessionContextMenu'
 import styles from './TeamBoardPage.module.css'
+import sessionStyles from './SessionPage.module.css'
 
 interface TeamBoardPageProps {
   id: string
 }
 
-type SegmentRole = 'user' | 'assistant' | 'thinking' | 'tool_use'
+type SegmentRole = 'user' | 'assistant' | 'thinking' | 'tool_use' | 'tool_result'
 
 interface ParsedSegment {
   key: string
+  chunkId: string
   role: SegmentRole
   content: string
   toolName?: string
 }
 
 const TOOL_MARKER_RE = /^\[Tool: ([^\]]+)\] ?(.*)$/
+const TOOL_RESULT_MARKER_RE = /^\[Tool Result: ([^\]]+)\] ?(.*)$/
 
 interface SessionCardProps {
   member: SessionTeamMember
@@ -64,10 +69,11 @@ function parseChunkContent(content: string, chunkId: string): ParsedSegment[] {
     if (currentRole && currentContent.length > 0) {
       const seg: ParsedSegment = {
         key: `${chunkId}:${segments.length}`,
+          chunkId,
         role: currentRole,
         content: currentContent.join('\n'),
       }
-      if (currentRole === 'tool_use' && currentToolName) seg.toolName = currentToolName
+        if ((currentRole === 'tool_use' || currentRole === 'tool_result') && currentToolName) seg.toolName = currentToolName
       segments.push(seg)
     }
     currentContent = []
@@ -83,10 +89,33 @@ function parseChunkContent(content: string, chunkId: string): ParsedSegment[] {
       currentContent = [toolMatch[2]]
       continue
     }
+      const toolResultMatch = line.match(TOOL_RESULT_MARKER_RE)
+      if (toolResultMatch) {
+        flush()
+        currentRole = 'tool_result'
+        currentToolName = toolResultMatch[1]
+        currentContent = [toolResultMatch[2]]
+        continue
+      }
     if (line.startsWith('User: ')) {
       flush()
-      currentRole = 'user'
-      currentContent = [line.slice(6)]
+        const text = line.slice(6)
+        const inlineToolResult = text.match(TOOL_RESULT_MARKER_RE)
+        if (inlineToolResult) {
+          currentRole = 'tool_result'
+          currentToolName = inlineToolResult[1]
+          currentContent = [inlineToolResult[2]]
+        } else {
+          const inlineTool = text.match(TOOL_MARKER_RE)
+          if (inlineTool) {
+            currentRole = 'tool_use'
+            currentToolName = inlineTool[1]
+            currentContent = [inlineTool[2]]
+          } else {
+            currentRole = 'user'
+            currentContent = [text]
+          }
+        }
     } else if (line.startsWith('Assistant: ') || line.startsWith('A: ')) {
       flush()
       const prefix = line.startsWith('Assistant: ') ? 'Assistant: ' : 'A: '
@@ -127,28 +156,107 @@ function getSearchTerms(query: string): string[] {
   return Array.from(new Set(query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean)))
 }
 
+const SEARCH_STOP_WORDS = new Set(['a', 'an', 'and', 'are', 'for', 'in', 'is', 'of', 'on', 'or', 'the', 'to'])
+
+function meaningfulSearchTerms(terms: string[]): string[] {
+  const meaningful = terms.filter(term => !SEARCH_STOP_WORDS.has(term))
+  return meaningful.length > 0 ? meaningful : terms
+}
+
+function isExactPhrase(text: string, query: string): boolean {
+  const phrase = query.trim().toLocaleLowerCase().replace(/\s+/g, ' ')
+  return phrase.includes(' ') && text.toLocaleLowerCase().replace(/\s+/g, ' ').includes(phrase)
+}
+
+function closestSearchSpan(text: string, terms: string[]): { start: number; end: number } | null {
+  const significant = meaningfulSearchTerms(terms)
+  if (significant.length === 0) return null
+  const lower = text.toLocaleLowerCase()
+  const occurrences: Array<{ start: number; end: number; term: string }> = []
+  for (const term of significant) {
+    let from = 0
+    let count = 0
+    while (count < 100) {
+      const start = lower.indexOf(term, from)
+      if (start < 0) break
+      occurrences.push({ start, end: start + term.length, term })
+      from = start + Math.max(1, term.length)
+      count += 1
+    }
+  }
+  occurrences.sort((a, b) => a.start - b.start)
+  const counts = new Map<string, number>()
+  let left = 0
+  let best: { start: number; end: number } | null = null
+  for (let right = 0; right < occurrences.length; right += 1) {
+    const current = occurrences[right]
+    counts.set(current.term, (counts.get(current.term) || 0) + 1)
+    while (counts.size === significant.length && left <= right) {
+      const span = { start: occurrences[left].start, end: current.end }
+      if (!best || span.end - span.start < best.end - best.start) best = span
+      const first = occurrences[left]
+      const nextCount = counts.get(first.term)! - 1
+      if (nextCount === 0) counts.delete(first.term)
+      else counts.set(first.term, nextCount)
+      left += 1
+    }
+  }
+  return best
+}
+
+function searchRank(text: string, query: string, terms: string[]): number {
+  if (isExactPhrase(text, query)) return 0
+  const span = closestSearchSpan(text, terms)
+  return span ? 1 + span.end - span.start : Number.MAX_SAFE_INTEGER
+}
+
 function matchesSearchTerms(text: string, terms: string[]): boolean {
   const haystack = text.toLocaleLowerCase()
   return terms.every(term => haystack.includes(term))
 }
 
-function highlightedSearchText(text: string, terms: string[]) {
+function searchExcerpt(text: string, terms: string[], query: string): string {
+  if (terms.length === 0 || text.length <= 300) return text
+  const lower = text.toLocaleLowerCase()
+  const phraseStart = lower.indexOf(query.trim().toLocaleLowerCase())
+  const span = phraseStart >= 0
+    ? { start: phraseStart, end: phraseStart + query.trim().length }
+    : closestSearchSpan(text, terms)
+  if (!span) return text.slice(0, 300) + '…'
+  const start = Math.max(0, span.start - 75)
+  const end = Math.min(text.length, Math.max(start + 300, Math.min(span.end + 90, start + 360)))
+  return `${start ? '…' : ''}${text.slice(start, end).trim()}${end < text.length ? '…' : ''}`
+}
+
+function chunkReplyContent(text: string): string {
+  return `${text.trim().split(/\r?\n/).map(line => line ? `> ${line}` : '>').join('\n')}\n\n`
+}
+
+function highlightedSearchText(text: string, terms: string[], query = '') {
   if (terms.length === 0) return text
+  const escapeRegex = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const phrase = query.trim().split(/\s+/)
+  const phrasePattern = phrase.length > 1 ? phrase.map(escapeRegex).join('\\s+') : null
+  const exactPhrase = phrasePattern ? new RegExp(`^${phrasePattern}$`, 'i') : null
   const escaped = [...terms]
     .sort((a, b) => b.length - a.length)
-    .map(term => term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-  const parts = text.split(new RegExp(`(${escaped.join('|')})`, 'gi'))
+    .map(escapeRegex)
+  const parts = text.split(new RegExp(`(${[phrasePattern, ...escaped].filter(Boolean).join('|')})`, 'gi'))
   const termSet = new Set(terms)
-  return parts.map((part, index) => termSet.has(part.toLocaleLowerCase())
+  return parts.map((part, index) => (exactPhrase?.test(part) || termSet.has(part.toLocaleLowerCase()))
     ? <mark key={index} class={styles.searchHighlight}>{part}</mark>
     : part
   )
 }
 
-function rawEntrySearchText(entry: SessionEntry): string {
+function rawEntrySearchText(entry: SessionEntry, showThinking = true, showTools = true): string {
   const content = entry.message?.content
   const blocks = typeof content === 'string' ? [{ type: 'text', text: content }] : (content || [])
-  return (blocks as SessionContentBlock[]).map(block => [
+    return (blocks as SessionContentBlock[]).filter(block => {
+      if (block.type === 'thinking' && !showThinking) return false
+      if ((block.type === 'tool_use' || block.type === 'tool_result') && !showTools) return false
+      return true
+    }).map(block => [
     block.text,
     block.thinking,
     block.name,
@@ -244,6 +352,7 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
   const [showAssistant, setShowAssistant] = useState(true)
   const [showThinking, setShowThinking] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
+    const [searchContextTarget, setSearchContextTarget] = useState<{ viewMode: 'parsed' | 'raw'; key: string } | null>(null)
   const [sortOrder, setSortOrder] = useState<'desc' | 'asc'>('desc')
   const [showActiveOnly, setShowActiveOnly] = useState(false)
   const [viewMode, setViewMode] = useState<ViewMode>('parsed')
@@ -254,11 +363,19 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
   const [rawTotalCount, setRawTotalCount] = useState(0)
   const [toggledBlocks, setToggledBlocks] = useState<Set<string>>(new Set())
   const [allExpanded, setAllExpanded] = useState<boolean | null>(true)
-  const [showTools, setShowTools] = useState(true)
+    const [showTools, setShowTools] = useState(false)
+    const [parsedHtml, setParsedHtml] = useState<Map<string, string>>(new Map())
   const [showCommandsOnly, setShowCommandsOnly] = useState(false)
   const [showBashOnly, setShowBashOnly] = useState(false)
   const [isSending, setIsSending] = useState(false)
   const conversationRef = useRef<HTMLDivElement>(null)
+    const [chunkMenu, setChunkMenu] = useState<{ chunkId: string; text: string; position: { x: number; y: number } } | null>(null)
+    const [replyDraft, setReplyDraft] = useState<{ initial: string; content: string } | null>(null)
+    const [sendingReply, setSendingReply] = useState(false)
+    const replyInputRef = useRef<HTMLTextAreaElement>(null)
+    const [memoryDraft, setMemoryDraft] = useState<{ text: string; title: string; projectId: string } | null>(null)
+    const [memoryProjects, setMemoryProjects] = useState<Array<{ id: string; name: string; handle: string; display_name?: string | null }>>([])
+    const [savingMemory, setSavingMemory] = useState(false)
 
   // Broadcast mode
   const [broadcastMode, setBroadcastMode] = useState(false)
@@ -364,23 +481,6 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
     return () => { mounted = false }
   }, [focusedSessionId])
 
-  // Auto-refresh focused session if active
-  useEffect(() => {
-    const member = members.find(m => m.session_id === focusedSessionId)
-    if (!member || member.status !== 'active' || !focusedSessionId) return
-
-    const poll = setInterval(async () => {
-      try {
-        await triggerSessionSync()
-        const response = await getSession(focusedSessionId!)
-        setFocusedSession(response.session)
-        setFocusedChunks(response.chunks || [])
-      } catch {}
-    }, 10_000)
-
-    return () => clearInterval(poll)
-  }, [focusedSessionId, members])
-
   // Derive project dir from focused session file path
   const rawProjectDir = useMemo(() => {
     if (!focusedSession?.file_path) return ''
@@ -435,6 +535,36 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
       // Silent — next delta or manual refresh will retry
     }
   }, [viewMode, rawProjectDir, focusedSession?.id, rawTotalCount, rawLoading])
+
+  // SSE handles live updates; a single-file sync recovers missed watcher events.
+  const focusedMemberActive = members.some(m => m.session_id === focusedSessionId && m.status === 'active')
+  useEffect(() => {
+    if (!focusedMemberActive || !focusedSessionId) return
+    let mounted = true
+    let inFlight = false
+
+    const refresh = async () => {
+      if (inFlight || document.visibilityState === 'hidden') return
+      inFlight = true
+      try {
+        try { await syncSession(focusedSessionId) } catch { /* Continue with the latest stored session. */ }
+        const response = await getSession(focusedSessionId)
+        if (!mounted) return
+        setFocusedSession(response.session)
+        setFocusedChunks(response.chunks || [])
+        if (viewMode === 'raw') void refreshRawTail()
+      } catch {} finally { inFlight = false }
+    }
+    const poll = setInterval(() => void refresh(), 60_000)
+    const onVisibilityChange = () => { if (document.visibilityState === 'visible') void refresh() }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+
+    return () => {
+      mounted = false
+      clearInterval(poll)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
+  }, [focusedSessionId, focusedMemberActive, viewMode, refreshRawTail])
 
   // Live updates: patch member cards from sessions:active and refetch the
   // focused session when its room fires a delta. Complements the existing
@@ -502,7 +632,78 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
     setRawTotalCount(0)
     setToggledBlocks(new Set())
     setAllExpanded(true)
+      setSearchContextTarget(null)
+      setChunkMenu(null)
+      setReplyDraft(null)
   }, [focusedSessionId])
+
+    useEffect(() => {
+      if (!replyDraft) return
+      const frame = requestAnimationFrame(() => {
+        replyInputRef.current?.focus()
+        replyInputRef.current?.setSelectionRange(replyInputRef.current.value.length, replyInputRef.current.value.length)
+      })
+      return () => cancelAnimationFrame(frame)
+    }, [replyDraft?.initial])
+
+    useEffect(() => {
+      if (!replyDraft) return
+      const handleKey = (event: KeyboardEvent) => {
+        if (event.key === 'Escape') {
+          event.preventDefault()
+          if (!sendingReply) setReplyDraft(null)
+        }
+      }
+      window.addEventListener('keydown', handleKey)
+      return () => window.removeEventListener('keydown', handleKey)
+    }, [replyDraft, sendingReply])
+
+    const openChunkMenu = useCallback((event: MouseEvent, chunkId: string, text: string) => {
+      event.preventDefault()
+      setChunkMenu({ chunkId, text, position: { x: event.clientX, y: event.clientY } })
+    }, [])
+
+    const sendChunkReply = useCallback(async () => {
+      if (!focusedSessionId || !replyDraft || sendingReply || replyDraft.content.trim() === replyDraft.initial.trim()) return
+      setSendingReply(true)
+      try {
+        await sendLiveMessage(focusedSessionId, replyDraft.content.trim())
+        setReplyDraft(null)
+        showToast('Message sent')
+      } catch (err: any) {
+        showToast(err?.message || 'Failed to send message')
+      } finally {
+        setSendingReply(false)
+      }
+    }, [focusedSessionId, replyDraft, sendingReply, showToast])
+
+    const openSaveToMemory = useCallback(async (text: string) => {
+      const projects = memoryProjects.length ? memoryProjects : await getProjects()
+      setMemoryProjects(projects)
+      const project = projects.find(p => p.handle === team?.project_handle) || projects[0]
+      const firstLine = text.split('\n').map(line => line.trim()).find(Boolean) || 'Session excerpt'
+      setMemoryDraft({ text, title: firstLine.slice(0, 90), projectId: project?.id || '' })
+    }, [memoryProjects, team?.project_handle])
+
+    const saveChunkMemory = useCallback(async () => {
+      if (!memoryDraft?.projectId || !memoryDraft.title.trim()) return
+      setSavingMemory(true)
+      try {
+        const title = memoryDraft.title.trim()
+        const memory = await createMemory(memoryDraft.projectId, {
+          title,
+          handle: title.toLocaleLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''),
+          content: memoryDraft.text,
+          type: 'project-note',
+        })
+        setMemoryDraft(null)
+        showToast('Saved to memory', { label: 'View', onClick: () => setLocation(`/memories/${memory.id}`) }, { persistent: true })
+      } catch (err: any) {
+        showToast(err?.message || 'Failed to save memory')
+      } finally {
+        setSavingMemory(false)
+      }
+    }, [memoryDraft, setLocation, showToast])
 
   const handleBroadcast = useCallback(async (content: string) => {
     if (!team || !content.trim()) return
@@ -688,6 +889,15 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
   }, [handleMemberDrop])
 
   const searchTerms = useMemo(() => getSearchTerms(searchQuery), [searchQuery])
+    const highlightTerms = useMemo(() => meaningfulSearchTerms(searchTerms), [searchTerms])
+    const changeSearch = useCallback((value: string) => {
+      setSearchQuery(value)
+      setSearchContextTarget(null)
+    }, [])
+    const changeViewMode = useCallback((mode: ViewMode) => {
+      setViewMode(mode)
+      setSearchContextTarget(null)
+    }, [])
 
   // Dragging a session should not re-parse the focused transcript on every hover update.
   const segments = useMemo(() => {
@@ -695,9 +905,9 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
       .flatMap(chunk => parseChunkContent(chunk.content, chunk.id))
       .filter(s => s.content.trim().length > 0)
       .filter(s => {
-        if (s.role === 'tool_use') {
+          if (s.role === 'tool_use' || s.role === 'tool_result') {
           if (!showTools) return false
-          if (showBashOnly && s.toolName !== 'Bash') return false
+            if (showBashOnly && (s.role === 'tool_result' || s.toolName !== 'Bash')) return false
           return true
         }
         if (s.role === 'user' && !showUser) return false
@@ -705,25 +915,51 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
         if (s.role === 'thinking' && !showThinking) return false
         return true
       })
-      .filter(s => {
-        return matchesSearchTerms(`${s.toolName || ''} ${s.content}`, searchTerms)
-      })
       .reverse()
-  }, [focusedChunks, showUser, showAssistant, showThinking, showTools, showBashOnly, showCommandsOnly, searchTerms])
+    }, [focusedChunks, showUser, showAssistant, showThinking, showTools, showBashOnly, showCommandsOnly])
 
   const sortedSegments = useMemo(
     () => (sortOrder === 'asc' ? [...segments].reverse() : segments),
     [segments, sortOrder]
   )
+    const matchingSegments = useMemo(() => searchTerms.length === 0 ? sortedSegments : sortedSegments.filter(s =>
+      matchesSearchTerms(`${s.toolName || ''} ${s.content}`, searchTerms)
+    ).sort((a, b) => searchRank(`${a.toolName || ''} ${a.content}`, searchQuery, searchTerms) - searchRank(`${b.toolName || ''} ${b.content}`, searchQuery, searchTerms)), [sortedSegments, searchTerms, searchQuery])
+    const parsedContextOpen = searchContextTarget?.viewMode === 'parsed'
+    const displayedSegments = parsedContextOpen ? sortedSegments : matchingSegments
+
+    useEffect(() => {
+      if (viewMode !== 'parsed') return
+      let active = true
+      const contents = Array.from(new Set(sortedSegments
+        .filter(segment => segment.role === 'user' || segment.role === 'assistant' || segment.role === 'thinking')
+        .map(segment => segment.content)
+        .filter(content => !parsedHtml.has(content))))
+      if (contents.length === 0) return
+      Promise.all(contents.map(content => renderMarkdown(content)
+        .then(html => [content, html] as const)
+        .catch(() => null)))
+        .then(pairs => {
+          if (!active) return
+          if (pairs.every(pair => pair === null)) return
+          setParsedHtml(previous => {
+            const next = new Map(previous)
+            for (const pair of pairs) {
+              if (pair) next.set(pair[0], pair[1])
+            }
+            return next
+          })
+        })
+      return () => { active = false }
+    }, [viewMode, sortedSegments, parsedHtml])
 
   const filteredRawEntries = useMemo(() => {
     const orderedEntries = sortOrder === 'desc' ? [...rawEntries].reverse() : rawEntries
 
-    return orderedEntries.filter(entry => {
+      return orderedEntries.filter(entry => {
       if (!entry.message) return false
       if (!showUser && entry.type === 'user') return false
       if (!showAssistant && entry.type === 'assistant') return false
-      if (searchTerms.length > 0 && !matchesSearchTerms(rawEntrySearchText(entry), searchTerms)) return false
       if (showBashOnly) {
         if (entry.type !== 'assistant') return false
         const blocks = Array.isArray(entry.message.content) ? entry.message.content : []
@@ -750,7 +986,6 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
       return true
     })
   }, [
-    searchTerms,
     rawEntries,
     showAssistant,
     showBashOnly,
@@ -760,6 +995,11 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
     showUser,
     sortOrder,
   ])
+    const matchingRawEntries = useMemo(() => searchTerms.length === 0 ? filteredRawEntries : filteredRawEntries.filter(entry =>
+      matchesSearchTerms(rawEntrySearchText(entry, showThinking, showTools), searchTerms)
+    ).sort((a, b) => searchRank(rawEntrySearchText(a, showThinking, showTools), searchQuery, searchTerms) - searchRank(rawEntrySearchText(b, showThinking, showTools), searchQuery, searchTerms)), [filteredRawEntries, searchTerms, searchQuery, showThinking, showTools])
+    const rawContextOpen = searchContextTarget?.viewMode === 'raw'
+    const displayedRawEntries = rawContextOpen ? filteredRawEntries : matchingRawEntries
 
   const focusedMember = useMemo(
     () => members.find(m => m.session_id === focusedSessionId),
@@ -890,10 +1130,10 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
               <SessionToolbar
                 class={styles.focusToolbar}
                 searchQuery={searchQuery}
-                onSearchChange={setSearchQuery}
-                searchResultCount={viewMode === 'raw' ? filteredRawEntries.length : sortedSegments.length}
+                  onSearchChange={changeSearch}
+                  searchResultCount={viewMode === 'raw' ? matchingRawEntries.length : matchingSegments.length}
                 viewMode={viewMode}
-                onViewModeChange={setViewMode}
+                  onViewModeChange={changeViewMode}
                 showTerminalToggle={true}
                 showUser={showUser}
                 onShowUserChange={setShowUser}
@@ -925,6 +1165,13 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
                 )}
               />
 
+                {searchTerms.length > 0 && searchContextTarget?.viewMode === viewMode && (
+                  <div class={styles.searchContextBar}>
+                    Showing the selected result in context.
+                    <button type="button" onClick={() => setSearchContextTarget(null)}>Back to results</button>
+                  </div>
+                )}
+
               <div class={styles.conversation} ref={conversationRef}>
                 {/* Keep every ever-focused session's SessionTerminal mounted
                     so the user can switch between member PTYs without
@@ -944,35 +1191,67 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
                   <div class={styles.focusEmpty}><p>Session not synced yet</p></div>
                 ) : viewMode === 'parsed' ? (
                   <VirtualList
-                    items={sortedSegments}
+                      items={displayedSegments}
                     containerRef={conversationRef}
                     estimateHeight={96}
-                    identity={`${focusedSessionId}-parsed`}
+                      identity={`${focusedSessionId}-parsed-${parsedContextOpen ? 'context' : 'matches'}`}
                     getItemKey={(segment) => segment.key}
+                      scrollToKey={parsedContextOpen ? searchContextTarget?.key : null}
                     renderItem={(segment) => {
+                        const resultProps = {
+                          onClick: searchTerms.length > 0 && !parsedContextOpen
+                            ? () => setSearchContextTarget({ viewMode: 'parsed' as const, key: segment.key })
+                            : undefined,
+                          onContextMenu: (e: MouseEvent) => openChunkMenu(e, segment.chunkId, segment.content),
+                        }
+                        const resultClass = searchTerms.length > 0 && !parsedContextOpen && styles.searchResultClickable
+                        const targetClass = parsedContextOpen && searchContextTarget?.key === segment.key && styles.searchContextTarget
                       if (segment.role === 'tool_use') {
                         const isCommand = segment.toolName === 'Bash'
                         return (
-                          <div class={styles.toolBlock}>
+                              <div class={clsx(styles.toolBlock, resultClass, targetClass)} {...resultProps}>
                             <div
                               class={clsx(styles.toolHeader, isCommand && styles.toolHeaderCommand)}
                               style={{ cursor: 'default' }}
                             >
                               <Code size={12} />
-                              <span>Tool: {highlightedSearchText(segment.toolName || 'unknown', searchTerms)}</span>
+                                <span>Tool: {highlightedSearchText(segment.toolName || 'unknown', highlightTerms)}</span>
+                                {resultClass && isExactPhrase(segment.content, searchQuery) && <span class={styles.exactPhraseBadge}>Exact phrase</span>}
                             </div>
-                            <pre class={styles.toolBody}>{highlightedSearchText(segment.content, searchTerms)}</pre>
+                                  <pre class={styles.toolBody}>{highlightedSearchText(parsedContextOpen ? segment.content : searchExcerpt(segment.content, searchTerms, searchQuery), highlightTerms, searchQuery)}</pre>
                           </div>
                         )
                       }
+                        if (segment.role === 'tool_result') {
+                          return (
+                            <div class={clsx(styles.toolBlock, resultClass, targetClass)} {...resultProps}>
+                              <div class={styles.toolHeader} style={{ cursor: 'default' }}>
+                                <Code size={12} />
+                                  <span>Tool Result: {highlightedSearchText(segment.toolName || 'unknown', highlightTerms)}</span>
+                                  {resultClass && isExactPhrase(segment.content, searchQuery) && <span class={styles.exactPhraseBadge}>Exact phrase</span>}
+                              </div>
+                                <pre class={styles.toolBody}>{highlightedSearchText(parsedContextOpen ? segment.content : searchExcerpt(segment.content, searchTerms, searchQuery), highlightTerms, searchQuery)}</pre>
+                            </div>
+                          )
+                        }
                       return (
-                        <div class={`${styles.segment} ${styles[segment.role]}`}>
+                          <div class={clsx(styles.segment, styles[segment.role], resultClass, targetClass)} {...resultProps}>
                           <div class={styles.segmentHeader}>
                             {segment.role === 'user' ? <><User size={12} /> User</> :
                              segment.role === 'thinking' ? <><Bot size={12} /> Thinking</> :
                              <><Bot size={12} /> Assistant</>}
+                              {resultClass && isExactPhrase(segment.content, searchQuery) && <span class={styles.exactPhraseBadge}>Exact phrase</span>}
                           </div>
-                          <div class={styles.segmentContent}>{highlightedSearchText(segment.content, searchTerms)}</div>
+                            {searchTerms.length > 0 ? (
+                                  <div class={styles.segmentContent}>{highlightedSearchText(parsedContextOpen ? segment.content : searchExcerpt(segment.content, searchTerms, searchQuery), highlightTerms, searchQuery)}</div>
+                            ) : parsedHtml.has(segment.content) ? (
+                              <div
+                                class={clsx('khef-content', styles.segmentContent, styles.segmentMarkdown)}
+                                dangerouslySetInnerHTML={{ __html: parsedHtml.get(segment.content)! }}
+                              />
+                            ) : (
+                              <div class={styles.segmentContent}>{segment.content}</div>
+                            )}
                         </div>
                       )
                     }}
@@ -985,19 +1264,30 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
                     <ArchiveBadge class={styles.archiveBadge} />
                   )}
                   <VirtualList
-                    items={filteredRawEntries}
+                      items={displayedRawEntries}
                     containerRef={conversationRef}
                     estimateHeight={140}
-                    identity={`${focusedSessionId}-raw`}
-                    getItemKey={getRawEntryKey}
+                      identity={`${focusedSessionId}-raw-${rawContextOpen ? 'context' : 'matches'}`}
+                      getItemKey={(entry) => getRawEntryKey(entry, rawEntries.indexOf(entry))}
+                      scrollToKey={rawContextOpen ? searchContextTarget?.key : null}
                     renderItem={(entry, i) => {
                       const blocks: SessionContentBlock[] = typeof entry.message?.content === 'string'
                         ? [{ type: 'text', text: entry.message.content }]
                         : (entry.message?.content || [])
-                      const entryKey = getRawEntryKey(entry, i)
+                        const entryKey = getRawEntryKey(entry, rawEntries.indexOf(entry))
+
+                        if (searchTerms.length > 0 && !rawContextOpen) return (
+                          <div
+                            class={clsx(styles.segment, styles[entry.type] || '', styles.searchResultClickable)}
+                            onClick={() => setSearchContextTarget({ viewMode: 'raw', key: entryKey })}
+                          >
+                              <div class={styles.segmentHeader}>{entry.type === 'user' ? 'User' : 'Assistant'}{isExactPhrase(rawEntrySearchText(entry, showThinking, showTools), searchQuery) && <span class={styles.exactPhraseBadge}>Exact phrase</span>}</div>
+                              <div class={styles.segmentContent}>{highlightedSearchText(searchExcerpt(rawEntrySearchText(entry, showThinking, showTools), searchTerms, searchQuery), highlightTerms, searchQuery)}</div>
+                          </div>
+                        )
 
                       return (
-                        <div key={entryKey} class={`${styles.segment} ${styles[entry.type] || ''}`}>
+                          <div key={entryKey} class={clsx(styles.segment, styles[entry.type] || '', rawContextOpen && searchContextTarget?.key === entryKey && styles.searchContextTarget)}>
                           <div class={styles.segmentHeader}>
                             {entry.type === 'user' ? <><User size={12} /> <span>User</span></> : <><Bot size={12} /> <span>Assistant</span></>}
                             {entry.message?.model && <span class={styles.modelBadge}>{entry.message.model}</span>}
@@ -1006,7 +1296,7 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
                             const blockKey = getRawBlockKey(entry, i, block, bi)
 
                             if (block.type === 'text' && block.text) {
-                              return <div key={blockKey} class={styles.segmentContent}>{highlightedSearchText(block.text, searchTerms)}</div>
+                                return <div key={blockKey} class={styles.segmentContent}>{highlightedSearchText(block.text, highlightTerms, searchQuery)}</div>
                             }
 
                             if (block.type === 'thinking' && block.thinking) {
@@ -1014,7 +1304,7 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
                               return (
                                 <div key={blockKey} class={`${styles.segment} ${styles.thinking}`} style={{ marginTop: '4px' }}>
                                   <div class={styles.segmentHeader}><Bot size={12} /> <span>Thinking</span></div>
-                                  <div class={styles.segmentContent}>{highlightedSearchText(block.thinking, searchTerms)}</div>
+                                    <div class={styles.segmentContent}>{highlightedSearchText(block.thinking, highlightTerms, searchQuery)}</div>
                                 </div>
                               )
                             }
@@ -1037,10 +1327,10 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
                                   >
                                     <ChevronRight size={12} class={clsx(styles.toolChevron, isExpanded && styles.toolChevronOpen)} />
                                     <Code size={12} />
-                                    <span>Tool: {highlightedSearchText(block.name || 'unknown', searchTerms)}</span>
+                                      <span>Tool: {highlightedSearchText(block.name || 'unknown', highlightTerms)}</span>
                                   </button>
                                   {isExpanded && (
-                                    <pre class={styles.toolBody}>{highlightedSearchText(block.input ? JSON.stringify(block.input, null, 2) : '(no input)', searchTerms)}</pre>
+                                      <pre class={styles.toolBody}>{highlightedSearchText(block.input ? JSON.stringify(block.input, null, 2) : '(no input)', highlightTerms, searchQuery)}</pre>
                                   )}
                                 </div>
                               )
@@ -1066,7 +1356,7 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
                                     <span>Tool Result</span>
                                   </button>
                                   {isExpanded && (
-                                    <pre class={styles.toolBody}>{highlightedSearchText(resultStr, searchTerms)}</pre>
+                                      <pre class={styles.toolBody}>{highlightedSearchText(resultStr, highlightTerms, searchQuery)}</pre>
                                   )}
                                 </div>
                               )
@@ -1179,6 +1469,78 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
           onRemove={(sessionId) => handleRemoveMember(sessionId)}
         />
       )}
+        {chunkMenu && focusedSessionId && (
+          <SessionContextMenu
+            sessionId={chunkMenu.chunkId}
+            copyValue={`chunk ${chunkMenu.chunkId}`}
+            copyLabel="Copy chunk reference"
+            copyText={chunkMenu.text}
+            position={chunkMenu.position}
+            onClose={() => setChunkMenu(null)}
+            onShowToast={showToast}
+            onSaveToMemory={(text) => { void openSaveToMemory(text).catch(() => showToast('Could not load projects')) }}
+            onReplyWithMessage={isActiveSession ? (text) => {
+              const initial = chunkReplyContent(text)
+              setReplyDraft({ initial, content: initial })
+            } : undefined}
+          />
+        )}
+        {replyDraft && (
+          <div
+            class={sessionStyles.modalOverlay}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="team-chunk-reply-title"
+            onKeyDown={(event) => {
+              if (event.key === 'Escape') {
+                event.preventDefault()
+                event.stopPropagation()
+                if (!sendingReply) setReplyDraft(null)
+              } else if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+                event.preventDefault()
+                void sendChunkReply()
+              }
+            }}
+          >
+            <form class={`${sessionStyles.modal} ${sessionStyles.replyModal}`} onSubmit={(event) => { event.preventDefault(); void sendChunkReply() }}>
+              <h3 id="team-chunk-reply-title" class={sessionStyles.modalTitle}>Reply with message</h3>
+              <div class={`${sessionStyles.modalField} ${sessionStyles.replyField}`}>
+                <label class={sessionStyles.modalLabel} for="team-chunk-reply-content">Message</label>
+                <textarea id="team-chunk-reply-content" ref={replyInputRef} class={`${sessionStyles.modalTextarea} ${sessionStyles.replyTextarea}`} value={replyDraft.content} onInput={(event) => setReplyDraft(current => current && ({ ...current, content: (event.target as HTMLTextAreaElement).value }))} disabled={sendingReply} />
+                <p class={sessionStyles.modalSummaryNote}>Add your reply below the quoted chunk. Cmd+Enter sends.</p>
+              </div>
+              <div class={sessionStyles.modalActions}>
+                <button type="button" class={sessionStyles.modalCancel} onClick={() => setReplyDraft(null)} disabled={sendingReply}>Cancel</button>
+                <button type="submit" class={sessionStyles.modalConfirm} disabled={sendingReply || replyDraft.content.trim() === replyDraft.initial.trim()}>{sendingReply ? 'Sending…' : 'Send message'}</button>
+              </div>
+            </form>
+          </div>
+        )}
+        {memoryDraft && (
+          <div class={sessionStyles.modalOverlay} role="dialog" aria-modal="true" aria-labelledby="team-save-memory-title">
+            <form class={`${sessionStyles.modal} ${sessionStyles.memoryModal}`} onSubmit={(event) => { event.preventDefault(); void saveChunkMemory() }}>
+              <h3 id="team-save-memory-title" class={sessionStyles.modalTitle}>Save to memory</h3>
+              <div class={sessionStyles.modalField}>
+                <label class={sessionStyles.modalLabel} for="team-memory-project">Project</label>
+                <select id="team-memory-project" class={sessionStyles.modalSelect} value={memoryDraft.projectId} onChange={(event) => setMemoryDraft(current => current && ({ ...current, projectId: (event.target as HTMLSelectElement).value }))}>
+                  {memoryProjects.map(project => <option key={project.id} value={project.id}>{project.display_name || project.name}</option>)}
+                </select>
+              </div>
+              <div class={sessionStyles.modalField}>
+                <label class={sessionStyles.modalLabel} for="team-memory-title">Title</label>
+                <input id="team-memory-title" class={sessionStyles.modalInput} value={memoryDraft.title} onInput={(event) => setMemoryDraft(current => current && ({ ...current, title: (event.target as HTMLInputElement).value }))} autoFocus />
+              </div>
+              <div class={sessionStyles.modalField}>
+                <label class={sessionStyles.modalLabel} for="team-memory-content">Content</label>
+                <textarea id="team-memory-content" class={sessionStyles.modalTextarea} value={memoryDraft.text} onInput={(event) => setMemoryDraft(current => current && ({ ...current, text: (event.target as HTMLTextAreaElement).value }))} />
+              </div>
+              <div class={sessionStyles.modalActions}>
+                <button type="button" class={sessionStyles.modalCancel} onClick={() => setMemoryDraft(null)} disabled={savingMemory}>Cancel</button>
+                <button type="submit" class={sessionStyles.modalConfirm} disabled={savingMemory || !memoryDraft.projectId || !memoryDraft.title.trim() || !memoryDraft.text.trim()}>{savingMemory ? 'Saving…' : 'Save'}</button>
+              </div>
+            </form>
+          </div>
+        )}
     </div>
   )
 }

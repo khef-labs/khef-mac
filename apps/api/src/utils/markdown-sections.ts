@@ -38,6 +38,9 @@ export interface WithinMemorySearchHit {
   excerpt: string;
   match_start: number;
   match_end: number;
+  source: 'keyword' | 'semantic';
+  anchor_text?: string;
+  score?: number;
 }
 
 export interface WithinMemorySearchSectionResult {
@@ -54,6 +57,9 @@ export interface WithinMemorySearchResult {
   query: string;
   match_count: number;
   sections: WithinMemorySearchSectionResult[];
+  semantic_status?: 'ready' | 'indexing' | 'unavailable';
+  keyword_count?: number;
+  semantic_count?: number;
   markdown: string;
 }
 

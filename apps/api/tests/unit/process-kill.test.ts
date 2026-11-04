@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
 
 import { killProcess, isPidAlive } from '../../src/services/process-kill';
+import { gatherProcessRows } from '../../src/routes/stats';
 
 /**
  * The Stats page kill action accepts an arbitrary client-supplied PID, so it
@@ -103,6 +104,17 @@ describe('killProcess guards', () => {
     expect(result.reason).toBe('name-mismatch');
     expect(result.matched_name).toBe('sleep 30');
     // Critically, the process is untouched.
+    expect(isPidAlive(child.pid!)).toBe(true);
+  });
+
+  it('checks a fresh process list even when the Stats snapshot is cached', async () => {
+    await gatherProcessRows();
+    const child = spawnSleeper();
+    const result = await killProcess(child.pid!, 'SIGTERM', 'Google Chrome');
+
+    expect(result.killed).toBe(false);
+    expect(result.reason).toBe('name-mismatch');
+    expect(result.matched_name).toBe('sleep 30');
     expect(isPidAlive(child.pid!)).toBe(true);
   });
 

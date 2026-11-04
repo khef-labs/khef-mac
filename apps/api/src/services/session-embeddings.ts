@@ -24,6 +24,14 @@ import {
 } from './session-identities';
 
 const log = workerLogger.child({ component: 'session-embeddings' });
+type SessionFileStamp = Pick<fs.Stats, 'size' | 'mtimeMs' | 'ctimeMs' | 'ino'>;
+const processedFileStamps = new Map<string, { stamp: SessionFileStamp; indexed: boolean }>();
+const lastIndexAuditAt = new Map<string, number>();
+const INDEX_AUDIT_INTERVAL_MS = 10 * 60_000;
+
+function sameFileStamp(a: SessionFileStamp | undefined, b: SessionFileStamp): boolean {
+  return !!a && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs && a.ino === b.ino;
+}
 
 /**
  * True when a session id (JSONL filename without extension) belongs to an
@@ -149,8 +157,30 @@ export async function syncSessionEmbeddings(
   }
 ): Promise<SessionSyncResult> {
   const result: SessionSyncResult = { synced: 0, skipped: 0, errors: 0, chunks_created: 0 };
+  let scannedFiles = 0;
+  let parsedFiles = 0;
+  const seenFiles = new Set<string>();
 
   const collection = await getSessionsCollection();
+  const now = Date.now();
+  const lastAudit = lastIndexAuditAt.get(assistantHandle);
+  let indexedDocIds: Set<string> | undefined;
+  if (lastAudit === undefined) {
+    lastIndexAuditAt.set(assistantHandle, now);
+  } else if (now - lastAudit >= INDEX_AUDIT_INTERVAL_MS) {
+    // One indexed-key lookup every ten minutes repairs documents deleted while
+    // this process stays up, without reading every unchanged transcript.
+    try {
+      const rows = await pool.query<{ file_path: string }>(
+        'SELECT file_path FROM kvec.tracked_files WHERE collection_id = $1 AND file_path LIKE $2',
+        [collection.id, `session:${assistantHandle}/%`]
+      );
+      indexedDocIds = new Set(rows.rows.map(row => row.file_path));
+      lastIndexAuditAt.set(assistantHandle, now);
+    } catch (err) {
+      log.warn({ err }, 'Could not audit indexed session documents');
+    }
+  }
 
   const basePath = getSessionsBasePath(assistantHandle);
   if (!basePath || !fs.existsSync(basePath)) {
@@ -188,6 +218,8 @@ export async function syncSessionEmbeddings(
     for (const file of jsonlFiles) {
       const sessionId = file.replace('.jsonl', '');
       const filePath = path.join(dirPath, file);
+      seenFiles.add(filePath);
+      scannedFiles++;
 
       // Orphaned session files are superseded duplicates left behind by session
       // takeover/rename. Their id is not a bare UUID, so validateSessionId would
@@ -201,15 +233,27 @@ export async function syncSessionEmbeddings(
       try {
         validateSessionId(sessionId);
 
-        // Extract and chunk content
-        const { summary, content } = await extractSessionContent(filePath);
-
-        if (!content || content.length < 50) {
+        // Avoid streaming unchanged JSONL files on every embedding pass.
+        // ctime and inode also catch replacements with a restored mtime.
+        const stamp = fs.statSync(filePath);
+        const cached = processedFileStamps.get(filePath);
+        const docId = sessionDocId(assistantHandle, projectDir, sessionId);
+        const indexMissing = cached?.indexed && indexedDocIds && !indexedDocIds.has(docId);
+        if (!options?.force && !indexMissing && sameFileStamp(cached?.stamp, stamp)) {
           result.skipped++;
           continue;
         }
 
-        const docId = sessionDocId(assistantHandle, projectDir, sessionId);
+        // Extract and chunk content
+        parsedFiles++;
+        const { summary, content } = await extractSessionContent(filePath);
+
+        if (!content || content.length < 50) {
+          processedFileStamps.set(filePath, { stamp, indexed: false });
+          result.skipped++;
+          continue;
+        }
+
         const metadata = {
           session_id: sessionId,
           project_dir: projectDir,
@@ -228,6 +272,8 @@ export async function syncSessionEmbeddings(
           metadata,
         });
 
+        processedFileStamps.set(filePath, { stamp, indexed: true });
+
         if (chunksCreated === 0) {
           result.skipped++;
         } else {
@@ -241,7 +287,14 @@ export async function syncSessionEmbeddings(
     }
   }
 
-  log.info({ synced: result.synced, skipped: result.skipped, errors: result.errors, chunks: result.chunks_created }, 'Sync complete');
+  if (!options?.projectDir && !options?.sessionId) {
+    const prefix = `${basePath}${path.sep}`;
+    for (const filePath of processedFileStamps.keys()) {
+      if (filePath.startsWith(prefix) && !seenFiles.has(filePath)) processedFileStamps.delete(filePath);
+    }
+  }
+
+  log.info({ scannedFiles, parsedFiles, synced: result.synced, skipped: result.skipped, errors: result.errors, chunks: result.chunks_created }, 'Sync complete');
 
   return result;
 }

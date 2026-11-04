@@ -167,6 +167,24 @@ describe('Live message viewer endpoints', () => {
     expect(remaining).toBe(1);
   });
 
+  it('force delivery retries only the selected inbox message', async () => {
+    await registerSession(client, SESS_A, 'alpha');
+    const selected = await sendLiveMessage(SENDER, SESS_A, 'force this one', { deliveryState: 'queued' });
+    const other = await sendLiveMessage(SENDER, SESS_A, 'leave this queued', { deliveryState: 'queued' });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: `/api/live-messages/${SESS_A}/messages/${selected.id}/redeliver`,
+      payload: { force: true },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(JSON.parse(res.payload).message.id).toBe(selected.id);
+    const inbox = await checkLiveMessages(SESS_A, { peek: true });
+    expect(inbox).toHaveLength(2);
+    expect(inbox.find(m => m.id === selected.id)?.delivery_attempted_at).toBeTruthy();
+    expect(inbox.find(m => m.id === other.id)?.delivery_attempted_at).toBeUndefined();
+  });
+
   it('POST send routes a named identity to the active current holder only', async () => {
     await registerSession(client, SESS_A, 'hana~1');
     await registerSession(client, SESS_B, 'hana');

@@ -133,7 +133,7 @@ export async function killProcess(
 
   let rows: ProcessRow[];
   try {
-    rows = await gatherProcessRows();
+    rows = await gatherProcessRows(true);
   } catch (err) {
     log.warn({ err, pid }, 'failed to gather process rows for kill guard');
     return {
@@ -156,7 +156,17 @@ export async function killProcess(
   }
 
   const row = rows.find((r) => r.pid === pid);
-  const liveName = row ? extractAppName(row.args) : undefined;
+  // A missing row is not evidence that the PID is safe to signal. The process
+  // could have exited during the snapshot, or the snapshot could be incomplete.
+  if (!row) {
+    return {
+      ...base,
+      killed: false,
+      reason: 'signal-failed',
+      message: `Could not verify process ${pid} in the current process table`,
+    };
+  }
+  const liveName = extractAppName(row.args);
 
   // Identity re-check. Only enforced when the caller tells us what it saw —
   // a caller that omits expectedName is opting out knowingly.

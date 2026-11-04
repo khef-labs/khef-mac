@@ -76,8 +76,29 @@ export interface ProcessRow {
   args: string;
 }
 
-// Single top+ps snapshot shared by both getKhefProcesses and getSystemProcesses.
-export async function gatherProcessRows(): Promise<ProcessRow[]> {
+// A short-lived snapshot also lets the memory watcher share top+ps work with
+// a concurrent System page request without making the process list feel stale.
+const PROCESS_ROWS_TTL_MS = 2_000;
+let processRowsCache: { rows: ProcessRow[]; ts: number } | null = null;
+let processRowsInFlight: Promise<ProcessRow[]> | null = null;
+
+export function gatherProcessRows(fresh = false): Promise<ProcessRow[]> {
+  // Actions that signal a PID must inspect the current process table. A cached
+  // row can refer to a different process after PID reuse, or omit a new one.
+  if (fresh) return collectProcessRows();
+  if (processRowsCache && Date.now() - processRowsCache.ts < PROCESS_ROWS_TTL_MS) {
+    return Promise.resolve(processRowsCache.rows);
+  }
+  if (!processRowsInFlight) {
+    processRowsInFlight = collectProcessRows().then((rows) => {
+      processRowsCache = { rows, ts: Date.now() };
+      return rows;
+    }).finally(() => { processRowsInFlight = null; });
+  }
+  return processRowsInFlight;
+}
+
+async function collectProcessRows(): Promise<ProcessRow[]> {
   const [topOut, psOut] = await Promise.all([
     execFileAsync('top', ['-l', '1', '-stats', 'pid,mem,cmprs,cpu', '-o', 'mem']),
     execFileAsync('ps', ['-Ao', 'pid,ppid,args']),
@@ -241,8 +262,15 @@ function parseTopMem(value: string): number {
 
 // Module-level cache of phys_footprint bytes per PID. `vmmap` runs 0.5-2s per PID,
 // so caching avoids re-paying that cost on back-to-back stats requests.
-const footprintCache = new Map<number, { bytes: number; ts: number }>();
+const footprintCache = new Map<number, { bytes: number | null; ts: number }>();
+const footprintInFlight = new Map<number, Promise<number | null>>();
+// Session detail reads once on open; the process dashboard can poll every 5s.
+// Keep its expensive vmmap value for two minutes while top/ps refresh CPU and
+// process membership at the selected dashboard interval.
 const FOOTPRINT_CACHE_TTL_MS = 30_000;
+const STATS_FOOTPRINT_CACHE_TTL_MS = 120_000;
+// A busy or exited process should not trigger vmmap on every dashboard poll.
+const FOOTPRINT_FAILURE_TTL_MS = 30_000;
 
 // `vmmap --summary` takes 0.5-2s on a small process but much longer on large
 // ones (a 20+GB VM can take several seconds). With many PIDs refined at once,
@@ -253,6 +281,23 @@ const FOOTPRINT_CACHE_TTL_MS = 30_000;
 // back to the inflated raw RSS (e.g. a VM showing 23GB instead of ~8GB).
 const FOOTPRINT_TIMEOUT_MS = 15_000;
 const FOOTPRINT_CONCURRENCY = 4;
+let activeFootprintCalls = 0;
+const footprintWaiters: Array<() => void> = [];
+
+async function withFootprintSlot<T>(work: () => Promise<T>): Promise<T> {
+  if (activeFootprintCalls >= FOOTPRINT_CONCURRENCY) {
+    await new Promise<void>((resolve) => footprintWaiters.push(resolve));
+  } else {
+    activeFootprintCalls++;
+  }
+  try {
+    return await work();
+  } finally {
+    const next = footprintWaiters.shift();
+    if (next) next(); // Hand the occupied slot to the next caller.
+    else activeFootprintCalls--;
+  }
+}
 
 function pruneFootprintCache(aliveRows: ProcessRow[]): void {
   const alive = new Set(aliveRows.map((r) => r.pid));
@@ -264,12 +309,26 @@ function pruneFootprintCache(aliveRows: ProcessRow[]): void {
 // Return phys_footprint bytes for a single PID, hitting the shared TTL cache
 // first. Exported so other routes (e.g., session detail) can show live memory
 // for a specific process without duplicating the vmmap + cache logic.
-export async function getPhysFootprint(pid: number): Promise<number | null> {
+function isFreshFootprint(cached: { bytes: number | null; ts: number } | undefined, maxAgeMs: number): boolean {
+  return !!cached && Date.now() - cached.ts < (cached.bytes == null ? FOOTPRINT_FAILURE_TTL_MS : maxAgeMs);
+}
+
+export async function getPhysFootprint(pid: number, maxAgeMs = FOOTPRINT_CACHE_TTL_MS): Promise<number | null> {
   const cached = footprintCache.get(pid);
-  if (cached && Date.now() - cached.ts < FOOTPRINT_CACHE_TTL_MS) return cached.bytes;
-  const bytes = await fetchFootprint(pid);
-  if (bytes != null) footprintCache.set(pid, { bytes, ts: Date.now() });
-  return bytes;
+  if (cached && isFreshFootprint(cached, maxAgeMs)) {
+    return cached.bytes;
+  }
+  const existing = footprintInFlight.get(pid);
+  if (existing) return existing;
+
+  const pending = withFootprintSlot(() => fetchFootprint(pid)).then((bytes) => {
+    footprintCache.set(pid, { bytes, ts: Date.now() });
+    return bytes;
+  }).finally(() => {
+    footprintInFlight.delete(pid);
+  });
+  footprintInFlight.set(pid, pending);
+  return pending;
 }
 
 async function fetchFootprint(pid: number): Promise<number | null> {
@@ -291,48 +350,30 @@ async function refineWithPhysFootprint<T extends ProcessGroup>(apps: T[], topN: 
   const allInstances = apps.flatMap((a) => a.instances.map((i) => ({ pid: i.pid, rss: i.rss })));
   const topPids = allInstances.sort((a, b) => b.rss - a.rss).slice(0, topN).map((i) => i.pid);
 
-  const now = Date.now();
   const refined = new Map<number, number>();
-  const toFetch: number[] = [];
-  for (const pid of topPids) {
-    const cached = footprintCache.get(pid);
-    if (cached && now - cached.ts < FOOTPRINT_CACHE_TTL_MS) {
-      refined.set(pid, cached.bytes);
-    } else {
-      toFetch.push(pid);
-    }
-  }
-
-  // Bounded worker pool: at most FOOTPRINT_CONCURRENCY vmmap calls in flight at
-  // once. A plain Promise.all over every PID starved the calls under contention.
-  let cursor = 0;
+  const uncachedCount = topPids.filter((pid) => {
+    return !isFreshFootprint(footprintCache.get(pid), STATS_FOOTPRINT_CACHE_TTL_MS);
+  }).length;
   let failures = 0;
-  async function worker() {
-    while (cursor < toFetch.length) {
-      const pid = toFetch[cursor++];
-      const bytes = await fetchFootprint(pid);
-      if (bytes != null) {
-        refined.set(pid, bytes);
-        footprintCache.set(pid, { bytes, ts: now });
-      } else {
-        failures++;
-      }
+  await Promise.all(topPids.map(async (pid) => {
+    const bytes = await getPhysFootprint(pid, STATS_FOOTPRINT_CACHE_TTL_MS);
+    if (bytes != null) {
+      refined.set(pid, bytes);
+    } else {
+      failures++;
     }
-  }
-  await Promise.all(
-    Array.from({ length: Math.min(FOOTPRINT_CONCURRENCY, toFetch.length) }, () => worker())
-  );
+  }));
 
   // Surface the silent-fallback failure mode: when every vmmap call failed, the
   // page would otherwise quietly show un-refined (inflated) RSS with no signal.
-  if (toFetch.length > 0 && refined.size === 0) {
+  if (uncachedCount > 0 && refined.size === 0) {
     console.warn(
-      `[stats] phys_footprint refinement failed for all ${toFetch.length} PID(s) ` +
+      `[stats] phys_footprint refinement failed for all ${uncachedCount} PID(s) ` +
       `(vmmap timeout ${FOOTPRINT_TIMEOUT_MS}ms, concurrency ${FOOTPRINT_CONCURRENCY}); ` +
       `falling back to raw RSS — process memory may read high.`
     );
-  } else if (failures > 0) {
-    console.warn(`[stats] phys_footprint refinement failed for ${failures}/${toFetch.length} PID(s); those fall back to raw RSS.`);
+  } else if (failures > 0 && uncachedCount > 0) {
+    console.warn(`[stats] phys_footprint refinement failed for ${failures}/${topPids.length} PID(s); those fall back to raw RSS.`);
   }
 
   if (refined.size === 0) return apps;
@@ -702,7 +743,7 @@ async function gatherMemoryAnalysis(f: ResolvedFilters) {
   };
 }
 
-async function gatherSystem() {
+async function computeSystem() {
   const [rows, sessionPids] = await Promise.all([
     gatherProcessRows().catch(() => [] as ProcessRow[]),
     getActiveSessionPidMap(),
@@ -713,6 +754,17 @@ async function gatherSystem() {
     getSystemProcesses(rows, sessionPids).catch(() => ({ apps: [] as ProcessGroup[], total_rss: 0, total_rss_human: '0 B' })),
   ]);
   return { processes, system_processes };
+}
+
+let systemInFlight: ReturnType<typeof computeSystem> | null = null;
+
+function gatherSystem() {
+  if (!systemInFlight) {
+    systemInFlight = computeSystem().finally(() => {
+      systemInFlight = null;
+    });
+  }
+  return systemInFlight;
 }
 
 const statsRoutes: FastifyPluginAsync = async (fastify) => {

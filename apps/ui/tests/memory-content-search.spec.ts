@@ -119,9 +119,7 @@ test.describe('Memory in-content search (Cmd+F find)', () => {
       .filter({ hasText: 'Target Section With Zorblax Token' })
     await expect(sectionButton).toBeVisible()
 
-    // Capture the matched heading's bounding box before the click so we can
-    // assert the click actually moved the page (or moved the heading into
-    // the viewport).
+    // The search panel should stay in place while only the content pane moves.
     const targetHeading = page
       .locator('h2', { hasText: 'Target Section With Zorblax Token' })
       .first()
@@ -129,6 +127,8 @@ test.describe('Memory in-content search (Cmd+F find)', () => {
 
     const beforeScrollY = await page.evaluate(() => window.scrollY)
     const beforeBox = await targetHeading.boundingBox()
+    const content = page.locator('[data-testid="memory-page--content"]')
+    const beforeContentScroll = await content.evaluate((el) => el.scrollTop)
 
     await sectionButton.click()
 
@@ -137,16 +137,17 @@ test.describe('Memory in-content search (Cmd+F find)', () => {
 
     const afterScrollY = await page.evaluate(() => window.scrollY)
     const afterBox = await targetHeading.boundingBox()
+    const afterContentScroll = await content.evaluate((el) => el.scrollTop)
     const viewportHeight = page.viewportSize()?.height ?? 800
 
-    // Either the viewport scrolled, or the heading moved into view via a
-    // scrollable inner container — either way the heading must now be on
-    // screen and clearly closer to the top than before.
-    const scrolled = afterScrollY !== beforeScrollY
     const headingMoved =
       beforeBox && afterBox ? Math.abs(afterBox.y - beforeBox.y) > 50 : false
 
-    expect(scrolled || headingMoved).toBeTruthy()
+    expect(afterScrollY).toBe(beforeScrollY)
+    expect(afterContentScroll).toBeGreaterThan(beforeContentScroll)
+    expect(headingMoved).toBeTruthy()
+    await expect(searchInput).toBeInViewport()
+    await expect(sectionButton).toBeInViewport()
 
     if (afterBox) {
       expect(afterBox.y).toBeGreaterThanOrEqual(0)
@@ -180,18 +181,24 @@ test.describe('Memory in-content search (Cmd+F find)', () => {
       .first()
     const beforeBox = await targetHeading.boundingBox()
     const beforeScrollY = await page.evaluate(() => window.scrollY)
+    const content = page.locator('[data-testid="memory-page--content"]')
+    const beforeContentScroll = await content.evaluate((el) => el.scrollTop)
 
     await hitButton.click()
     await page.waitForTimeout(600)
 
     const afterBox = await targetHeading.boundingBox()
     const afterScrollY = await page.evaluate(() => window.scrollY)
+    const afterContentScroll = await content.evaluate((el) => el.scrollTop)
     const viewportHeight = page.viewportSize()?.height ?? 800
 
-    const scrolled = afterScrollY !== beforeScrollY
     const headingMoved =
       beforeBox && afterBox ? Math.abs(afterBox.y - beforeBox.y) > 50 : false
-    expect(scrolled || headingMoved).toBeTruthy()
+    expect(afterScrollY).toBe(beforeScrollY)
+    expect(afterContentScroll).toBeGreaterThan(beforeContentScroll)
+    expect(headingMoved).toBeTruthy()
+    await expect(searchInput).toBeInViewport()
+    await expect(hitButton).toBeInViewport()
     if (afterBox) {
       expect(afterBox.y).toBeGreaterThanOrEqual(0)
       expect(afterBox.y).toBeLessThan(viewportHeight)
@@ -209,6 +216,128 @@ test.describe('Memory in-content search (Cmd+F find)', () => {
     )
     expect(highlightedBackground).not.toBe('rgba(0, 0, 0, 0)')
 
+    await expectNoVisibleErrors(page)
+  })
+
+  test('keeps a multi-section results panel visible while jumping to a later match', async ({ page }) => {
+    await page.goto(`/memories/${testMemoryId}`)
+    await expect(page.locator('h2', { hasText: 'Trailing Section' })).toBeVisible()
+    await page.locator('button[title="Hide table of contents"]').click()
+
+    await page.keyboard.press(process.platform === 'darwin' ? 'Meta+f' : 'Control+f')
+    const searchInput = page.locator('input[placeholder="Search within this memory..."]')
+    await searchInput.fill('filler')
+    await searchInput.press('Enter')
+
+    const results = page.locator('[class*="contentSearchResults"]')
+    const trailingResult = results.locator('[class*="contentSearchSectionHeading"]')
+      .filter({ hasText: 'Trailing Section' })
+    await expect(trailingResult).toBeVisible()
+
+    const windowY = await page.evaluate(() => window.scrollY)
+    await trailingResult.click()
+    await page.waitForTimeout(600)
+
+    expect(await page.evaluate(() => window.scrollY)).toBe(windowY)
+    await expect(searchInput).toBeInViewport()
+    await expect(results).toBeInViewport()
+    await expect(trailingResult).toBeInViewport()
+    await expect(page.locator('h2', { hasText: 'Trailing Section' })).toBeInViewport()
+    await expectNoVisibleErrors(page)
+  })
+
+  test('labels semantic and keyword passages and navigates a semantic result', async ({ page }) => {
+    const semanticStart = TEST_MEMORY_CONTENT.indexOf('This paragraph contains the unique zorblax token')
+    const keywordStart = TEST_MEMORY_CONTENT.indexOf('Filler paragraph')
+    const targetSectionStart = TEST_MEMORY_CONTENT.indexOf('## Target Section With Zorblax Token')
+    const trailingSectionStart = TEST_MEMORY_CONTENT.indexOf('## Trailing Section')
+
+    await page.route('**/api/memories/*/search?**', async (route) => {
+      expect(route.request().url()).toContain('mode=hybrid')
+      await route.fulfill({ json: {
+        memory_id: testMemoryId,
+        title: TEST_MEMORY_TITLE,
+        query: 'where is the unusual token',
+        match_count: 2,
+        keyword_count: 1,
+        semantic_count: 1,
+        semantic_status: 'ready',
+        sections: [
+          {
+            heading: 'Target Section With Zorblax Token',
+            level: 2,
+            start: targetSectionStart,
+            end: trailingSectionStart,
+            hits: [{
+              source: 'semantic',
+              excerpt: 'This paragraph contains the unique zorblax token we will search for.',
+              anchor_text: 'This paragraph contains the unique zorblax token we will search for.',
+              match_start: semanticStart,
+              match_end: semanticStart + 68,
+              score: 0.78,
+            }],
+          },
+          {
+            heading: 'Intro',
+            level: 2,
+            start: 0,
+            end: TEST_MEMORY_CONTENT.indexOf('## Middle Section'),
+            hits: [{ source: 'keyword', excerpt: '**Filler** paragraph', match_start: keywordStart, match_end: keywordStart + 6 }],
+          },
+        ],
+      } })
+    })
+
+    await page.goto(`/memories/${testMemoryId}`)
+    await expect(page.locator('h2', { hasText: 'Target Section With Zorblax Token' })).toBeVisible()
+    await page.keyboard.press(process.platform === 'darwin' ? 'Meta+f' : 'Control+f')
+    const searchInput = page.locator('input[placeholder="Search within this memory..."]')
+    await searchInput.fill('where is the unusual token')
+    await searchInput.press('Enter')
+
+    const semanticHit = page.locator('[class*="contentSearchHitSemantic"]')
+    await expect(semanticHit).toContainText('Semantic')
+    await expect(page.locator('[class*="contentSearchHit"]').filter({ hasText: 'Keyword' })).toHaveCount(1)
+    await expect(page.locator('[class*="contentSearchCount"]')).toContainText('1 keyword · 1 semantic')
+    const windowY = await page.evaluate(() => window.scrollY)
+    await semanticHit.click()
+    await page.waitForTimeout(600)
+
+    expect(await page.evaluate(() => window.scrollY)).toBe(windowY)
+    await expect(semanticHit).toBeInViewport()
+    await expect(searchInput).toBeInViewport()
+    await expect(page.locator('p', { hasText: 'This paragraph contains the unique zorblax token' })).toBeInViewport()
+    await expectNoVisibleErrors(page)
+  })
+
+  test('does not present an older keyword-only API response as zero semantic matches', async ({ page }) => {
+    const start = TEST_MEMORY_CONTENT.indexOf('zorblax token we will search for')
+    await page.route('**/api/memories/*/search?**', async (route) => {
+      await route.fulfill({ json: {
+        memory_id: testMemoryId,
+        title: TEST_MEMORY_TITLE,
+        query: 'zorblax',
+        match_count: 1,
+        sections: [{
+          heading: 'Target Section With Zorblax Token',
+          level: 2,
+          start: TEST_MEMORY_CONTENT.indexOf('## Target Section With Zorblax Token'),
+          end: TEST_MEMORY_CONTENT.indexOf('## Trailing Section'),
+          hits: [{ excerpt: '**zorblax** token we will search for', match_start: start, match_end: start + 7 }],
+        }],
+      } })
+    })
+
+    await page.goto(`/memories/${testMemoryId}`)
+    await expect(page.locator('h2', { hasText: 'Target Section With Zorblax Token' })).toBeVisible()
+    await page.keyboard.press(process.platform === 'darwin' ? 'Meta+f' : 'Control+f')
+    const searchInput = page.locator('input[placeholder="Search within this memory..."]')
+    await searchInput.fill('zorblax')
+    await searchInput.press('Enter')
+
+    await expect(page.locator('[class*="contentSearchCount"]')).toHaveText('1 keyword')
+    await expect(page.getByText('Semantic search is not available from this server yet. Keyword results are shown.')).toBeVisible()
+    await expect(page.locator('[class*="contentSearchHit"]').first()).toContainText('Keyword')
     await expectNoVisibleErrors(page)
   })
 })
@@ -341,19 +470,19 @@ test.describe('Memory in-content search — failure modes (fixture)', () => {
     await sectionButton.click()
     await page.waitForTimeout(600)
 
-    // The clicked result now centers the exact match rather than pinning its
-    // heading to the top. The active mark proves we landed in the second
+    // The active mark proves we landed in the second
     // duplicate's body, not the identically-named first section.
     const secondBox = await allDuplicateHeadings.nth(1).boundingBox()
-    const viewportHeight = page.viewportSize()?.height ?? 800
+    const contentBox = await page.locator('[data-testid="memory-page--content"]').boundingBox()
     const activeMatch = page.locator(
       'mark[data-memory-search-match="true"][data-memory-search-active="true"]'
     )
 
     expect(secondBox).not.toBeNull()
-    if (secondBox) {
-      expect(secondBox.y).toBeGreaterThanOrEqual(-20)
-      expect(secondBox.y).toBeLessThan(viewportHeight / 2)
+    expect(contentBox).not.toBeNull()
+    if (secondBox && contentBox) {
+      expect(secondBox.y).toBeGreaterThanOrEqual(contentBox.y - 20)
+      expect(secondBox.y).toBeLessThan(contentBox.y + contentBox.height)
     }
     await expect(activeMatch).toHaveCount(1)
     await expect(activeMatch).toHaveText('zorblax-dup-second')

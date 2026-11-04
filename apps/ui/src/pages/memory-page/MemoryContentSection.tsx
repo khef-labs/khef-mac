@@ -1,6 +1,6 @@
 import type { RefObject } from 'preact'
 import { useMemo } from 'preact/hooks'
-import { Copy, Pencil, Search, X, ImagePlus, ListTree, MessageSquareText, Send, Save } from 'lucide-preact'
+import { BookOpen, Copy, Pencil, Search, X, ImagePlus, ListTree, MessageSquareText, Send, Save } from 'lucide-preact'
 import { SpeechControls } from '../../components/shared/SpeechControls'
 import { ContentStyleMenu } from './ContentStyleMenu'
 import clsx from 'clsx'
@@ -31,7 +31,9 @@ function highlightSearchMatches(
 
   const terms = Array.from(new Set(
     results.sections.flatMap((section) =>
-      section.hits.map((hit) => content.slice(hit.match_start, hit.match_end))
+        section.hits
+          .filter((hit) => hit.source !== 'semantic')
+          .map((hit) => content.slice(hit.match_start, hit.match_end))
     )
       .map((term) => term.trim())
       .filter(Boolean)
@@ -113,6 +115,7 @@ interface Props {
   setShowDiscardContentConfirm: (v: boolean) => void
   onMemoryChange?: (next: Memory) => void
   onCanvasNavigate: (direction: 'next' | 'prev') => void
+  onOpenReading: () => void
   projectMetadata?: Record<string, string> | null
 }
 
@@ -151,6 +154,7 @@ export function MemoryContentSection({
   setShowDiscardContentConfirm,
   onMemoryChange,
   onCanvasNavigate,
+  onOpenReading,
   projectMetadata,
 }: Props) {
   const renderedContentWithSearchMatches = useMemo(
@@ -236,6 +240,11 @@ export function MemoryContentSection({
         )}
         {!isEditingContent && !isViewingHistoricalSnapshot && (
           <div class={styles.contentHeaderButtons}>
+            {!CANVAS_TYPES.has(memory.type) && memory.type !== 'csv' && memory.type !== 'video' && (
+              <button class={styles.editButton} type="button" onClick={onOpenReading} title="Open reading mode" aria-label="Open reading mode" data-testid="memory-page--read">
+                <BookOpen size={15} />
+              </button>
+            )}
             {memory?.type === 'video' && (
               <button
                 class={styles.editButton}
@@ -341,7 +350,12 @@ export function MemoryContentSection({
           {contentSearch.isContentSearching && <span class={styles.contentSearchSpinner} />}
           {contentSearch.contentSearchResults && (
             <span class={styles.contentSearchCount}>
-              {contentSearch.contentSearchResults.match_count} match{contentSearch.contentSearchResults.match_count !== 1 ? 'es' : ''}
+              {contentSearch.contentSearchResults.keyword_count ?? contentSearch.contentSearchResults.match_count} keyword
+                {contentSearch.contentSearchResults.semantic_status === 'ready' && (
+                  <> · {contentSearch.contentSearchResults.semantic_count ?? 0} semantic</>
+                )}
+                {contentSearch.contentSearchResults.semantic_status === 'indexing' && ' · semantic indexing'}
+                {contentSearch.contentSearchResults.semantic_status === 'unavailable' && ' · semantic unavailable'}
             </span>
           )}
           <button class={styles.contentSearchClose} onClick={contentSearch.closeContentSearch} title="Close search">
@@ -351,6 +365,15 @@ export function MemoryContentSection({
       )}
       {contentSearch.contentSearchResults && contentSearch.contentSearchResults.sections.length > 0 && (
         <div class={styles.contentSearchResults}>
+            {contentSearch.contentSearchResults.semantic_status === 'indexing' && (
+              <div class={styles.contentSearchStatus}>Semantic results are indexing. Keyword results are shown.</div>
+            )}
+            {contentSearch.contentSearchResults.semantic_status === 'unavailable' && (
+              <div class={styles.contentSearchStatus}>Semantic search is temporarily unavailable. Keyword results are shown.</div>
+            )}
+            {!contentSearch.contentSearchResults.semantic_status && (
+              <div class={styles.contentSearchStatus}>Semantic search is not available from this server yet. Keyword results are shown.</div>
+            )}
           {contentSearch.contentSearchResults.sections.map((section) => (
             <div key={`${section.start}:${section.heading}`} class={styles.contentSearchSection}>
               <button
@@ -363,25 +386,41 @@ export function MemoryContentSection({
               {section.hits.map((hit, i) => (
                 <button
                   key={i}
-                  class={styles.contentSearchHit}
+                  class={clsx(styles.contentSearchHit, hit.source === 'semantic' && styles.contentSearchHitSemantic)}
                   onClick={() => contentSearch.scrollToSearchResult(section, hit)}
-                  dangerouslySetInnerHTML={{
+                >
+                  <span class={clsx(styles.contentSearchSource, hit.source === 'semantic' && styles.contentSearchSourceSemantic)}>
+                    {hit.source === 'semantic' ? 'Semantic' : 'Keyword'}
+                  </span>
+                  <span dangerouslySetInnerHTML={{
                     __html: hit.excerpt
                       .replace(/&/g, '&amp;')
                       .replace(/</g, '&lt;')
                       .replace(/>/g, '&gt;')
                       .replace(/\*\*(.+?)\*\*/g, '<mark>$1</mark>')
-                  }}
-                />
+                  }} />
+                </button>
               ))}
             </div>
           ))}
         </div>
       )}
-      {contentSearch.contentSearchResults && contentSearch.contentSearchResults.sections.length === 0 && contentSearch.contentSearchQuery.trim() && (
-        <div class={styles.contentSearchNoResults}>No matches found</div>
+        {contentSearch.contentSearchResults && contentSearch.contentSearchResults.sections.length === 0 && contentSearch.contentSearchQuery.trim() && (
+          <div class={styles.contentSearchNoResults}>
+            {contentSearch.contentSearchResults.semantic_status === 'indexing'
+              ? 'No keyword matches. Semantic results are indexing.'
+              : contentSearch.contentSearchResults.semantic_status === 'unavailable'
+                ? 'No keyword matches. Semantic search is temporarily unavailable.'
+                : contentSearch.contentSearchResults.semantic_status === 'ready'
+                  ? 'No matches found'
+                  : 'No keyword matches. Semantic search is not available from this server yet.'}
+          </div>
       )}
-      <div class={clsx(styles.contentLayout, renderer.showToc && styles.contentLayoutWithToc)}>
+      <div class={clsx(
+        styles.contentLayout,
+        renderer.showToc && styles.contentLayoutWithToc,
+        contentSearch.isContentSearchOpen && styles.contentLayoutWithSearch
+      )}>
         {renderer.showToc && (
           <aside class={styles.tocPanel} aria-label="Table of contents">
             <div class={styles.tocTitle}>Contents</div>
@@ -414,7 +453,7 @@ export function MemoryContentSection({
           class={clsx(
             styles.content,
             isEditingContent && styles.contentEditing,
-            renderer.showToc && styles.contentScroll,
+            (renderer.showToc || contentSearch.isContentSearchOpen) && styles.contentScroll,
             !isEditingContent && !renderer.renderedContent && memory?.content && styles.contentLoadingContainer
           )}
           data-testid="memory-page--content"

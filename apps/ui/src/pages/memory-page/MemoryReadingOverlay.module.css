@@ -1,0 +1,91 @@
+.overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 2000;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  color: var(--fg);
+}
+
+.progressTrack { height: 3px; flex: none; background: var(--border); }
+.progressFill { height: 100%; background: var(--accent); transition: width 0.15s ease; }
+
+.toolbar {
+  min-height: 56px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  padding: var(--space-2) var(--space-5);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.identity, .controls, .controlGroup { display: flex; align-items: center; }
+.identity { min-width: 0; gap: var(--space-2); font-weight: 600; }
+.identity span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.controls { gap: var(--space-2); flex: none; }
+.control, .controlGroup button, .widthSelect {
+  min-height: 32px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--fg);
+  background: var(--bg);
+  cursor: pointer;
+}
+.control { display: inline-flex; align-items: center; justify-content: center; gap: 4px; padding: 0 var(--space-2); }
+.controlGroup { gap: 4px; font-size: var(--text-xs); color: var(--muted); }
+.controlGroup button { width: 32px; display: inline-flex; align-items: center; justify-content: center; }
+.controlGroup button:disabled { opacity: .4; cursor: default; }
+.widthControl { position: relative; display: inline-flex; align-items: center; }
+.widthSelect { appearance: none; padding: 0 30px 0 var(--space-2); }
+.widthChevron { position: absolute; right: 9px; color: var(--muted); pointer-events: none; }
+.widthControl:hover .widthChevron, .widthControl:focus-within .widthChevron { color: var(--accent); }
+.control:hover, .controlGroup button:not(:disabled):hover { border-color: var(--accent); color: var(--accent); }
+
+.layout { min-height: 0; flex: 1; display: flex; }
+.outline {
+  width: clamp(210px, 20vw, 285px);
+  flex: none;
+  overflow: auto;
+  border-right: 1px solid var(--border);
+  padding: var(--space-6) var(--space-3);
+}
+.outlineLabel { padding: 0 var(--space-2) var(--space-3); color: var(--muted); font-size: var(--text-xs); font-weight: 600; text-transform: uppercase; letter-spacing: .08em; }
+.outlineItem {
+  width: 100%;
+  display: block;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  text-align: left;
+  line-height: 1.35;
+  padding: var(--space-2);
+  cursor: pointer;
+}
+.depth2 { padding-left: var(--space-4); }
+.depth3 { padding-left: var(--space-6); }
+.outlineItem:hover, .outlineActive { color: var(--accent); background: var(--accent-subtle); }
+
+.scroller { flex: 1; min-width: 0; overflow: auto; overscroll-behavior: contain; }
+.article { width: calc(100% - 48px); margin: 0 auto; padding: clamp(32px, 6vh, 72px) 0 96px; line-height: 1.8; }
+.narrow { max-width: 60ch; }
+.comfortable { max-width: 72ch; }
+.wide { max-width: 90ch; }
+.article .title { margin: 0 0 var(--space-6); font-size: 1.7em; line-height: 1.2; overflow-wrap: anywhere; }
+.article :global(h1), .article :global(h2), .article :global(h3) { scroll-margin-top: 28px; }
+.article :global(p), .article :global(li) { line-height: inherit; }
+.article :global(img), .article :global(svg) { max-width: 100%; height: auto; }
+.endMarker { width: max-content; margin: 0 auto var(--space-8); color: var(--muted); font-size: var(--text-xs); }
+.progressLabel { position: absolute; bottom: var(--space-3); right: var(--space-5); color: var(--muted); font-size: var(--text-xs); pointer-events: none; }
+.exitFocus { position: absolute; top: var(--space-4); right: var(--space-4); z-index: 1; opacity: .35; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: var(--space-2) var(--space-3); background: var(--surface); color: var(--fg); cursor: pointer; }
+.exitFocus:hover, .exitFocus:focus-visible { opacity: 1; }
+
+@media (max-width: 760px) {
+  .toolbar { align-items: flex-start; flex-wrap: wrap; padding: var(--space-2) var(--space-3); }
+  .controls { width: 100%; flex-wrap: wrap; }
+  .outline { position: absolute; top: 96px; bottom: 0; z-index: 1; background: var(--surface); box-shadow: 4px 0 16px #0002; }
+  .article { width: calc(100% - 32px); }
+}

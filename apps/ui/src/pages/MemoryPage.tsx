@@ -38,6 +38,7 @@ import { SnapshotsManageModal } from './memory-page/SnapshotsManageModal'
 import { MemoryTopNav } from './memory-page/MemoryTopNav'
 import { MemoryDiagramViewer } from './memory-page/MemoryDiagramViewer'
 import { MemorySlideshowOverlay } from './memory-page/MemorySlideshowOverlay'
+import { MemoryReadingOverlay } from './memory-page/MemoryReadingOverlay'
 import { useMemoryPageShortcuts } from './memory-page/useMemoryPageShortcuts'
 import { useMemoryMetadataEditor } from './memory-page/useMemoryMetadataEditor'
 import { useContentSearch } from './memory-page/useContentSearch'
@@ -84,6 +85,7 @@ export function MemoryPage({ id }: Props) {
   const [isSyncingKnowledge, setIsSyncingKnowledge] = useState(false)
   const [showSlideshowConfirm, setShowSlideshowConfirm] = useState(false)
   const [isSlideshowOpen, setIsSlideshowOpen] = useState(false)
+  const [isReadingOpen, setIsReadingOpen] = useState(false)
   const [slideshowStartAtEnd, setSlideshowStartAtEnd] = useState(false)
 
   const [showDeleteSnapshotConfirm, setShowDeleteSnapshotConfirm] = useState(false)
@@ -469,7 +471,7 @@ export function MemoryPage({ id }: Props) {
     isEditingMetadata: meta.isEditingMetadata,
     isContentDirty: editor.isContentDirty,
     isUploading: editor.isUploading,
-    isSlideshowOpen,
+    isSlideshowOpen: isSlideshowOpen || isReadingOpen,
     isContentSearchOpen: contentSearch.isContentSearchOpen,
     isViewingHistoricalSnapshot,
     diagramViewerSvg,
@@ -515,6 +517,17 @@ export function MemoryPage({ id }: Props) {
     />
   )
 
+  const readingOverlay = isReadingOpen && memory && (
+    <MemoryReadingOverlay
+      memoryId={memory.id}
+      title={memory.title}
+      content={memory.content}
+      html={renderer.renderedContent}
+      contentStyleClass={renderer.contentStyleClass}
+      onClose={() => setIsReadingOpen(false)}
+    />
+  )
+
   if (isLoading) {
     return (
       <>
@@ -525,6 +538,7 @@ export function MemoryPage({ id }: Props) {
           </div>
         </div>
         {slideshowOverlay}
+        {readingOverlay}
       </>
     )
   }
@@ -680,6 +694,7 @@ export function MemoryPage({ id }: Props) {
           if (direction === 'next') navigateNext()
           else navigatePrev()
         }}
+        onOpenReading={() => setIsReadingOpen(true)}
         projectMetadata={project?.metadata}
       />
 
@@ -884,6 +899,7 @@ export function MemoryPage({ id }: Props) {
       )}
     </div>
     {slideshowOverlay}
+    {readingOverlay}
     </>
   )
 }

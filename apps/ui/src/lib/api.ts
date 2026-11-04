@@ -449,7 +449,7 @@ export async function searchWithinMemory(
   q: string
 ): Promise<WithinMemorySearchResult> {
   return client
-    .get(`memories/${memoryId}/search`, { searchParams: { q } })
+      .get(`memories/${memoryId}/search`, { searchParams: { q, mode: 'hybrid' } })
     .json()
 }
 
@@ -1461,9 +1461,12 @@ export async function listLiveInboxes(): Promise<{ inboxes: LiveInbox[]; total_i
 export async function redeliverLiveMessage(
   sessionId: string,
   messageId: string,
+  force = false,
 ): Promise<{ delivered: boolean; queued?: boolean; delivery_method?: string; delivery_error?: string; message?: LiveMessage }> {
   return client
-    .post(`live-messages/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/redeliver`)
+    .post(`live-messages/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/redeliver`, {
+      json: { force },
+    })
     .json()
 }
 
@@ -1484,6 +1487,10 @@ export async function triggerSessionSync(opts?: { force?: boolean }): Promise<un
   const searchParams = new URLSearchParams()
   if (opts?.force) searchParams.set('force', 'true')
   return client.post('sessions/sync', { searchParams }).json()
+}
+
+export async function syncSession(id: string): Promise<unknown> {
+  return client.post(`sessions/${encodeURIComponent(id)}/sync`).json()
 }
 
 // Session Teams

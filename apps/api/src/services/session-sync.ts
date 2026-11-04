@@ -2122,45 +2122,39 @@ export async function syncAssistantSessions(
     if (processed >= batchLimit) break;
 
     try {
-      const stat = fs.statSync(filePath);
-      if (validModifiedSinceMs !== undefined && stat.mtime.getTime() < validModifiedSinceMs) {
-        result.skipped++;
-        continue;
-      }
-      const filename = path.basename(filePath);
-      const { sessionId } = extractSessionId(filename, config.structure);
-
-      // Check if already synced with same size (skip unless forced)
-      if (!options?.force) {
-        const existing = await getExistingSession(assistantId, sessionId);
-        if (existing && existing.file_size === stat.size) {
-          result.skipped++;
-          continue;
+      const synced = await withSessionFileLock(filePath, async () => {
+        const stat = fs.statSync(filePath);
+        if (validModifiedSinceMs !== undefined && stat.mtime.getTime() < validModifiedSinceMs) {
+          return null;
         }
-      }
+        const filename = path.basename(filePath);
+        const { sessionId } = extractSessionId(filename, config.structure);
 
-      // Parse session
-      const parsed = config.structure === 'project'
-        ? await parseClaudeSession(filePath, { usageTimezone })
-        : await parseCodexSession(filePath, { usageTimezone });
+        // Check after acquiring the lock: a watcher may have synced this file.
+        if (!options?.force) {
+          const existing = await getExistingSession(assistantId, sessionId);
+          if (existing && existing.file_size === stat.size) return null;
+        }
 
-      if (parsed.messages.length === 0) {
+        const parsed = config.structure === 'project'
+          ? await parseClaudeSession(filePath, { usageTimezone })
+          : await parseCodexSession(filePath, { usageTimezone });
+        if (parsed.messages.length === 0) return null;
+
+        const projectId = matchProject(filePath, projectMap, parsed.projectPath);
+        return upsertSession(assistantId, parsed, projectId);
+      });
+
+      if (!synced) {
         result.skipped++;
         continue;
       }
-
-      // Try to match project
-      const projectId = matchProject(filePath, projectMap, parsed.projectPath);
-
-      // Upsert session and chunks
-      const { isNew, chunksCreated } = await upsertSession(assistantId, parsed, projectId);
-
-      if (isNew) {
+      if (synced.isNew) {
         result.synced++;
       } else {
         result.updated++;
       }
-      result.chunks_created += chunksCreated;
+      result.chunks_created += synced.chunksCreated;
       processed++;
     } catch (err) {
       log.error({ err, filePath }, 'Error processing session');
@@ -2204,11 +2198,33 @@ export interface SingleFileSyncResult {
   endedAt: string | null;
 }
 
+const fileSyncTails = new Map<string, Promise<void>>();
+
+/** Serialize all sync callers for one transcript, including watcher and HTTP. */
+export async function withSessionFileLock<T>(filePath: string, action: () => Promise<T>): Promise<T> {
+  const previous = fileSyncTails.get(filePath) ?? Promise.resolve();
+  const current = previous.then(action);
+  const tail = current.then(() => undefined, () => undefined);
+  fileSyncTails.set(filePath, tail);
+  try {
+    return await current;
+  } finally {
+    if (fileSyncTails.get(filePath) === tail) fileSyncTails.delete(filePath);
+  }
+}
+
 /**
  * Parse and upsert a single session file. Used by the file watcher to react
  * to fs events without scanning the whole directory tree.
  */
-export async function syncOneSessionFile(
+export function syncOneSessionFile(
+  filePath: string,
+  projectMap: Map<string, string>
+): Promise<SingleFileSyncResult | null> {
+  return withSessionFileLock(filePath, () => syncOneSessionFileUnlocked(filePath, projectMap));
+}
+
+async function syncOneSessionFileUnlocked(
   filePath: string,
   projectMap: Map<string, string>
 ): Promise<SingleFileSyncResult | null> {

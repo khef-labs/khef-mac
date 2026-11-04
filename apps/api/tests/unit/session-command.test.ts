@@ -11,10 +11,10 @@ vi.mock('../../src/services/pty-daemon', () => ({
 }));
 vi.mock('../../src/services/iterm-screen', () => ({
   hasEmptyPromptAtCursor: vi.fn(() => false),
-  hasOnlyGhostSuggestion: vi.fn(() => false),
+  ghostSuggestionBlocker: vi.fn(() => 'Prompt text is not marked as a suggestion.'),
   readItermScreen: vi.fn(async () => ({})),
 }));
-import { hasEmptyPromptAtCursor, hasOnlyGhostSuggestion } from '../../src/services/iterm-screen';
+import { ghostSuggestionBlocker, hasEmptyPromptAtCursor, readItermScreen } from '../../src/services/iterm-screen';
 import { hasEmptyAssistantPrompt, submitSessionCommand, assertSessionCommandReady, SessionCommandNotSubmittedError } from '../../src/services/session-command';
 import { writeCommandToPty, ptyHasPendingInput } from '../../src/services/pty-daemon';
 import type { ActiveSessionRow } from '../../src/services/active-sessions';
@@ -24,6 +24,7 @@ describe('session command delivery', () => {
   it('recognizes both assistant prompts and rejects drafts and unknown screens', () => {
     expect(hasEmptyAssistantPrompt('done\n❯ \nstatus')).toBe(true);
     expect(hasEmptyAssistantPrompt('done\n› \nstatus')).toBe(true);
+    expect(hasEmptyAssistantPrompt('done\n›  \nstatus')).toBe(true);
     expect(hasEmptyAssistantPrompt('› Implement {feature}\nstatus')).toBe(false);
     expect(hasEmptyAssistantPrompt('❯ Try "fix the tests"\nstatus')).toBe(false);
     expect(hasEmptyAssistantPrompt('› my unsent draft\nstatus')).toBe(false);
@@ -63,10 +64,22 @@ describe('session command delivery', () => {
 
   it('allows a verified ghost suggestion without accepting it with Tab', async () => {
     exec.mockImplementation((_command, args, _options, callback) => callback(null, { stdout: args[1].includes('return contents') ? '❯ fix the claude compact stall\n' : 'ok\n' }));
-    vi.mocked(hasOnlyGhostSuggestion).mockReturnValueOnce(true);
+    vi.mocked(ghostSuggestionBlocker).mockReturnValueOnce(null);
     await submitSessionCommand({ terminal_session_id: 'guid' } as ActiveSessionRow, 'test message');
     expect(exec).toHaveBeenCalledTimes(2);
     expect(exec.mock.lastCall![1][3]).toBe('test message');
+  });
+
+    it('manual force delivery skips optional iTerm prompt inspection', async () => {
+    exec.mockImplementation((_command, args, _options, callback) => callback(null, {
+      stdout: args[1].includes('return contents') ? '❯ ok, hold for instructions\n' : 'ok\n',
+    }));
+    const session = { terminal_session_id: 'guid' } as ActiveSessionRow;
+    await expect(submitSessionCommand(session, 'message')).rejects.toThrow('not marked as a suggestion');
+    expect(await submitSessionCommand(session, 'message', undefined, { forcePrompt: true })).toBe(true);
+    expect(exec).toHaveBeenCalledTimes(3);
+      expect(readItermScreen).toHaveBeenCalledTimes(1);
+      expect(ghostSuggestionBlocker).toHaveBeenCalledTimes(1);
   });
 
   it('revalidates after reading the prompt and skips an already consumed message', async () => {

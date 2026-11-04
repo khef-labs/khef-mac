@@ -25,6 +25,7 @@ export async function deliverLiveNudge(
   sessionId: string,
   text: string,
   stillPending: () => Promise<boolean> = async () => true,
+  opts?: { forcePrompt?: boolean },
 ): Promise<LiveTerminalDelivery> {
   let attempted = false;
   let method: LiveTerminalDelivery['delivery_method'];
@@ -63,6 +64,9 @@ export async function deliverLiveNudge(
     const state = new CompactSummaryTranscript(undefined, Date.now());
     const cursor = new CompactSummaryCursor(path, (await stat(path)).size);
     method = session.terminal_session_id ? 'iterm' : 'daemon-pty';
+      // Codex prompts can show unstyled suggestions. Keep transcript and
+      // stable-screen guards, but reserve iTerm cursor/style proof for Claude.
+      const skipItermPromptInspection = opts?.forcePrompt || session.assistant_handle === 'codex-cli';
     let submitted: boolean;
     try { submitted = await submitSessionCommand(session, text, async () => {
       const currentTranscript = await readCompactSummaryTail(path);
@@ -78,7 +82,8 @@ export async function deliverLiveNudge(
       if (awaitingTurn.size >= 256) awaitingTurn.delete(awaitingTurn.keys().next().value!);
       awaitingTurn.set(sessionId, { pid, cursor, state, startDeadline: Date.now() + TURN_START_WAIT_MS });
       return true;
-    }, { requireCursorProof: hasItermPrompt && !initialTranscript.idle }); }
+    }, { requireCursorProof: hasItermPrompt && !initialTranscript.idle && !skipItermPromptInspection,
+        ...(skipItermPromptInspection ? { forcePrompt: true } : {}) }); }
     catch (error) {
       if (error instanceof SessionCommandNotReadyError || error instanceof SessionCommandNotSubmittedError) awaitingTurn.delete(sessionId);
       throw error;

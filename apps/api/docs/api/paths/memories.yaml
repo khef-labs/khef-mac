@@ -1007,7 +1007,93 @@ MemoriesByIdSaveToDrive:
           application/json:
             schema:
               $ref: ../components/schemas.yaml#/Error
-MemoriesByIdOutline:
+  MemoriesByIdSearch:
+    get:
+      operationId: searchWithinMemory
+      tags:
+        - memories
+      summary: Search passages within one memory
+      description: |
+        Keyword mode is the default for existing clients. Hybrid mode combines
+        keyword excerpts with semantic passages from the current indexed memory
+        revision. Semantic passages rank first and each hit identifies its source.
+        When indexing is pending or the embedding service is unavailable, hybrid
+        mode still returns keyword hits and reports the semantic state.
+      parameters:
+        - $ref: ../components/parameters.yaml#/MemoryId
+        - name: q
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: mode
+          in: query
+          schema:
+            type: string
+            enum: [keyword, semantic, hybrid]
+            default: keyword
+      responses:
+        '200':
+          description: Section-grouped passage results
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  memory_id:
+                    type: string
+                    format: uuid
+                  title:
+                    type: string
+                  query:
+                    type: string
+                  match_count:
+                    type: integer
+                  keyword_count:
+                    type: integer
+                  semantic_count:
+                    type: integer
+                  semantic_status:
+                    type: string
+                    enum: [ready, indexing, unavailable]
+                  sections:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        heading:
+                          type: string
+                        level:
+                          type: integer
+                        start:
+                          type: integer
+                        end:
+                          type: integer
+                        hits:
+                          type: array
+                          items:
+                            type: object
+                            properties:
+                              source:
+                                type: string
+                                enum: [keyword, semantic]
+                              excerpt:
+                                type: string
+                              match_start:
+                                type: integer
+                              match_end:
+                                type: integer
+                              anchor_text:
+                                type: string
+                              score:
+                                type: number
+                  markdown:
+                    type: string
+        '400':
+          $ref: ../components/responses.yaml#/BadRequest
+        '404':
+          $ref: ../components/responses.yaml#/NotFound
+  MemoriesByIdOutline:
   get:
     operationId: getMemoryOutline
     tags:

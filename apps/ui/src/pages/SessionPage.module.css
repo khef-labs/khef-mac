@@ -1328,6 +1328,17 @@
   overflow-y: auto;
 }
 
+.replyModal {
+  max-width: 960px;
+  height: min(760px, calc(100dvh - 2 * var(--space-4)));
+  overflow-y: auto;
+}
+
+.replyField {
+  flex: 1;
+  min-height: 0;
+}
+
 .memoryModalHeader {
   display: flex;
   align-items: flex-start;
@@ -1426,6 +1437,12 @@
   min-height: 180px;
   resize: vertical;
   line-height: 1.5;
+}
+
+.replyTextarea {
+  flex: 1;
+  min-height: 180px;
+  resize: none;
 }
 
 @media (max-width: 640px) {

@@ -3,7 +3,7 @@ import { promisify } from 'util';
 import { mkdtemp, writeFile, rm } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { hasEmptyPromptAtCursor, hasOnlyGhostSuggestion, readItermScreen } from './iterm-screen';
+import { ghostSuggestionBlocker, hasEmptyPromptAtCursor, readItermScreen } from './iterm-screen';
 import type { ActiveSessionRow } from './active-sessions';
 import { findPtyIdByPid, ptyHasPendingInput, writeCommandToPty } from './pty-daemon';
 
@@ -37,9 +37,9 @@ function terminalScript(guid: string, action: string): string {
 
 export function hasEmptyAssistantPrompt(screen: string): boolean {
   const lines = screen.split(/\r?\n/).reverse();
-  const prompt = lines.find(line => /^\s*[❯›>]\s?/.test(line));
+  const prompt = lines.find(line => /^\s*[❯›>]\s*/.test(line));
   if (prompt === undefined) return false;
-  const input = prompt.replace(/^\s*[❯›>]\s?/, '').trim();
+  const input = prompt.replace(/^\s*[❯›>]\s*/, '').trim();
   // Nonempty text needs cursor/style evidence, including built-in placeholders.
   return input === '';
 }
@@ -70,19 +70,23 @@ async function runItermScript(script: string, args: string[] = [], writing = fal
   }
 }
 
-export async function assertSessionCommandReady(session: ActiveSessionRow, opts?: { requireCursorProof?: boolean }): Promise<string | undefined> {
+export async function assertSessionCommandReady(session: ActiveSessionRow, opts?: { requireCursorProof?: boolean; forcePrompt?: boolean }): Promise<string | undefined> {
   const guid = terminalGuid(session);
   if (guid) {
     const stdout = await runItermScript(terminalScript(guid, 'return contents of s'));
     // osascript appends a linefeed to its result; it is not part of the screen.
     const screen = stdout.replace(/\n$/, '');
+      // An explicit manual force send uses the stable-screen write guard below,
+      // without depending on iTerm's optional cursor/style inspection API.
+      if (opts?.forcePrompt) return screen;
     if (!hasEmptyAssistantPrompt(screen)) {
       try {
-        if (hasOnlyGhostSuggestion(await readItermScreen(guid))) return screen;
+        const blocker = ghostSuggestionBlocker(await readItermScreen(guid));
+          if (!blocker) return screen;
+        throw new SessionCommandNotReadyError(`The terminal must show an empty assistant prompt. ${blocker}`);
       } catch (error) {
         throw new SessionCommandNotReadyError((error as Error).message);
       }
-      throw new SessionCommandNotReadyError('The terminal must show an empty assistant prompt. Clear its input before retrying.');
     }
     if (opts?.requireCursorProof) {
       try {
@@ -104,7 +108,7 @@ export async function submitSessionCommand(
   session: ActiveSessionRow,
   command: string,
   beforeWrite?: () => Promise<boolean>,
-  opts?: { requireCursorProof?: boolean },
+  opts?: { requireCursorProof?: boolean; forcePrompt?: boolean },
 ): Promise<boolean> {
   if (/[\x00-\x1f\x7f]/.test(command)) throw new Error('Command must be a single line.');
   const screen = await assertSessionCommandReady(session, opts);

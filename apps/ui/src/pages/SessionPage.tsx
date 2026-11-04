@@ -2,7 +2,7 @@ import { useState, useEffect, useMemo, useRef, useCallback } from 'preact/hooks'
 import { Link, useLocation } from 'wouter-preact'
 import { Clock, FileText, User, Bot, X, ChevronLeft, ChevronRight, Sparkles, ChevronDown, ChevronUp, Loader, AlertTriangle, Pencil, Check, Copy, MessageSquareText, Code, Square, Play, Trash2, Archive, ExternalLink, Save } from 'lucide-preact'
 import { InfoPopover } from '../components/ui'
-import { getSession, getSessionContextBudget, getActiveSessions, terminateActiveSession, getSessionSummary, getSessionSummarySnapshot, createKdagJob, runKdagJob, retryKdagJob, getKdagJob, updateSessionSummary, exportSessionSummary, deleteSessionSummarySnapshot, deleteSessionSummary, patchSession, bulkDeleteSessions, sendLiveMessage, triggerSessionSync, getSessionRaw, getSessionLiveMemory, planSessionSummary, createMemory, getProjects, getMemoryTypes, type SessionLiveMemory, type MemoryTypeListItem } from '../lib/api'
+import { getSession, getSessionContextBudget, getActiveSessions, terminateActiveSession, getSessionSummary, getSessionSummarySnapshot, createKdagJob, runKdagJob, retryKdagJob, getKdagJob, updateSessionSummary, exportSessionSummary, deleteSessionSummarySnapshot, deleteSessionSummary, patchSession, bulkDeleteSessions, sendLiveMessage, triggerSessionSync, syncSession, getSessionRaw, getSessionLiveMemory, planSessionSummary, createMemory, getProjects, getMemoryTypes, type SessionLiveMemory, type MemoryTypeListItem } from '../lib/api'
 import { CodeEditor } from '../components/editor/CodeEditor'
 import { renderMarkdown } from '../lib/markdown'
 import { normalizeRawEntries, toolResultText } from '../lib/sessionRawNormalize'
@@ -187,6 +187,11 @@ function memoryHandleFromTitle(title: string): string {
   return title.toLocaleLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
 }
 
+function chunkReplyContent(text: string): string {
+  const quoted = text.trim().split(/\r?\n/).map(line => line ? `> ${line}` : '>').join('\n')
+  return `${quoted}\n\n`
+}
+
 function searchExcerpt(text: string, terms: string[]): string {
   if (terms.length === 0 || text.length <= 420) return text
   const lower = text.toLocaleLowerCase()
@@ -284,6 +289,14 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
     text: string
     position: { x: number; y: number }
   } | null>(null)
+  const [replyDraft, setReplyDraft] = useState<{
+    sessionId: string
+    chunkId: string
+    initialContent: string
+    content: string
+  } | null>(null)
+  const [sendingReply, setSendingReply] = useState(false)
+  const replyInputRef = useRef<HTMLTextAreaElement>(null)
   const [memoryDraft, setMemoryDraft] = useState<{ chunkId: string; content: string } | null>(null)
   const [memoryProjects, setMemoryProjects] = useState<Project[]>([])
   const [memoryTypes, setMemoryTypes] = useState<MemoryTypeListItem[]>([])
@@ -313,7 +326,7 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
   const [rawSearchFor, setRawSearchFor] = useState('')
   const [toggledBlocks, setToggledBlocks] = useState<Set<string>>(new Set())
   const [allExpanded, setAllExpanded] = useState<boolean | null>(true) // null = per-block defaults; true = expand all
-  const [showTools, setShowTools] = useState(true)
+  const [showTools, setShowTools] = useState(false)
   const [showCommandsOnly, setShowCommandsOnly] = useState(false)
   const [showBashOnly, setShowBashOnly] = useState(false)
 
@@ -495,6 +508,7 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
     async function load() {
       setIsLoading(true)
       setError(null)
+      setReplyDraft(null)
       setSummaryExpanded(false)
       setSummaryEditing(false)
       setSummaryData(null)
@@ -763,28 +777,38 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
     rawSearchLoading || rawSearchFor !== debouncedSearchQuery || debouncedSearchQuery !== searchQuery.trim()
   )
 
-  // Auto-refresh session data while active (poll every 10s)
+  // SSE handles live updates; a single-file sync recovers missed watcher events.
   useEffect(() => {
     if (!isActive || !session) return
     let mounted = true
+    let inFlight = false
 
-    const poll = setInterval(async () => {
+    const refresh = async () => {
+      if (inFlight || document.visibilityState === 'hidden') return
+      inFlight = true
       try {
-        await triggerSessionSync()
+        try { await syncSession(id) } catch { /* Continue with the latest stored session. */ }
         const response = await getSession(id)
         if (!mounted) return
         setSession(response.session)
         setChunks(response.chunks || [])
+        if (viewMode === 'raw') void refreshRawTail()
       } catch {
         // Silent — polling failure is non-critical
+      } finally {
+        inFlight = false
       }
-    }, 10_000)
+    }
+    const poll = setInterval(() => void refresh(), 60_000)
+    const onVisibilityChange = () => { if (document.visibilityState === 'visible') void refresh() }
+    document.addEventListener('visibilitychange', onVisibilityChange)
 
     return () => {
       mounted = false
       clearInterval(poll)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
     }
-  }, [isActive, session?.id, id])
+  }, [isActive, session?.id, id, viewMode, refreshRawTail])
 
   const stopSummaryPolling = useCallback(() => {
     if (pollRef.current) {
@@ -1258,6 +1282,37 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
     }
   }, [session, isActive, showToast])
 
+  const openChunkReply = useCallback((chunkId: string, text: string) => {
+    if (!session) return
+    const initialContent = chunkReplyContent(text)
+    setReplyDraft({ sessionId: session.id, chunkId, initialContent, content: initialContent })
+  }, [session])
+
+  useEffect(() => {
+    if (!replyDraft) return
+    const frame = requestAnimationFrame(() => {
+      const input = replyInputRef.current
+      if (!input) return
+      input.focus()
+      input.setSelectionRange(input.value.length, input.value.length)
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [replyDraft?.chunkId])
+
+  const handleSendChunkReply = useCallback(async () => {
+    if (!replyDraft || sendingReply || replyDraft.content.trim() === replyDraft.initialContent.trim()) return
+    setSendingReply(true)
+    try {
+      await sendLiveMessage(replyDraft.sessionId, replyDraft.content.trim())
+      setReplyDraft(null)
+      showToast('Message sent')
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to send message', undefined, { variant: 'error' })
+    } finally {
+      setSendingReply(false)
+    }
+  }, [replyDraft, sendingReply, showToast])
+
   const handleTerminate = useCallback(async () => {
     if (!session || !isActive) return
     setIsTerminating(true)
@@ -1365,6 +1420,13 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       // Cmd/Ctrl+F is intentionally left to the browser's native page find.
+      if (replyDraft) {
+        if (e.key === 'Escape') {
+          e.preventDefault()
+          if (!sendingReply) setReplyDraft(null)
+        }
+        return
+      }
 
       const target = e.target as HTMLElement | null
       if (
@@ -1391,7 +1453,7 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
 
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [backUrl, setLocation, navigatePrev, navigateNext, summaryEditing, handleSummaryCancel])
+  }, [backUrl, setLocation, navigatePrev, navigateNext, summaryEditing, handleSummaryCancel, replyDraft, sendingReply])
 
   // Session age: wall-clock span from the session's first message to its last.
   // A session resumed across many days (and reset by /compact along the way)
@@ -2758,6 +2820,63 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
         />
       )}
 
+      {replyDraft && (
+          <div
+            class={styles.modalOverlay}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="chunk-reply-title"
+            onKeyDown={(event) => {
+              if (event.key === 'Escape') {
+                event.preventDefault()
+                event.stopPropagation()
+                if (!sendingReply) setReplyDraft(null)
+              } else if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+                event.preventDefault()
+                event.stopPropagation()
+                void handleSendChunkReply()
+              }
+            }}
+          >
+            <form
+              class={`${styles.modal} ${styles.replyModal}`}
+              onSubmit={(event) => {
+                event.preventDefault()
+                void handleSendChunkReply()
+              }}
+            >
+              <div class={styles.memoryModalHeader}>
+                <div>
+                  <h3 id="chunk-reply-title" class={styles.modalTitle}>Reply with message</h3>
+                  <p class={styles.modalSummaryNote}>To {session.nickname || session.name || session.id} · chunk {replyDraft.chunkId.slice(0, 8)}…</p>
+                </div>
+              </div>
+              <div class={`${styles.modalField} ${styles.replyField}`}>
+                <label class={styles.modalLabel} for="chunk-reply-content">Message</label>
+                <textarea
+                  id="chunk-reply-content"
+                  ref={replyInputRef}
+                  class={`${styles.modalTextarea} ${styles.replyTextarea}`}
+                  value={replyDraft.content}
+                  onInput={(event) => setReplyDraft(current => current && ({
+                    ...current,
+                    content: (event.target as HTMLTextAreaElement).value,
+                  }))}
+                  disabled={sendingReply}
+                />
+                <p class={styles.modalSummaryNote}>Add your reply below the quoted chunk. Cmd+Enter sends.</p>
+              </div>
+              <div class={styles.modalActions}>
+                <button type="button" class={styles.modalCancel} onClick={() => setReplyDraft(null)} disabled={sendingReply}>Cancel</button>
+                <button type="submit" class={styles.modalConfirm} disabled={sendingReply || replyDraft.content.trim() === replyDraft.initialContent.trim()}>
+                  {sendingReply ? <Loader size={14} class={styles.spinning} /> : <MessageSquareText size={14} />}
+                  {sendingReply ? 'Sending…' : 'Send message'}
+                </button>
+              </div>
+            </form>
+          </div>
+      )}
+
       {memoryDraft && (
         <div
           class={styles.modalOverlay}
@@ -2925,6 +3044,7 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
           onClose={() => setContextMenu(null)}
           onShowToast={showToast}
           onSaveToMemory={(text) => openSaveToMemory(contextMenu.chunkId, text)}
+          onReplyWithMessage={isActive ? (text) => openChunkReply(contextMenu.chunkId, text) : undefined}
         />
       )}
     </div>

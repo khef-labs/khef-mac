@@ -202,7 +202,10 @@ export async function flushLiveMessageSession(sessionId: string): Promise<LiveTe
     ?? { delivered: false, queued: true, ids: [], delivery_error: 'Waiting for recipient delivery.' };
 }
 
-async function flushPendingSession(sessionId: string): Promise<LiveTerminalDelivery & { ids: string[] }> {
+async function flushPendingSession(
+  sessionId: string,
+  opts?: { onlyMessageId?: string; forcePrompt?: boolean },
+): Promise<LiveTerminalDelivery & { ids: string[] }> {
   let pending = await checkLiveMessages(sessionId, { peek: true, limit: 10000 });
   // Old pings from before the freshness policy must never replay as ordinary messages.
   for (const message of pending) if (isKeepalive(message) && message.delivery_state === 'queued') await editMessage(sessionId, message.id, null, undefined, 'queued');
@@ -222,6 +225,7 @@ async function flushPendingSession(sessionId: string): Promise<LiveTerminalDeliv
   }
   pending = await checkLiveMessages(sessionId, { peek: true, limit: 10000 });
   const messages = pending.filter(m => !isKeepalive(m))
+    .filter(m => !opts?.onlyMessageId || m.id === opts.onlyMessageId)
     .filter(m => m.delivery_state === 'queued' && Date.now() - Date.parse(m.created_at) < TTL_SECONDS * 1000 &&
       (!m.retry_at || Date.parse(m.retry_at) <= Date.now()));
   if (!messages.length) return { delivered: false, queued: false, ids: [] };
@@ -238,7 +242,7 @@ async function flushPendingSession(sessionId: string): Promise<LiveTerminalDeliv
   const result = await deliverLiveNudge(sessionId, text, async () => {
     const pending = await checkLiveMessages(sessionId, { peek: true, limit: 10000 });
     return ids.some(id => pending.some(m => m.id === id && m.delivery_state === 'sending' && m.delivery_attempt_id === attemptId));
-  });
+  }, { forcePrompt: opts?.forcePrompt });
   const uncertain = !result.delivered && !result.queued && !!result.delivery_error;
   const retryAt = uncertain ? new Date(Date.now() + UNCERTAIN_DELIVERY_RETRY_MS).toISOString() : '';
   if (messages.some(m => ids.includes(m.id) && (m.delivery_error ?? '') !== (result.delivery_error ?? ''))) {
@@ -360,13 +364,19 @@ export async function listAllInboxes(): Promise<InboxSummary[]> {
   return [...bySession.values()];
 }
 
-/** Manual retry uses the same queue and never overwrites a busy prompt. */
-export async function redeliverLiveMessage(toSessionId: string, messageId: string): Promise<LiveTerminalDelivery & { found: boolean; message?: LiveMessage }> {
+/** Manual retry uses the same queue; forcePrompt skips iTerm prompt inspection. */
+export async function redeliverLiveMessage(
+  toSessionId: string,
+  messageId: string,
+  opts?: { forcePrompt?: boolean },
+): Promise<LiveTerminalDelivery & { found: boolean; message?: LiveMessage }> {
   const result = await withDeliveryLease(toSessionId, async () => {
     // Explicit retry may recover an unconfirmed send left by a process exit.
     const message = await editMessage(toSessionId, messageId, { delivery_state: 'queued', delivery_error: '', retry_at: '' });
     if (!message) return { found: false, delivered: false, queued: false };
-    const delivery = await flushPendingSession(toSessionId);
+    const delivery = await flushPendingSession(toSessionId, opts?.forcePrompt
+      ? { onlyMessageId: messageId, forcePrompt: true }
+      : undefined);
     return { found: true, ...delivery, delivered: delivery.delivered && delivery.ids.includes(messageId), message };
   });
   if (result) return result;

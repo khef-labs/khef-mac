@@ -95,6 +95,12 @@ function cells(line: ItermLine): { text: string; style?: ItermStyle }[] {
     result.push({ text: chars.slice(offset, offset + count).join(''), style: styles[result.length] });
     offset += count;
   }
+  // Some iTerm versions omit cell-width runs for simple prompt rows. Recover
+  // only when every character has a known single-column width; complex Unicode
+  // without width metadata still fails closed rather than misaligning styles.
+  if (offset !== chars.length) return chars.every(char => /^[\x20-\x7e\u00a0❯›]$/.test(char))
+    ? chars.map((text, index) => ({ text, style: styles[index] }))
+    : [];
   return result;
 }
 
@@ -105,7 +111,7 @@ export function hasEmptyPromptAtCursor(screen: ItermScreen): boolean {
   if (startY === undefined) return false;
   const y = screen.cursor.y - startY;
   const line = screen.contents[y];
-  const prompt = (line?.text ?? '').match(/^\s*[❯›>]\s?/);
+  const prompt = (line?.text ?? '').match(/^\s*[❯›>]\s*/);
   if (!prompt || (line?.text ?? '').slice(prompt[0].length).trim()) return false;
   const row = cells(line!);
   let prefix = '';
@@ -118,21 +124,22 @@ export function hasEmptyPromptAtCursor(screen: ItermScreen): boolean {
   return true;
 }
 
-/** A ghost suggestion has no entered text and a cursor at the input's start. */
-export function hasOnlyGhostSuggestion(screen: ItermScreen): boolean {
-  if (!screen.cursor || !screen.contents?.length) return false;
+/** Return a content-free reason when a prompt cannot be proven to contain only a suggestion. */
+export function ghostSuggestionBlocker(screen: ItermScreen): string | null {
+  if (!screen.cursor || !screen.contents?.length) return 'iTerm did not provide a cursor and screen contents.';
   const startY = screen.windowedCoordRange?.coordRange?.start?.y ?? screen.numLinesAboveScreen;
-  if (startY === undefined) return false;
+  if (startY === undefined) return 'iTerm did not provide the screen position.';
   const y = screen.cursor.y - startY;
   const line = screen.contents[y];
-  if (!line) return false;
-  const prompt = (line.text ?? '').match(/^\s*[❯›>]\s/);
-  if (!prompt) return false;
+  if (!line) return 'The cursor is outside the visible iTerm screen.';
+  const prompt = (line.text ?? '').match(/^\s*[❯›>]\s*/);
+  if (!prompt) return 'The cursor row has no recognized assistant prompt.';
   const row = cells(line);
   let prefix = '';
   let inputStart = 0;
   while (inputStart < row.length && prefix.length < prompt[0].length) prefix += row[inputStart++].text;
-  if (prefix !== prompt[0] || screen.cursor.x !== inputStart) return false;
+  if (prefix !== prompt[0]) return 'iTerm did not provide matching character cells for the prompt marker.';
+  if (screen.cursor.x !== inputStart) return `iTerm reports cursor column ${screen.cursor.x}, but prompt input begins at column ${inputStart}.`;
   let found = false;
   // Include continuation lines so a blank first line cannot hide a real draft.
   for (let n = y; n < screen.contents.length; n++) {
@@ -140,10 +147,15 @@ export function hasOnlyGhostSuggestion(screen: ItermScreen): boolean {
     if (n > y && /^[─━]+/.test(current.text ?? '')) break;
     for (const cell of cells(current).slice(n === y ? inputStart : 0)) {
       if (!cell.text.trim()) continue;
-      if (!cell.style || !(cell.style.faint || cell.style.italic)) return false;
+      if (!cell.style || !(cell.style.faint || cell.style.italic)) return 'Prompt text is not marked as a suggestion.';
       found = true;
     }
     if (current.continuation !== 2) break;
   }
-  return found;
+  return found ? null : 'No styled suggestion was found at the prompt.';
+}
+
+/** A ghost suggestion has no entered text and a cursor at the input's start. */
+export function hasOnlyGhostSuggestion(screen: ItermScreen): boolean {
+  return ghostSuggestionBlocker(screen) === null;
 }

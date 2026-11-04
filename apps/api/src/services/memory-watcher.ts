@@ -24,6 +24,7 @@ const REFINE_NEAR_THRESHOLD_FACTOR = 0.80;
 const REFINE_TOP_N = 10;
 
 let interval: NodeJS.Timeout | null = null;
+let tickInFlight = false;
 // Indirection so tests can drive tick() with synthetic process rows instead of
 // whatever happens to be running on the host.
 let processRowSource: () => Promise<ProcessRow[]> = gatherProcessRows;
@@ -111,6 +112,16 @@ async function refineTotal(matched: ProcessRow[], rough: number): Promise<number
 }
 
 async function tick(): Promise<void> {
+  if (tickInFlight) return;
+  tickInFlight = true;
+  try {
+    await runTick();
+  } finally {
+    tickInFlight = false;
+  }
+}
+
+async function runTick(): Promise<void> {
   const enabled = await getBooleanSetting('memory.watch.enabled', true);
   if (!enabled) return;
 

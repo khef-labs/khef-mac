@@ -305,7 +305,7 @@ export async function handleTool(
       } catch (err: any) {
         if (err.message?.includes('404')) {
           // No summary yet. Still emit the session identity block so callers
-          // (e.g. /summarize-session on the nickname path) can read the
+          // using a nickname can read the
           // Session ID line and decide on a `full` run without a second lookup.
           const session: Record<string, unknown> = { id: resolvedId };
           if (nickname) session.nickname = nickname;

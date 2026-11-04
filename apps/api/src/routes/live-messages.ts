@@ -215,14 +215,15 @@ export default async function liveMessageRoutes(fastify: FastifyInstance) {
   // synchronous terminal delivery of a message already sitting in the inbox,
   // without creating a duplicate Redis record. Used by the UI viewer's Re-deliver.
   fastify.post('/:sessionId/messages/:messageId/redeliver', async (
-    request: FastifyRequest<{ Params: { sessionId: string; messageId: string } }>,
+    request: FastifyRequest<{ Params: { sessionId: string; messageId: string }; Body: { force?: boolean } }>,
     reply: FastifyReply
   ) => {
     const resolvedTo = await resolveSessionId(request.params.sessionId);
     if (!resolvedTo) {
       return reply.status(404).send({ error: 'Session not found' });
     }
-    const result = await redeliverLiveMessage(resolvedTo, request.params.messageId);
+    const result = await redeliverLiveMessage(resolvedTo, request.params.messageId,
+      request.body?.force === true ? { forcePrompt: true } : undefined);
     if (!result.found) {
       return reply.status(404).send({ error: 'Message not found in inbox' });
     }

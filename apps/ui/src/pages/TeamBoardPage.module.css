@@ -397,6 +397,49 @@
   padding: 12px 20px;
 }
 
+.searchResultClickable {
+  cursor: pointer;
+}
+
+.searchResultClickable:hover {
+  outline: 1px solid var(--accent);
+}
+
+.exactPhraseBadge {
+  margin-left: auto;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 500;
+}
+
+.searchContextTarget {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.searchContextBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 8px 12px 0;
+  padding: 7px 10px;
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.searchContextBar button {
+  border: 0;
+  background: none;
+  color: var(--accent);
+  cursor: pointer;
+}
+
 /* SessionTerminal instances stay mounted across member focus switches; we
    toggle visibility via display so each PTY's xterm buffer and websocket
    survive the swap. */
@@ -455,6 +498,52 @@
   white-space: pre-wrap;
   word-break: break-word;
 }
+
+.segmentMarkdown {
+  font-family: inherit;
+  white-space: normal;
+}
+
+.segmentMarkdown > *:first-child { margin-top: 0; }
+.segmentMarkdown > *:last-child { margin-bottom: 0; }
+.segmentMarkdown p { margin: 0 0 var(--space-2); }
+.segmentMarkdown h1,
+.segmentMarkdown h2,
+.segmentMarkdown h3,
+.segmentMarkdown h4,
+.segmentMarkdown h5,
+.segmentMarkdown h6 {
+  margin: var(--space-3) 0 var(--space-2);
+  line-height: 1.3;
+  font-weight: 600;
+}
+.segmentMarkdown h1 { font-size: var(--text-lg); }
+.segmentMarkdown h2 { font-size: var(--text-base); }
+.segmentMarkdown h3,
+.segmentMarkdown h4,
+.segmentMarkdown h5,
+.segmentMarkdown h6 { font-size: var(--text-sm); }
+.segmentMarkdown ul,
+.segmentMarkdown ol {
+  margin: 0 0 var(--space-2);
+  padding-left: var(--space-4);
+}
+.segmentMarkdown li { margin: var(--space-1) 0; }
+.segmentMarkdown :global(pre) { margin: 0 0 var(--space-2); overflow-x: auto; }
+.segmentMarkdown blockquote {
+  margin: 0 0 var(--space-2);
+  padding-left: var(--space-3);
+  border-left: 3px solid color-mix(in srgb, var(--fg) 20%, transparent);
+}
+.segmentMarkdown a { color: var(--info, #3b82f6); text-decoration: underline; }
+.segmentMarkdown table { border-collapse: collapse; margin: 0 0 var(--space-2); }
+.segmentMarkdown th,
+.segmentMarkdown td {
+  border: 1px solid color-mix(in srgb, var(--fg) 15%, transparent);
+  padding: var(--space-1) var(--space-2);
+  text-align: left;
+}
+.segmentMarkdown img { max-width: 100%; height: auto; }
 
 /* Raw view tool blocks */
 .modelBadge {

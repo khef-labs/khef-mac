@@ -34,7 +34,7 @@ Answering from the compaction summary is the exact failure this skill exists to 
    - one line naming the last item under "Current State / Handoff" or "Next Steps", so the user can see you read the right snapshot
 
    Do not print the snapshot content. Do not recap it, summarize it, or list its sections. If the user wants detail, they will ask.
-4. If the tool returns "No summary available for this session", say exactly that and stop. Do not substitute a summary of your own. The user can generate one from the session Summaries page or the `/summarize-session` skill.
+4. If the tool returns "No summary available for this session", say exactly that and stop. Do not substitute a summary of your own. The user can generate one from the session Summaries page.
 
 ## Self-check before sending
 

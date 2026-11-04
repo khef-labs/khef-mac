@@ -108,6 +108,7 @@ export function useContentSearch({
       : ''
 
     const findMarkedMatch = (anchor?: HTMLElement): HTMLElement | null => {
+      if (hit?.source === 'semantic') return null
       const marks = Array.from(root.querySelectorAll<HTMLElement>('[data-memory-search-match="true"]'))
       if (marks.length === 0) return null
 
@@ -136,11 +137,35 @@ export function useContentSearch({
       ) ?? candidates[0] ?? null
     }
 
+    const findSemanticPassage = (anchor?: HTMLElement): HTMLElement | null => {
+      if (hit?.source !== 'semantic' || !hit.anchor_text) return null
+      const normalized = (value: string) => value.replace(/\s+/g, ' ').trim().toLowerCase()
+      const words = normalized(hit.anchor_text).split(' ').filter(Boolean)
+      if (words.length < 3) return null
+      const phrase = words.slice(0, 6).join(' ')
+      const candidates = Array.from(container.querySelectorAll<HTMLElement>('p, li, blockquote, td, pre'))
+        .filter((element) => normalized(element.textContent || '').includes(phrase))
+      if (!anchor || candidates.length < 2) return candidates[0] ?? null
+      const anchorTop = anchor.getBoundingClientRect().top
+      return candidates.sort((a, b) =>
+        Math.abs(a.getBoundingClientRect().top - anchorTop)
+        - Math.abs(b.getBoundingClientRect().top - anchorTop))[0] ?? null
+    }
+
     const scrollToElement = (el: HTMLElement, id?: string) => {
       tocClickActiveUntilRef.current = Date.now() + 1000
       const markedMatch = findMarkedMatch(el)
-      const scrollTarget = markedMatch ?? el
-      scrollTarget.scrollIntoView({ block: markedMatch ? 'center' : 'start', behavior: 'smooth' })
+      const semanticPassage = findSemanticPassage(el)
+      const scrollTarget = markedMatch ?? semanticPassage ?? el
+      if (container.contains(scrollTarget) && container.scrollHeight > container.clientHeight) {
+        const targetTop = scrollTarget.getBoundingClientRect().top
+          - container.getBoundingClientRect().top
+          + container.scrollTop
+          - 24
+        container.scrollTo({ top: targetTop, behavior: 'smooth' })
+      } else {
+        scrollTarget.scrollIntoView({ block: markedMatch ? 'center' : 'start', behavior: 'smooth' })
+      }
       if (markedMatch) markedMatch.dataset.memorySearchActive = 'true'
       const activeId = id || el.id
       if (activeId) setActiveHeadingId(activeId)
@@ -221,8 +246,7 @@ export function useContentSearch({
 
     const markedMatch = findMarkedMatch()
     if (markedMatch) {
-      markedMatch.scrollIntoView({ block: 'center', behavior: 'smooth' })
-      markedMatch.dataset.memorySearchActive = 'true'
+      scrollToElement(markedMatch)
       return
     }
 

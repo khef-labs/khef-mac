@@ -171,10 +171,12 @@ async function generateNickname(): Promise<string> {
 
 const SCAN_INTERVAL_MS = 10_000;
 const FUSER_INTERVAL_MS = 60_000; // fuser is expensive (48+ subprocess spawns); run less often
+const FUSER_CONCURRENCY = 4;
 const MTIME_THRESHOLD_MS = 2 * 60 * 1000; // 2 minutes
 
 let scannerInterval: ReturnType<typeof setInterval> | null = null;
 let lastFuserScanMs = 0;
+let scanCycleInFlight = false;
 
 export interface ActiveSession {
   session_id: string;
@@ -251,14 +253,17 @@ function fuserCheck(dirPath: string): Promise<number | null> {
  * Scan all task directories for open handles.
  * Returns a map of task UUID → PID.
  */
-async function scanTaskDirs(): Promise<Map<string, number>> {
-  if (!fs.existsSync(TASKS_DIR)) return new Map();
+export async function scanTaskDirs(
+  tasksDir = TASKS_DIR,
+  check: (dirPath: string) => Promise<number | null> = fuserCheck
+): Promise<Map<string, number>> {
+  if (!fs.existsSync(tasksDir)) return new Map();
 
   let entries: { uuid: string; dirPath: string }[];
   try {
-    entries = fs.readdirSync(TASKS_DIR, { withFileTypes: true })
+    entries = fs.readdirSync(tasksDir, { withFileTypes: true })
       .filter(e => e.isDirectory())
-      .map(e => ({ uuid: e.name, dirPath: path.join(TASKS_DIR, e.name, '/') }));
+      .map(e => ({ uuid: e.name, dirPath: path.join(tasksDir, e.name, '/') }));
   } catch {
     return new Map();
   }
@@ -266,10 +271,15 @@ async function scanTaskDirs(): Promise<Map<string, number>> {
   if (entries.length === 0) return new Map();
 
   const results = new Map<string, number>();
-  await Promise.all(entries.map(async ({ uuid, dirPath }) => {
-    const pid = await fuserCheck(dirPath);
-    if (pid) results.set(uuid, pid);
-  }));
+  let cursor = 0;
+  async function worker() {
+    while (cursor < entries.length) {
+      const { uuid, dirPath } = entries[cursor++];
+      const pid = await check(dirPath);
+      if (pid) results.set(uuid, pid);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(FUSER_CONCURRENCY, entries.length) }, () => worker()));
 
   return results;
 }
@@ -1383,13 +1393,19 @@ export async function deactivateSession(sessionId: string): Promise<boolean> {
 /**
  * Run a single scan cycle: detect active sessions and refresh the cache.
  */
-async function runScanCycle(): Promise<void> {
+export async function runScanCycle(work: () => Promise<void> = async () => {
+  const scanned = await scanActiveSessions();
+  await refreshActiveSessionsCache(scanned);
+  log.debug({ count: scanned.length }, 'Background scan complete');
+}): Promise<void> {
+  if (scanCycleInFlight) return;
+  scanCycleInFlight = true;
   try {
-    const scanned = await scanActiveSessions();
-    await refreshActiveSessionsCache(scanned);
-    log.debug({ count: scanned.length }, 'Background scan complete');
+    await work();
   } catch (err) {
     log.warn({ err }, 'Background scan failed');
+  } finally {
+    scanCycleInFlight = false;
   }
 }
 
