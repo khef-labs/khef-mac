@@ -2,6 +2,8 @@ import { Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { KhefClient } from "../clients/khef-client.js";
 import type { DbClient } from "../clients/db-client.js";
 import type { ToolResult } from "../types.js";
+import { formatCollectionList } from '../formatters/collections.js';
+import { formatUnifiedResults } from './unified-search.js';
 
 export const tools: Tool[] = [
   {
@@ -51,7 +53,12 @@ export const tools: Tool[] = [
         },
         project: {
           type: "string",
-          description: "Project handle to associate with (optional)",
+          description: "One project handle to associate with (legacy; use projects for multiple)",
+        },
+        projects: {
+          type: "array",
+          items: { type: "string" },
+          description: "Project handles or UUIDs to associate with the team (optional)",
         },
       },
       required: ["name"],
@@ -59,7 +66,7 @@ export const tools: Tool[] = [
   },
   {
     name: "update_session_team",
-    description: "Update a session team's name or description.",
+    description: "Update a team’s details or designate a current member as lead. Pass null to clear the lead.",
     inputSchema: {
       type: "object",
       properties: {
@@ -74,6 +81,12 @@ export const tools: Tool[] = [
         description: {
           type: "string",
           description: "New description (optional)",
+        },
+        lead_session_id: { type: ["string", "null"], description: "Physical session ID of an existing team member, or null for no lead." },
+        projects: {
+          type: "array",
+          items: { type: "string" },
+          description: "Replace associated projects with these handles or UUIDs; use [] to clear (optional)",
         },
       },
       required: ["team_id"],
@@ -163,8 +176,11 @@ function formatTeamList(data: any): string {
 
   const lines = ["# Session Teams", ""];
   for (const t of teams) {
-    lines.push(`## ${t.name}${t.project_handle ? ` (${t.project_handle})` : ""}`);
+    const projectHandles = (t.projects || []).map((p: { handle: string }) => p.handle);
+    lines.push(`## ${t.name}`);
     lines.push(`ID: ${t.id}`);
+    lines.push(`Lead: ${t.lead_session_id ?? "None"}`);
+    if (projectHandles.length) lines.push(`Projects: ${projectHandles.join(", ")}`);
     if (t.description) lines.push(t.description);
     lines.push(`Members: ${t.member_count || 0} | Created: ${t.created_at?.slice(0, 10) || "?"}`);
     lines.push("");
@@ -180,8 +196,10 @@ function formatTeamDetail(data: any): string {
   const lines = [
     `# ${team.name}`,
     `ID: ${team.id}`,
+    `Lead: ${team.lead_session_id ?? "None"}`,
   ];
-  if (team.project_handle) lines.push(`Project: ${team.project_handle}`);
+  const projectHandles = (team.projects || []).map((p: { handle: string }) => p.handle);
+  if (projectHandles.length) lines.push(`Projects: ${projectHandles.join(", ")}`);
   if (team.description) lines.push(team.description);
   lines.push("");
 
@@ -195,11 +213,26 @@ function formatTeamDetail(data: any): string {
       const nick = m.nickname || m.session_id.slice(0, 8);
       const msgs = m.message_count ? ` | ${m.message_count} msgs` : "";
       const ctx = m.context_window_tokens ? ` | ${Math.round(m.context_window_tokens / 1000)}k ctx` : "";
-      lines.push(`- ${status} **${nick}** (${m.session_id.slice(0, 8)}) — ${m.status || "unknown"}${msgs}${ctx}`);
+      lines.push(`- ${status} **${nick}** (${m.session_id.slice(0, 8)}) — ${m.status || "unknown"}${msgs}${ctx}${m.session_id === team.lead_session_id ? ' | Team lead' : ''}`);
     }
   }
+  lines.push('\n## Team Space', `http://localhost:5174/teams/${team.id}?view=space`,
+    formatCollectionList({ collections: data.collections ?? [], pagination: data.pagination }));
   return lines.join("\n");
 }
+
+tools.push(
+  { name: 'get_team_space', description: 'List team-owned and explicitly linked collections, including inherited child scope, with homes and Khef URLs.',
+    inputSchema: { type: 'object', properties: { team_id: { type: 'string' }, limit: { type: 'number' }, offset: { type: 'number' } }, required: ['team_id'] } },
+  { name: 'search_team_space', description: 'Search only the selected team’s visible owned/linked collections and memories. Strong relevance wins; six-decimal relevance ties prefer team ownership. Shared paths deduplicate; sharing frequency has no bonus.',
+    inputSchema: { type: 'object', properties: { team_id: { type: 'string' }, q: { type: 'string' },
+      mode: { type: 'string', enum: ['keyword','hybrid','semantic'] }, project: { type: 'string' },
+      project_ids: { type: 'array',items: { type: 'string' } },limit: { type: 'number' },offset: { type: 'number' } }, required: ['team_id','q'] } },
+  ...['link','unlink'].map(action => ({ name: `${action}_team_collection`,
+    description: action==='link' ? 'Link an existing project or other-team collection to a team. This does not change its home or its memories.'
+      : 'Remove a direct team association. The collection and memories remain in their original home. Owning teams cannot unlink.',
+    inputSchema: { type: 'object' as const, properties: { team_id: { type: 'string' },collection_id: { type: 'string' } }, required: ['team_id','collection_id'] } })),
+);
 
 export async function handleTool(
   name: string,
@@ -208,6 +241,22 @@ export async function handleTool(
   _dbClient: DbClient
 ): Promise<ToolResult | null> {
   switch (name) {
+    case 'get_team_space': {
+      const result = await client.getTeamSpace(args.team_id as string,args.limit as number | undefined,args.offset as number | undefined);
+      return { content: [{ type: 'text',text: formatCollectionList(result) }] };
+    }
+    case 'search_team_space': {
+      const result = await client.unifiedSearch({ q: args.q as string,teamId: args.team_id as string,
+        project: args.project as string | undefined,projectIds: args.project_ids as string[] | undefined,
+        mode: args.mode as string | undefined,backends: 'memories,collections',limit: args.limit as number | undefined,offset: args.offset as number | undefined });
+      return { content: [{ type: 'text',text: formatUnifiedResults(result as any) }] };
+    }
+    case 'link_team_collection':
+    case 'unlink_team_collection': {
+      if (name==='link_team_collection') await client.linkTeamCollection(args.team_id as string,args.collection_id as string);
+      else await client.unlinkTeamCollection(args.team_id as string,args.collection_id as string);
+      return { content: [{ type: 'text',text: name==='link_team_collection' ? 'Collection linked; its home is unchanged.' : 'Collection unlinked; the collection and memories remain in their home.' }] };
+    }
     case "list_session_teams": {
       const result = await client.listSessionTeams(args.project as string | undefined);
       return { content: [{ type: "text", text: formatTeamList(result) }] };
@@ -223,6 +272,7 @@ export async function handleTool(
         name: args.name as string,
         description: args.description as string | undefined,
         project: args.project as string | undefined,
+        projects: args.projects as string[] | undefined,
       });
       return {
         content: [{ type: "text", text: `Team created: **${result.team.name}** (${result.team.id})` }],
@@ -233,9 +283,11 @@ export async function handleTool(
       const result = await client.updateSessionTeam(args.team_id as string, {
         name: args.name as string | undefined,
         description: args.description as string | undefined,
+        lead_session_id: args.lead_session_id as string | null | undefined,
+        projects: args.projects as string[] | undefined,
       });
       return {
-        content: [{ type: "text", text: `Team updated: **${result.team.name}**` }],
+        content: [{ type: "text", text: `Team updated: **${result.team.name}** — Lead: ${result.team.lead_session_id ?? "None"}` }],
       };
     }
 

@@ -8,7 +8,7 @@ export const tools: Tool[] = [
   {
   name: "export_memory",
   description:
-    "Export a memory in a specified format. Returns markdown (with YAML frontmatter), Slack mrkdwn (plain text optimized for Slack), DOCX (base64-encoded binary), CSV (raw tabular data), or XLSX (base64-encoded Excel). Use csv/xlsx for csv-type memories.",
+    "Export a memory in a specified format. Returns markdown (with YAML frontmatter), Slack mrkdwn (plain text optimized for Slack), PDF or DOCX (base64-encoded binary), CSV (raw tabular data), or XLSX (base64-encoded Excel). Use csv/xlsx for csv-type memories.",
   inputSchema: {
     type: "object",
     properties: {
@@ -18,9 +18,9 @@ export const tools: Tool[] = [
       },
       format: {
         type: "string",
-        enum: ["markdown", "docx", "slack", "csv", "xlsx", "html"],
+        enum: ["markdown", "docx", "slack", "csv", "xlsx", "html", "pdf"],
         description:
-          "Export format: 'markdown' (with YAML frontmatter), 'slack' (Slack mrkdwn), 'docx' (base64-encoded Word document), 'csv' (raw CSV data), 'xlsx' (base64-encoded Excel spreadsheet), 'html' (raw HTML content from canvas-type memories)",
+          "Export format: 'markdown' (with YAML frontmatter), 'slack' (Slack mrkdwn), 'pdf' (base64-encoded PDF), 'docx' (base64-encoded Word document), 'csv' (raw CSV data), 'xlsx' (base64-encoded Excel spreadsheet), 'html' (raw HTML content from canvas-type memories)",
       },
     },
     required: ["memory_id", "format"],
@@ -120,9 +120,10 @@ export async function handleTool(
     case "export_memory": {
       const result = await client.exportMemory(
         args.memory_id as string,
-        args.format as "markdown" | "docx" | "slack" | "csv" | "xlsx" | "html"
+        args.format as "markdown" | "docx" | "slack" | "csv" | "xlsx" | "html" | "pdf"
       );
       const descriptions: Record<string, string> = {
+        pdf: "Base64-encoded PDF. Decode to save as a .pdf file.",
         docx: "Base64-encoded DOCX binary. Decode with Buffer.from(text, 'base64') to get the .docx file.",
         slack: "Slack mrkdwn formatted text, ready to paste into Slack.",
         csv: "Raw CSV data. Save directly as a .csv file.",

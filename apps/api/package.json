@@ -4,9 +4,10 @@
   "description": "Khef API server — project memory with PostgreSQL backend",
   "main": "dist/index.js",
   "scripts": {
+    "url-mentions:backfill": "tsx scripts/backfill-url-mentions.ts",
     "dev": "tsx watch src/index.ts",
     "dev:all": "bash scripts/dev-all.sh",
-    "build": "tsc",
+    "build": "tsc && cp src/services/local-apps-supervisor.py dist/services/local-apps-supervisor.py && mkdir -p dist/assets && cp ../ui/src/styles/tokens.css dist/assets/local-apps-tokens.css && cp ../ui/src/components/canvas/claude-doc.css dist/assets/claude-doc.css",
     "start": "node dist/index.js",
     "db:migrate": "node -r tsx/cjs db/migrate/scripts/migrate.ts && node -r tsx/cjs db/seed/seed.ts",
     "test:db:migrate": "node -r tsx/cjs -e \"require('dotenv-expand').expand(require('dotenv').config()); process.env.DATABASE_URL = process.env.TEST_DATABASE_URL; require('./db/migrate/scripts/migrate').default().catch(e => { console.error(e); process.exit(1); })\" && node -r tsx/cjs -e \"require('dotenv-expand').expand(require('dotenv').config()); process.env.DATABASE_URL = process.env.TEST_DATABASE_URL; require('./db/seed/seed').default().catch(e => { console.error(e); process.exit(1); })\"",
@@ -14,21 +15,25 @@
     "db:migrate:rollback": "node -r tsx/cjs db/migrate/scripts/rollback.ts",
     "db:migrate:delete": "node -r tsx/cjs db/migrate/scripts/delete-migration.ts",
     "db:migrate:status": "node -r tsx/cjs db/migrate/scripts/migration-status.ts",
+    "db:seed:kapi:diagnostics": "node -r tsx/cjs db/seed/seed-kapi-diagnostics.ts",
     "db:seed": "node -r tsx/cjs db/seed/seed.ts",
     "db:seed:kdag": "node -r tsx/cjs db/seed/seed-kdag.ts",
     "db:seed:sync": "bash scripts/seed-and-sync.sh",
     "codex:sync": "tsx scripts/sync-codex.ts",
+    "commands:sync": "tsx scripts/sync-commands.ts",
     "skills:sync": "tsx scripts/sync-skills.ts",
     "db:backup": "bash db/scripts/backup.sh",
     "db:backup:list": "bash db/scripts/list-backups.sh",
     "db:restore": "bash db/scripts/restore.sh",
     "build:deps": "npm --prefix ../../packages/kvec run build",
     "pretest": "npm run build:deps",
-    "test": "mkdir -p test-results && vitest; status=$?; node scripts/test-failures.cjs; failures_status=$?; if [ $status -ne 0 ]; then exit $status; fi; exit $failures_status",
+    "test": "mkdir -p test-results && rm -f test-results/results.json test-results/failures.txt test-results/mcp.log && vitest run; status=$?; npm --prefix mcp-server test > test-results/mcp.log 2>&1; mcp_status=$?; node scripts/test-failures.cjs test-results/results.json $mcp_status $status; failures_status=$?; if [ $status -ne 0 ]; then exit $status; fi; if [ $mcp_status -ne 0 ]; then exit $mcp_status; fi; exit $failures_status",
+    "test:watch": "vitest",
     "pretest:report": "npm run build:deps",
     "test:report": "vitest",
     "pretest:integration": "npm run build:deps",
     "test:integration": "vitest run tests/integration",
+    "test:local-apps": "npm run build && vitest run --config vitest.local-apps.config.ts && python3 tests/local-apps-supervisor.test.py",
     "pretest:migrations": "npm run build:deps",
     "test:migrations": "vitest run tests/migrations",
     "docs:preview": "npm run docs:bundle && python3 -m http.server 8080 & sleep 1 && open http://localhost:8080/docs/api/swagger.html",
@@ -50,10 +55,11 @@
     "discover:configs": "tsx scripts/discover-configs.ts",
     "mcp:build": "npm --prefix mcp-server run build",
     "kvec:embed": "tsx scripts/kvec-embed.ts",
-    "embed:server": "python3 src/services/vector/embed_server.py",
-    "embed:update-model": "python3 scripts/update-embed-model.py",
+    "embed:server": ".venv/bin/python3 src/services/vector/embed_server.py",
+    "embed:update-model": ".venv/bin/python3 scripts/update-embed-model.py",
     "list:tasks": "node ../../scripts/list-tasks.js",
-    "kill": "bash scripts/kill.sh"
+    "kill": "bash scripts/kill.sh",
+    "test:tabs": "vitest run --config vitest.tabs.config.mts"
   },
   "keywords": [
     "memory",
@@ -67,7 +73,7 @@
     "@fastify/multipart": "^9.4.0",
     "@fastify/rate-limit": "^10.3.0",
     "@fastify/websocket": "^11.2.0",
-    "archiver": "^7.0.1",
+    "archiver": "^8.0.0",
     "chokidar": "^5.0.0",
     "cron-parser": "^5.5.0",
     "diff": "^8.0.3",
@@ -80,6 +86,7 @@
     "isolated-vm": "^7.0.1",
     "js-yaml": "^4.1.1",
     "jsonwebtoken": "^9.0.3",
+    "marked": "^15.0.12",
     "node-pty": "^1.1.0",
     "papaparse": "^5.5.3",
     "pg": "^8.20.0",
@@ -91,16 +98,24 @@
     "turndown-plugin-gfm": "^1.0.2",
     "undici": "^7.25.0",
     "unique-names-generator": "^4.7.1",
-    "ws": "^8.22.0"
+    "ws": "^8.23.1"
   },
   "overrides": {
-    "minimatch": "^10.2.1",
+    "minimatch@^3": "^3.1.5",
+    "minimatch@^5": "^5.1.9",
+    "minimatch@>=7 <11.0.10": "^11.0.10",
     "yaml": "^2.7.0",
-    "uuid": "^11.1.1"
+    "uuid": "^11.1.1",
+    "exceljs": {
+      "unzipper": "^0.12.5",
+      "archiver-utils": {
+        "glob": "^14.0.6"
+      }
+    }
   },
   "devDependencies": {
     "@redocly/cli": "^2.25.3",
-    "@types/archiver": "^7.0.0",
+    "@types/archiver": "^8.0.0",
     "@types/diff": "^7.0.2",
     "@types/js-yaml": "^4.0.9",
     "@types/jsonwebtoken": "^9.0.10",

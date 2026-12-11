@@ -39,13 +39,13 @@ describe('Artifact Import API', () => {
     testProjectId = JSON.parse(projectRes.body).project.id;
   });
 
-  it('imports a static document as a reference memory with converted markdown', async () => {
+  it('imports a static document as a reference memory with converted markdown in explicit auto mode', async () => {
     const html = '<!DOCTYPE html><html><head><title>Status Report</title></head><body><h1>Q3 Status</h1><p>All green.</p></body></html>';
 
     const res = await app.inject({
       method: 'POST',
       url: '/api/artifacts/import',
-      payload: { html, project_id: testProjectId },
+      payload: { html, project_id: testProjectId, mode: 'auto' },
     });
 
     expect(res.statusCode).toBe(200);
@@ -98,6 +98,23 @@ describe('Artifact Import API', () => {
     expect(values['external-source-last-synced-at']).toBeTruthy();
   });
 
+  it('stores explicit Claude Doc identity and preserves its HTML fragment verbatim', async () => {
+    const html = '<h1>Internet Domains</h1>\n<p>Text &amp; entities.</p>\n';
+    const res = await app.inject({method:'POST',url:'/api/artifacts/import',payload:{html,project_id:testProjectId,source_type:'claude-doc'}});
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body);
+    expect(body.memory.type).toBe('widget');
+    expect((await client.query('SELECT content FROM memories WHERE id=$1',[body.memory.id])).rows[0].content).toBe(html);
+    const metadata = await client.query("SELECT mm.value FROM memory_metadata mm JOIN metadata m ON m.id=mm.metadata_id WHERE mm.memory_id=$1 AND m.field='external-source-type'",[body.memory.id]);
+    expect(metadata.rows[0].value).toBe('claude-doc');
+  });
+
+  it.each(['unknown',123,null])('rejects invalid source_type %s without creating a memory', async source_type => {
+    const res = await app.inject({method:'POST',url:'/api/artifacts/import',payload:{html:'<p>Text</p>',project_id:testProjectId,source_type}});
+    expect(res.statusCode).toBe(400);
+    expect((await client.query('SELECT id FROM memories WHERE project_id=$1',[testProjectId])).rows).toHaveLength(0);
+  });
+
   it('omits external-source-url metadata when source_url is not provided', async () => {
     const html = '<!DOCTYPE html><html><head><title>Doc</title></head><body><p>Text.</p></body></html>';
 
@@ -117,13 +134,13 @@ describe('Artifact Import API', () => {
     expect(metaRes.rows.length).toBe(0);
   });
 
-  it('respects an explicit mode override to force html regardless of classifier verdict, and returns the EFFECTIVE verdict (not the raw classifier verdict)', async () => {
+  it.each([undefined,'html'])('preserves HTML regardless of classifier verdict with mode %s and returns the effective verdict', async mode => {
     const html = '<!DOCTYPE html><html><head><title>Doc</title></head><body><p>Plain static text.</p></body></html>';
 
     const res = await app.inject({
       method: 'POST',
       url: '/api/artifacts/import',
-      payload: { html, project_id: testProjectId, mode: 'html' },
+      payload: { html, project_id: testProjectId, mode },
     });
 
     const body = JSON.parse(res.body);

@@ -6,10 +6,22 @@ import {
   buildClaudeCliArgs,
   buildMcpConfigJson,
   claudeStepOptionsFromConfig,
+  isRetrySafeClaudeInvocation,
   splitAllowedTools,
 } from '../../src/services/kdag-executor';
 
 const USER_TOOLS = ['mcp__khef__*', 'Read', 'Bash'];
+
+describe('restart retry safety', () => {
+  it('permits only minimal Claude invocations with no built-in or MCP tools', () => {
+    expect(isRetrySafeClaudeInvocation({ context: 'minimal' }, USER_TOOLS)).toBe(true);
+    expect(isRetrySafeClaudeInvocation({ context: 'minimal', tools: ['Read'] }, USER_TOOLS)).toBe(false);
+    expect(isRetrySafeClaudeInvocation({ context: 'minimal', mcpServers: ['khef'] }, USER_TOOLS)).toBe(false);
+    expect(isRetrySafeClaudeInvocation({ context: 'tools' }, USER_TOOLS)).toBe(false);
+    expect(isRetrySafeClaudeInvocation({ context: 'user' }, USER_TOOLS)).toBe(false);
+    expect(isRetrySafeClaudeInvocation({}, USER_TOOLS)).toBe(false);
+  });
+});
 
 function valueAfter(argv: string[], flag: string): string | undefined {
   const i = argv.indexOf(flag);

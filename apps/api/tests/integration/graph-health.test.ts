@@ -188,14 +188,14 @@ describe('Graph Health Endpoint', () => {
     const memB = await app.inject({
       method: 'POST',
       url: `/api/projects/${projectId}/memories`,
-      payload: { handle: 'b', title: 'B', content: 'B', type: 'pattern' },
+      payload: { handle: 'b', title: 'B', content: 'B', type: 'pattern', parent_type: 'knowledge' },
     });
     const bId = JSON.parse(memB.payload).memory.id as string;
 
     const memC = await app.inject({
       method: 'POST',
       url: `/api/projects/${projectId}/memories`,
-      payload: { handle: 'c', title: 'C', content: 'C', type: 'context' },
+      payload: { handle: 'c', title: 'C', content: 'C', type: 'context', parent_type: 'knowledge' },
     });
     const cId = JSON.parse(memC.payload).memory.id as string;
 

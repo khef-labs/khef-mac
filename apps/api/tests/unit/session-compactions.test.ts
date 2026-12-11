@@ -1,7 +1,28 @@
 import { describe, it, expect } from 'vitest';
 import { detectCompactions, chunkMessages } from '../../src/services/session-sync';
+import { ARTIFACT_CONTINUATION } from '../fixtures/claude-artifact-continuation';
 
 describe('detectCompactions', () => {
+  it.each([ARTIFACT_CONTINUATION, ARTIFACT_CONTINUATION.replace(/\n/g, '\r\n')])('recognizes artifact-prefixed continuation markers and preserves their timestamp', content => {
+    const timestamp = new Date('2026-11-18T14:00:00Z');
+    const chunks = chunkMessages([
+      {role:'user',content:'Earlier work'},
+      {role:'user',content,timestamp},
+      {role:'assistant',content:'Resuming'},
+    ]);
+    expect(chunks).toHaveLength(2);
+    expect(detectCompactions(chunks)).toEqual([
+      {chunkIndex:1,kind:'continuation',content:`User: ${content}`,eventAt:timestamp},
+    ]);
+  });
+
+  it.each([
+    `Here is a quoted prompt:\n${ARTIFACT_CONTINUATION}`,
+    `\`\`\`\n${ARTIFACT_CONTINUATION}\n\`\`\``,
+    '<artifact-content-authored-by-others/>\nAn unrelated notice\n\nThis session is being continued',
+  ])('ignores quoted prompts and unrelated artifact notices', content => {
+    expect(detectCompactions(chunkMessages([{role:'user',content}]))).toEqual([]);
+  });
   it('detects a Claude /compact continuation chunk', () => {
     const result = detectCompactions([
       { chunkIndex: 0, content: 'User: This session is being continued from a previous conversation...', messageCount: 1 },

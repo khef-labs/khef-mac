@@ -6,7 +6,7 @@ is_system: false
 inputs:
   - type: targets
     required: false
-    description: 'JSON config with include/exclude selectors and optional quiet_hours: {"enabled":true,"start":"20:00","timezone":"America/Chicago"}. Checks run every minute; pings require 55 minutes since the last conversation activity or successful keepalive, an idle assistant, and clear input. Skipped pings are not queued. Each session activates after its own first real user prompt that day; start is the evening cutoff. An old end field is accepted but ignored. Selectors are all, session:<id>, name:<nickname>, project:<handle>, or assistant:<handle>.'
+    description: 'JSON config with include/exclude selectors and optional quiet_hours: {"enabled":true,"start":"20:00","timezone":"America/Chicago"}. Checks run every minute; pings require 55 minutes since the last conversation activity or successful keepalive, an idle assistant, and clear input. Skipped pings are not queued. Each session activates after its first real prompt or delivered Khef UI, Voice, or inter-session message that day; scheduled pings do not activate it. Start is the evening cutoff. An old end field is accepted but ignored. Selectors are all, session:<id>, name:<nickname>, project:<handle>, or assistant:<handle>.'
 steps:
   - key: ping
     name: Send ping to active sessions

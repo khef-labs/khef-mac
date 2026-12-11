@@ -1,3 +1,4 @@
+import { reconcileGoogleComments } from '../services/google-comments'
 /**
  * Google integration routes.
  * Provides access to Google Docs via gcloud CLI authentication.
@@ -12,7 +13,6 @@ import {
   checkGoogleStatus,
   fetchGoogleDoc,
   fetchDocComments,
-  findAnchorContext,
   parseGoogleDocId,
   parseGoogleDocTabId,
   localizeDocImages,
@@ -325,59 +325,7 @@ const googleRoutes: FastifyPluginAsync = async (fastify) => {
           }
         }
 
-        // Create anchored comments from Google Doc comments
-        for (const gComment of googleComments) {
-          // Find anchor context if the comment has quoted text
-          let anchorText: string | null = null
-          let anchorPrefix: string | null = null
-          let anchorSuffix: string | null = null
-
-          if (gComment.quotedText) {
-            const context = findAnchorContext(doc.content, gComment.quotedText)
-            if (context.found) {
-              anchorText = gComment.quotedText
-              anchorPrefix = context.anchorPrefix
-              anchorSuffix = context.anchorSuffix
-            }
-          }
-
-          // Format author with date (truncate to 50 chars for DB constraint)
-          const formatAuthor = (name: string, date?: string) => {
-            const formatted = date
-              ? `${name} (${new Date(date).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })})`
-              : name
-            return formatted.slice(0, 50)
-          }
-
-          const authorWithDate = formatAuthor(gComment.author, gComment.createdTime)
-
-          // Create the parent comment
-          const parentResult = await client.query(
-            `INSERT INTO comments (entity_type, entity_id, content, anchor_text, anchor_prefix, anchor_suffix, author, status)
-             VALUES ('memory', $1, $2, $3, $4, $5, $6, $7)
-             RETURNING id`,
-            [
-              memory.id,
-              gComment.content,
-              anchorText,
-              anchorPrefix,
-              anchorSuffix,
-              authorWithDate,
-              gComment.resolved ? 'resolved' : 'active',
-            ]
-          )
-
-          // Create threaded replies as child comments
-          const parentCommentId = parentResult.rows[0].id
-          for (const reply of gComment.replies) {
-            const replyAuthor = formatAuthor(reply.author, reply.createdTime)
-            await client.query(
-              `INSERT INTO comments (entity_type, entity_id, content, author, parent_comment_id)
-               VALUES ('memory', $1, $2, $3, $4)`,
-              [memory.id, reply.content, replyAuthor, parentCommentId]
-            )
-          }
-        }
+        await reconcileGoogleComments(client, memory.id, parsedId, doc.content, googleComments)
 
         await client.query('COMMIT')
         client.release()

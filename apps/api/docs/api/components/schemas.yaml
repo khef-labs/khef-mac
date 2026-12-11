@@ -186,6 +186,11 @@ ActiveSession:
       type: string
       format: date-time
       nullable: true
+    summary_updated_at:
+      type: string
+      format: date-time
+      nullable: true
+      description: When the current saved summary was last updated, if one exists.
     transcript:
       nullable: true
       type: object
@@ -2284,6 +2289,9 @@ Comment:
       format: uuid
       nullable: true
       description: Parent comment ID for replies (null for top-level comments). Only 1 level of nesting allowed.
+    anchor_valid:
+      type: boolean
+      description: False when a source quote cannot be located uniquely; suppress highlighting
     anchor_text:
       type: string
       nullable: true
@@ -2774,6 +2782,14 @@ SyncedSession:
   type: object
   description: A session transcript synced to PostgreSQL
   properties:
+    current_model:
+      type: string
+      nullable: true
+      description: Latest model explicitly recorded in the transcript; independent of the historical primary model used for usage statistics.
+    reasoning_effort:
+      type: string
+      nullable: true
+      description: Latest recorded reasoning effort associated with current_model. Null means unknown, not a provider default.
     id:
       type: string
       description: |

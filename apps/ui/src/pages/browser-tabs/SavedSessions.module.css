@@ -1,0 +1,386 @@
+.root {
+  min-width: 0;
+}
+.root button,
+.root input,
+.root select,
+.root textarea {
+  font: inherit;
+}
+.root button,
+.root select {
+  min-height: 34px;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--fg);
+}
+.root button {
+  cursor: pointer;
+}
+.root button:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+.root input,
+.root textarea {
+  color: var(--fg);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 10px;
+  min-width: 0;
+}
+.root h2,
+.root h3,
+.root p {
+  margin: 0;
+}
+.root small,
+.heading p,
+.detailHeading > span {
+  color: var(--muted);
+}
+.heading {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 24px;
+}
+.heading p {
+  margin-top: 8px;
+}
+.layout {
+  display: grid;
+  grid-template-columns: 290px minmax(0, 1fr);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--surface);
+}
+.sidebar {
+  padding: 16px;
+  border-right: 1px solid var(--border);
+  background: var(--bg);
+}
+.sidebar label {
+  display: grid;
+  gap: 6px;
+}
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin: 14px 0 20px;
+}
+.filters button {
+  border-radius: 20px;
+  font-size: 12px;
+}
+.sidebar h3 {
+  font-size: 12px;
+  color: var(--muted);
+  margin: 16px 0 8px;
+}
+.sessionChoice {
+  display: grid;
+  gap: 6px;
+  text-align: left;
+  width: 100%;
+  margin: 4px 0;
+  overflow-wrap: anywhere;
+}
+.sessionChoice[aria-pressed='true'],
+.filters button[aria-pressed='true'] {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--surface));
+}
+.detail {
+  min-width: 0;
+  padding: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.detailHeading {
+  display: grid;
+  gap: 14px;
+}
+.detailHeading label {
+  display: grid;
+  gap: 6px;
+}
+.detailHeading > label > input {
+  font-size: 21px;
+  font-weight: 600;
+  width: 100%;
+  box-sizing: border-box;
+}
+.notes textarea {
+  resize: vertical;
+  min-height: 44px;
+}
+.actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.labels {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.labels > span {
+  border-radius: 20px;
+  padding: 2px 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+.labels > span button {
+  min-height: 24px;
+  border: none;
+  background: none;
+  padding: 0 4px;
+}
+.labels form {
+  display: flex;
+  gap: 6px;
+}
+.labels input {
+  width: 110px;
+}
+.window {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.window > header {
+  padding: 12px;
+  background: var(--bg);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 10px;
+}
+.window h3 {
+  font-size: 14px;
+}
+.window h3 small {
+  margin-left: 10px;
+  font-weight: 400;
+}
+.window ol {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.tab {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px;
+  border-top: 1px solid var(--border);
+}
+.tabText {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 4px;
+}
+.tabText a,
+.tabText small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tabText a {
+  color: var(--fg);
+  text-decoration: none;
+}
+.tabText a:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+.picker {
+  max-height: 45vh;
+  overflow: auto;
+  display: grid;
+  gap: 10px;
+  margin-top: 12px;
+}
+.picker label {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+}
+.picker span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.picker small {
+  display: block;
+}
+@media (max-width: 900px) {
+  .layout {
+    grid-template-columns: 230px minmax(0, 1fr);
+  }
+  .detail {
+    padding: 16px;
+  }
+  .tab {
+    flex-wrap: wrap;
+  }
+  .tabText {
+    flex-basis: 100%;
+  }
+}
+@media (max-width: 650px) {
+  .layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .sidebar {
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+    max-height: 300px;
+    overflow: auto;
+  }
+  .heading {
+    flex-wrap: wrap;
+  }
+  .detail {
+    padding: 12px;
+  }
+}
+
+.root .heading {
+  align-items: center;
+}
+.root .heading h1 {
+  margin: 0;
+  font-size: 28px;
+  line-height: 1.2;
+  letter-spacing: -0.025em;
+}
+.root .heading p {
+  margin: 4px 0 0;
+  font-size: 14px;
+}
+.root .heading button {
+  flex: none;
+}
+.root .sessionChoice {
+  display: grid;
+  justify-content: stretch;
+  align-items: start;
+  gap: 3px;
+  padding: 10px 12px;
+  font-size: 14px;
+}
+.root .sessionChoice small,
+.root .sessionChoice span {
+  font-size: 12px;
+}
+.root .sessionChoice span:empty {
+  display: none;
+}
+.root .sidebar label,
+.root .detailHeading label {
+  display: grid;
+}
+.root .sidebar input {
+  width: 100%;
+}
+.root .filters button {
+  padding: 5px 10px;
+}
+.root .detailHeading label {
+  color: var(--muted);
+  font-size: 12px;
+  gap: 4px;
+}
+.root .detailHeading > label > input {
+  font-size: 19px;
+  width: 100%;
+}
+.root .detailHeading {
+  gap: 10px;
+}
+.root .notes textarea {
+  width: 100%;
+  min-height: 38px;
+  height: 38px;
+}
+.root .actions button,
+.root .actions select,
+.root .labels button {
+  font-size: 13px;
+  padding: 5px 9px;
+}
+.root .actions select {
+  max-width: 135px;
+  padding-inline-end: 24px;
+}
+.root .tabText a {
+  color: var(--fg);
+  font-weight: 550;
+  font-size: 14px;
+}
+.windows {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr));
+  align-items: start;
+  gap: 16px;
+}
+.root .window h3 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 15px;
+}
+.root .window h3 small {
+  margin: 0;
+}
+.root .window > header {
+  align-items: center;
+}
+.grip {
+  color: var(--muted);
+  display: inline-flex;
+  cursor: grab;
+}
+.root [data-drop] {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.root .more {
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: 13px;
+}
+.root .tab {
+  gap: 6px;
+  padding: 8px 10px;
+}
+.root .tab .actions {
+  gap: 2px;
+}
+.root .tab .actions button {
+  padding: 2px 6px;
+  min-height: 28px;
+}
+.root .tabText {
+  min-width: min(100%, 110px);
+}
+@media (max-width: 900px) {
+  .root .tabText {
+    flex-basis: auto;
+  }
+  .root .tab {
+    flex-wrap: wrap;
+  }
+}

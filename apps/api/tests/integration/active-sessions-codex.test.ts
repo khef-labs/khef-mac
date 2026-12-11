@@ -86,7 +86,7 @@ describe('Codex session registration', () => {
   });
 
   it('registers a Codex session under the codex-cli assistant using the real session UUID', async () => {
-    const sessionId = '019de64b-39f2-7e21-a056-33aa5c87c322';
+    const sessionId = '00000000-0000-7000-8000-c50780fce854';
     const filePath = writeCodexJsonl({ id: sessionId, cwd: projectPath });
 
     // Use a live PID — heartbeats now reject dead PIDs, so a fake one would be dropped.

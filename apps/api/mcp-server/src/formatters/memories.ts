@@ -58,7 +58,7 @@ export function formatSearchResults(data: any, query?: string): string {
   // corpus has nothing rather than that retrieval was impaired.
   const meta = data.search_meta;
   if (meta?.degraded) {
-    lines.push(`> Semantic retrieval unavailable (${meta.reason}) — keyword results only.`);
+      lines.push(`> ${meta.requested_mode ?? 'hybrid'} → ${meta.executed_mode ?? 'keyword'}: Semantic retrieval unavailable (${meta.reason}; stage: ${meta.failure_stage ?? 'unknown'}) — keyword results only.`);
   } else if (meta?.exact_identifier_short_circuit) {
     lines.push('> Exact identifier match — keyword results only.');
   }

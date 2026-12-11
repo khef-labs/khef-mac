@@ -1,0 +1,117 @@
+ThreadPage:
+  type: object
+  required: [comments, next_cursor]
+  properties:
+    comments:
+      type: array
+      items:
+        $ref: ../components/schemas.yaml#/Comment
+    next_cursor:
+      type: string
+      format: uuid
+      nullable: true
+    total_count:
+      type: integer
+      description: Total parent threads; omitted on reply-only pages
+    open_count:
+      type: integer
+      description: Total active parent threads
+    resolved_threads:
+      type: integer
+    resolved_comments:
+      type: integer
+      description: Resolved rows; bulk deletion also cascades to their replies
+    replies:
+      type: object
+      additionalProperties:
+        type: object
+        properties:
+          total_count:
+            type: integer
+          next_cursor:
+            type: string
+            format: uuid
+            nullable: true
+
+PlansById:
+  get:
+    operationId: getLegacyPlanById
+    tags: [plans]
+    summary: Get a legacy plan by UUID
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: comments
+        in: query
+        schema: { type: boolean, default: true }
+        description: Set false to omit the full comment array and use comment pages
+    responses:
+      '200':
+        description: Plan and comments; comments is empty when comments=false
+      '404':
+        description: Plan not found
+
+PlansByIdComments:
+  get:
+    operationId: listLegacyPlanComments
+    tags: [comments]
+    summary: List legacy plan comment rows or parent threads
+    description: |
+      Default mode uses limit (20 by default, maximum 100), offset, order and
+      optional row-status filtering. view=threads opts into bounded parent and
+      reply pages ordered by UUID, returning all statuses. Thread buckets follow
+      parent status; active replies to resolved parents remain in that thread.
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: view
+        in: query
+        schema: { type: string, enum: [threads] }
+      - name: after
+        in: query
+        schema: { type: string, format: uuid }
+      - name: parent_id
+        in: query
+        description: Page this parent's replies
+        schema: { type: string, format: uuid }
+      - name: target_id
+        in: query
+        description: Retrieve this comment's thread directly
+        schema: { type: string, format: uuid }
+      - name: limit
+        in: query
+        schema: { type: integer, default: 20, maximum: 100 }
+      - name: offset
+        in: query
+        schema: { type: integer, default: 0 }
+      - name: order
+        in: query
+        schema: { type: string, enum: [asc, desc], default: asc }
+      - name: status
+        in: query
+        schema: { type: string, enum: [active, orphaned, resolved] }
+    responses:
+      '200':
+        description: Legacy rows with pagination, or a thread page when view=threads
+        content:
+          application/json:
+            schema:
+              anyOf:
+                - $ref: '#/ThreadPage'
+                - type: object
+                  required: [comments, pagination]
+                  properties:
+                    comments:
+                      type: array
+                      items:
+                        $ref: ../components/schemas.yaml#/Comment
+                    pagination:
+                      $ref: ../components/schemas.yaml#/PaginationMetadata
+      '400':
+        description: Invalid comment cursor
+      '404':
+        description: Plan not found

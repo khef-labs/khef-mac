@@ -31,6 +31,20 @@ describe('iTerm ghost suggestion recognition', () => {
     };
     expect(hasOnlyGhostSuggestion(codex)).toBe(true);
   });
+  it('accepts the NUL spacer iTerm reports before a Codex ghost suggestion', () => {
+    const codex = screen('Ask Codex to do anything');
+    codex.contents[1] = {
+      text: '›\0Ask Codex to do anything',
+      codePointsPerCell: [{ numCodePoints: 1, repeats: 26 }],
+      style: [{ repeats: 2 }, { faint: true, repeats: 24 }],
+    };
+    expect(ghostSuggestionBlocker(codex)).toBeNull();
+    codex.contents[1].style = [{ repeats: 3 }, { faint: true, repeats: 23 }];
+    expect(hasOnlyGhostSuggestion(codex)).toBe(false);
+    codex.contents[1].style = [{ repeats: 2 }, { faint: true, repeats: 24 }];
+    codex.cursor.x = 3;
+    expect(hasOnlyGhostSuggestion(codex)).toBe(false);
+  });
   it('accepts italic ghost suggestions', () => {
     expect(hasOnlyGhostSuggestion(screen('another suggestion', { italic: true }))).toBe(true);
   });
@@ -62,6 +76,19 @@ describe('iTerm ghost suggestion recognition', () => {
     expect(hasOnlyGhostSuggestion(wrapped)).toBe(false);
     wrapped.contents[2].style = [{ repeats: 12, faint: true }];
     expect(hasOnlyGhostSuggestion(wrapped)).toBe(true);
+  });
+  it('rejects an unmappable Unicode continuation after a styled suggestion', () => {
+    const wrapped = screen('suggestion');
+    wrapped.contents[1].continuation = 2;
+    wrapped.contents.splice(2, 0, { text: '真实草稿', style: [{ repeats: 4 }] });
+    expect(ghostSuggestionBlocker(wrapped)).toContain('matching character cells');
+    expect(hasOnlyGhostSuggestion(wrapped)).toBe(false);
+  });
+  it('rejects a missing continuation after a styled suggestion', () => {
+    const wrapped = screen('suggestion');
+    wrapped.contents[1].continuation = 2;
+    wrapped.contents.length = 2;
+    expect(hasOnlyGhostSuggestion(wrapped)).toBe(false);
   });
   it('maps Unicode combining characters and wide cells before checking styles', () => {
     const unicode = screen('ñ好');

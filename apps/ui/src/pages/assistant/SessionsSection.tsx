@@ -1,3 +1,4 @@
+import { SessionModelLabel } from '../../components/session/SessionModelLabel'
 import { useState, useEffect, useCallback, useMemo, useRef } from 'preact/hooks'
 import { Link, useLocation } from 'wouter-preact'
 import { Search, X, Trash2, AlignLeft, EyeOff } from 'lucide-preact'
@@ -18,6 +19,12 @@ import styles from './SessionsSection.module.css'
 // bounded: its body clamps to ~6 lines (115px measured) and a long description
 // adds ~96px, so ~270px is the worst case. Below this it opens upward instead.
 const PEEK_CLEARANCE_PX = 280
+
+function LedTeams({ teams }: { teams?: Array<{ id: string; name: string }> }) {
+  if (!teams?.length) return null
+  const label = `Leads: ${teams.map(team => team.name).join(' · ')}`
+  return <span class={styles.ledTeams} title={label}>{label}</span>
+}
 
 interface Props {
   handle: string
@@ -157,6 +164,9 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
     })
     setRecentSessions(previous => previous.map(session => session.id === action.session_id
       ? { ...session, has_summary: true, summary_updated_at: new Date().toISOString() }
+      : session))
+    setActiveSessions(previous => previous.map(session => session.id === action.session_id
+      ? { ...session, summary_updated_at: new Date().toISOString() }
       : session))
   })
 
@@ -597,16 +607,25 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
                         onContextMenu={(event: MouseEvent) => handleContextMenu(event, sessionId, session.nickname || undefined)}
                       >
                         <span class={styles.markerCell} />
+                        <span class={styles.recentIdentity}>
                         <span class={clsx(styles.recentNick, !session.nickname && styles.recentNickAnon)}>
                           <span class={styles.recentActiveDot} title="Active session" />
                           {session.nickname || session.id.slice(0, 8)}
                         </span>
-                        <span class={styles.recentProject}>
-                          {session.project?.name || session.project?.handle || ''}
+                            <LedTeams teams={session.led_teams} />
+                          <SessionModelLabel className={styles.recentModel} model={session.transcript?.current_model} effort={session.transcript?.reasoning_effort} />
                         </span>
-                        <SessionSummaryActionStatus action={summaryActions[sessionId]} hasSummary={!!recentSessions.find(row => row.id === sessionId)?.summary_updated_at} error={statusError} />
+                        <span class={styles.recentProject}>
+                          {session.project?.display_name || session.project?.name || session.project?.handle || ''}
+                        </span>
+                        <SessionSummaryActionStatus action={summaryActions[sessionId]} hasSummary={!!session.summary_updated_at || !!recentSessions.find(row => row.id === sessionId)?.summary_updated_at} error={statusError} />
                         <span class={clsx(styles.recentMsgs, styles.numCell)}>
                           {session.transcript?.message_count ?? ''}
+                          {session.transcript?.messages_since_compaction != null && (
+                            <small class={styles.sinceCompaction} title="Messages since the latest compaction">
+                              +{session.transcript.messages_since_compaction} since compact
+                            </small>
+                          )}
                         </span>
                         <span
                           class={clsx(
@@ -742,9 +761,13 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
                         </button>
                       )}
                     </span>
+                    <span class={styles.recentIdentity}>
                     <span class={clsx(styles.recentNick, !session.nickname && styles.recentNickAnon)}>
                       {isActive && <span class={styles.recentActiveDot} title="Active session" />}
                       {session.nickname || session.id.slice(0, 8)}
+                    </span>
+                        <LedTeams teams={session.led_teams} />
+                      <SessionModelLabel className={styles.recentModel} model={session.current_model} effort={session.reasoning_effort} />
                     </span>
                     <span class={styles.recentProject}>
                       {session.project?.display_name || session.project?.name || ''}
@@ -752,6 +775,11 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
                     <SessionSummaryActionStatus action={summaryActions[session.id]} hasSummary={!!session.summary_updated_at} hasDescription={!!session.summary} error={statusError} />
                     <span class={clsx(styles.recentMsgs, styles.numCell)}>
                       {session.message_count ?? ''}
+                      {session.messages_since_compaction != null && (
+                        <small class={styles.sinceCompaction} title="Messages since the latest compaction">
+                          +{session.messages_since_compaction} since compact
+                        </small>
+                      )}
                     </span>
                     <span
                       class={clsx(

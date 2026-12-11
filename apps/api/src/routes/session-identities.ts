@@ -1,3 +1,4 @@
+import { querySingle } from '../db/client';
 import { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
   ActivePreviousHolderError,
@@ -26,6 +27,27 @@ function sendIdentityError(reply: FastifyReply, err: unknown) {
 }
 
 export default async function sessionIdentityRoutes(fastify: FastifyInstance) {
+  fastify.get('/resolve/for-resume', async (
+    request: FastifyRequest<{ Querystring: { nickname: string; assistant: string } }>,
+    reply: FastifyReply
+  ) => {
+    const { nickname, assistant } = request.query;
+    if (!nickname?.trim() || !assistant) return reply.status(400).send({ error: 'nickname and assistant required' });
+    const holder = await querySingle<{ id: string }>(
+      `SELECT s.id
+         FROM sessions s
+         JOIN assistants a ON a.id = s.assistant_id
+         LEFT JOIN session_identities i ON i.normalized_name = LOWER($1)
+        WHERE a.handle = $2 AND
+              CASE WHEN i.id IS NULL THEN LOWER(s.nickname) = LOWER($1)
+                   ELSE s.id = i.current_session_id END
+        ORDER BY s.updated_at DESC NULLS LAST, s.id
+        LIMIT 1`,
+      [nickname.trim(), assistant]
+    );
+    return { session_id: holder?.id ?? null };
+  });
+
   fastify.get('/by-session/:sessionId', async (
     request: FastifyRequest<{ Params: { sessionId: string } }>,
     reply: FastifyReply

@@ -77,8 +77,7 @@ export interface KhefState {
   }
   // Database explorer
   dbx: {
-    scriptsHeight: number
-    savedQueriesHeight: number
+      sidebarTab: 'connections' | 'queries' | 'scripts'
     resultsHeight: number
     sidebarWidth: number
     openNodes: string[]
@@ -221,12 +220,7 @@ const DEFAULTS: KhefState = {
     sidebarCollapsed: false,
   },
   dbx: {
-    // Section heights must stay >= the SECTION_HEIGHT_MIN enforced in
-    // DbxPage.tsx (96px). Below that the section's filter + items get
-    // clipped because each panel uses overflow-y: auto. Stale localStorage
-    // values are migrated up via loadSectionHeight() on mount.
-    scriptsHeight: 140,
-    savedQueriesHeight: 140,
+      sidebarTab: 'connections',
     resultsHeight: 280,
     sidebarWidth: 260,
     openNodes: [],

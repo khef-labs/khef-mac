@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileHasHumanPromptToday, gatePingRecipients } from '../../scripts/kdag/ping-daily-activity';
 import { DEFAULT_PING_QUIET_HOURS } from '../../scripts/kdag/ping-active-session-targets';
+import { inspectConversationActivity } from '../../src/services/conversation-activity';
 
 const now = new Date('2026-10-19T15:00:00Z'); // 10 AM Chicago
 const line = (entry: object) => JSON.stringify(entry);
@@ -20,6 +21,27 @@ beforeAll(async () => { directory = await mkdtemp(join(tmpdir(), 'khef-ping-acti
 afterAll(async () => { if (directory) await rm(directory, { recursive: true, force: true }); });
 
 describe('daily ping activity', () => {
+    it('activates on delivered UI, Voice, and inter-session messages while ignoring scheduled pings', async () => {
+      const messages = [
+        ['ui', 'Message from khef-ui: Please review this memory… (use check_live_messages to read)'],
+        ['voice', 'Live message from roger: [khef-voice:00000000-0000-7000-8000-c2d5fb32af83] Check this'],
+        ['session', 'Live message from rafa (00000000-0000-7000-8000-32c4270bc735): Can you review this?'],
+      ] as const;
+      for (const [name, content] of messages) {
+        const delivered = name === 'session'
+          ? { type: 'user', timestamp: '2026-10-19T14:00:00Z', message: { content } }
+          : { type: 'response_item', timestamp: '2026-10-19T14:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: content }] } };
+        const filePath = await transcript(name, [
+          { type: 'response_item', timestamp: '2026-10-19T13:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Live message from kdag: ping' }] } },
+          delivered,
+        ]);
+        const activity = await inspectConversationActivity(filePath, now, 'America/Chicago');
+        expect(activity.hasPrompt, name).toBe(true);
+        expect(activity.lastActivityAt, name).toBe('2026-10-19T14:00:00.000Z');
+        const gated = await gatePingRecipients([{ id: name, status: 'active', file_path: filePath }], [name], now, DEFAULT_PING_QUIET_HOURS);
+        expect(gated.recipients, name).toEqual([name]);
+      }
+    });
     it('uses the recovered live transcript when the registered path is stale', async () => {
       const recovered = await transcript('recovered', [{ type: 'user', timestamp: '2026-10-19T14:00:00Z', message: { content: 'resumed session' } }]);
       const sessions = [{ id: 'resumed', status: 'active', file_path: join(directory, 'not-created.jsonl'), assistant: { handle: 'claude-code' } }];
@@ -29,10 +51,30 @@ describe('daily ping activity', () => {
       });
       expect(result.recipients).toEqual(['resumed']);
     });
+  it('activates a compacted Claude session on the summary-load command alone', async () => {
+    const timestamp = '2026-10-19T14:05:00Z';
+    const command = '<command-message>get-session-summary</command-message>\n'
+      + '<command-name>/get-session-summary</command-name>\n'
+      + '<command-args>Fetch the archived snapshot with get_session_summary.</command-args>';
+    const file = await transcript('summary-load', [
+      { type: 'system', subtype: 'compact_boundary', timestamp },
+      { type: 'user', isCompactSummary: true, timestamp, message: { content: 'Previous conversation' } },
+      { type: 'user', timestamp, message: { content: command } },
+    ]);
+    const sessions = [{ id: 'restored', status: 'active', file_path: file }];
+    const gate = (at: Date) => gatePingRecipients(sessions, ['restored'], at, DEFAULT_PING_QUIET_HOURS);
+    expect((await gate(new Date(now.getTime() - 1))).sessionResults[0].reason).toBe('recent_activity');
+    expect((await gate(now)).recipients).toEqual(['restored']);
+    expect((await gate(new Date('2026-10-20T15:00:00Z'))).awaitingFirstMessage).toEqual(['restored']);
+  });
+
   it('ignores Kdag nudges, tool results, and bootstrap messages', async () => {
     const filePath = await transcript('synthetic', [
       { type: 'response_item', timestamp: '2026-10-19T14:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '# AGENTS.md instructions for /repo' }] } },
       { type: 'response_item', timestamp: '2026-10-19T14:01:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Live message from kdag: ping' }] } },
+        { type: 'response_item', timestamp: '2026-10-19T14:01:30Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Message from kdag: scheduled notice… (use check_live_messages to read)' }] } },
+        { type: 'response_item', timestamp: '2026-10-19T14:01:45Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Live message from system:kdag-ping: ping' }] } },
+      { type: 'user', timestamp: '2026-10-19T14:02:00Z', message: { content: '<command-name>/compact</command-name>\n<command-args>/get-session-summary</command-args>' } },
       { type: 'user', timestamp: '2026-10-19T14:02:00Z', message: { content: [{ type: 'tool_result', content: 'done' }] } },
     ]);
     expect(await fileHasHumanPromptToday(filePath, now, 'America/Chicago')).toBe(false);

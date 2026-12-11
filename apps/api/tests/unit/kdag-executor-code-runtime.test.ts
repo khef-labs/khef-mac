@@ -40,7 +40,7 @@ describe('resolveCodeStepRuntime', () => {
 describe('runCode', () => {
   it('passes the owning job ID as metadata without changing stdin', async () => {
     const scriptPath = fileURLToPath(new URL('../fixtures/kdag-code-step-metadata.js', import.meta.url));
-    const jobId = '01a13ce6-eeee-7241-a27d-153d90a2c6d1';
+    const jobId = '00000000-0000-7000-8000-c81aa47954b8';
     const input = '{"content":"raw input"}';
 
     const result = await runCode({ scriptPath, input, jobId });

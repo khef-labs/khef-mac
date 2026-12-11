@@ -630,7 +630,7 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
 
     // Check if queued first — remove from queue and mark run as failed
     const dequeued = await querySingle<{ run_id: string }>(
-      "DELETE FROM kdag.job_queue WHERE job_id = $1 RETURNING run_id",
+      "DELETE FROM kdag.job_queue WHERE job_id = $1 AND claimed_at IS NULL RETURNING run_id",
       [id]
     );
     if (dequeued) {
@@ -640,6 +640,25 @@ export default async function promptJobRoutes(fastify: FastifyInstance) {
       );
       log.info({ jobId: id, runId: dequeued.run_id, wasQueued: true }, 'Queued job canceled by user');
       return { canceled: true, run_id: dequeued.run_id, was_queued: true };
+    }
+
+    // Claimed rows stay in the queue until their worker settles. Mark the
+    // request durably so a worker still in setup cannot spawn after cancel.
+    const claimed = await querySingle<{ run_id: string }>(
+      'UPDATE kdag.job_queue SET cancel_requested = true WHERE job_id = $1 AND claimed_at IS NOT NULL RETURNING run_id',
+      [id]
+    );
+    if (claimed) {
+      cancelJobProcess(id);
+      await query(
+        "UPDATE kdag.job_runs SET status = 'failed', error = 'Canceled by user', completed_at = NOW() WHERE id = $1 AND status IN ('queued', 'running', 'failed')",
+        [claimed.run_id]
+      );
+      await query(
+        "UPDATE kdag.job_steps SET status = 'canceled' WHERE job_run_id = $1 AND status IN ('pending', 'running')",
+        [claimed.run_id]
+      );
+      return { canceled: true, run_id: claimed.run_id, was_queued: false };
     }
 
     // Find the running run for this job

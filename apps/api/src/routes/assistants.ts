@@ -6,6 +6,7 @@ import { discoverAndImportGlobalConfigs, isAssistantInstalled } from '../service
 import { getMcpServers, addMcpServer, removeMcpServer, McpServer } from '../services/mcp-servers';
 import { getKhefMcpTools } from '../services/mcp-tools';
 import { expandTilde, resolveProjectPathById } from '../services/project-path';
+import { AssistantPromptSyncConflict, syncAssistantPromptCopies } from '../services/assistant-prompt-sync';
 import {
   getUserAgents,
   getProjectAgents,
@@ -554,8 +555,14 @@ const assistantRoutes: FastifyPluginAsync = async (fastify) => {
 
     try {
       const results = syncBuiltInCommands(handle);
-      return { results };
+      const database_results = await syncAssistantPromptCopies(handle, results.map(result => result.file_path));
+      return { results, database_results };
     } catch (err: any) {
+      if (err instanceof AssistantPromptSyncConflict) {
+        return reply.code(409).send({
+          error: err.message, code: 'PROMPT_SOURCE_CONFLICT', retry_command: 'npm run commands:sync',
+        });
+      }
       if (err.message?.includes('Unsupported assistant')) {
         return reply.code(400).send({ error: err.message });
       }

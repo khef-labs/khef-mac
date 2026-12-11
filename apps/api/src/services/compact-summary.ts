@@ -155,6 +155,7 @@ export class CompactSummaryService {
   private fail(running: Running, message: string): void {
     running.operation.phase = 'failed';
     running.operation.error = message;
+    running.operation.waiting_for_input = false;
     this.expire(running);
   }
 
@@ -169,7 +170,9 @@ export class CompactSummaryService {
     try {
       if (Date.now() > running.deadline) {
         throw new Error(running.operation.phase === 'compacting'
-          ? 'Compaction was not confirmed. Check the terminal; no summary-load request was sent.'
+          ? running.transcript.compactions > 0
+            ? 'Compaction completed, but the terminal did not become ready for summary loading. No summary-load request was sent.'
+            : 'Compaction was not confirmed. Check the terminal; no summary-load request was sent.'
           : 'Summary loading was not confirmed. Check the terminal before retrying.');
       }
       const session = await this.liveSession(running.operation.session_id);

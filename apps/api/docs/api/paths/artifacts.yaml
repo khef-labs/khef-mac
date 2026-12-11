@@ -6,9 +6,9 @@ ArtifactsImport:
     summary: Classify and import a Claude Artifact
     description: >-
       Classifies raw Claude Artifact HTML as document, interactive, or unknown via source analysis only (never
-      executes the artifact's JavaScript). Document verdicts are converted to Markdown via Turndown and stored as a
-      `reference` memory; interactive and unknown verdicts keep the HTML verbatim and are stored as a `canvas` /
-      `widget` memory. Primarily called from the `import-claude-artifact` kdag job's code step, not directly by
+        executes the artifact's JavaScript). Imports preserve HTML/CSS verbatim as a `canvas` / `widget` memory by
+        default. Explicit `auto` mode converts document verdicts to Markdown references while preserving interactive
+        and unknown content as HTML. Primarily called from the `import-claude-artifact` kdag job's code step, not directly by
       clients.
     requestBody:
       required: true
@@ -26,6 +26,14 @@ ArtifactsImport:
               source_url:
                 type: string
                 description: Original claude.ai artifact URL, stored as external-source-url metadata for provenance
+              source_type:
+                type: string
+                enum: [claude-artifact, claude-doc]
+                default: claude-artifact
+                description: >-
+                  Explicit source identity, stored as external-source-type metadata. Use claude-doc for
+                  Claude Docs connector HTML exports to enable Khef document styling in the canvas viewer.
+                  Styling is applied only for display; stored HTML remains unchanged. URLs are not used to infer this value.
               handle:
                 type: string
                 description: Explicit memory handle. Auto-generated from the title (or artifact `<title>`) when omitted
@@ -43,7 +51,7 @@ ArtifactsImport:
                   - auto
                   - markdown
                   - html
-                default: auto
+                default: html
                 description: >-
                   Override the classifier's verdict. `auto` uses the classifier result; `markdown` forces conversion
                   to a `reference` memory; `html` forces verbatim storage as a `canvas`/`widget` memory.

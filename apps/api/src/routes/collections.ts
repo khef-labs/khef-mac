@@ -4,6 +4,8 @@ import { resolveProject } from './projects';
 import { isValidHandle } from '../utils/slugify';
 import { generateExcerpt } from '../utils/excerpt';
 import { TagRef } from '../types';
+import { getHiddenProjectHandles } from '../utils/hidden-projects';
+import { collectionSummary, collectionTeamLinks, listCollectionHomes } from '../services/collection-space';
 
 type ViewMode = 'list' | 'board' | 'grid';
 const VALID_VIEW_MODES: ViewMode[] = ['list', 'board', 'grid'];
@@ -42,14 +44,33 @@ interface ReorderItem {
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-const collectionRoutes: FastifyPluginAsync = async (fastify) => {
+const collectionRoutes: FastifyPluginAsync<{ teamOwned?: boolean }> = async (fastify, options) => {
+  const homeColumn = options.teamOwned ? 'team_id' : 'project_id';
+  fastify.setErrorHandler((error, _request, reply) => {
+    const dbError = error as Error & { code?: string; constraint?: string };
+    if (dbError.code === '23505') return reply.code(409).send({ error: 'A collection with this handle already exists in this home' });
+    if (dbError.constraint === 'collection_parent_same_home_root' || dbError.constraint === 'collection_not_self_parent')
+      return reply.code(400).send({ error: 'Choose a root parent in the same collection home; collections with children cannot become children.' });
+    return reply.send(error);
+  });
+
+  const resolveHome = options.teamOwned
+    ? async (id: string) => (await query<{ id: string; name: string }>('SELECT id,name FROM session_teams WHERE id=$1', [id]))[0] ?? null
+    : resolveProject;
+  const homeInfo = (home: { id: string; name: string; display_name?: string | null }) => ({
+    kind: options.teamOwned ? 'team' : 'project',id: home.id,name: home.display_name || home.name,
+    url: options.teamOwned ? `/teams/${home.id}?view=space` : `/projects/${home.id}/collections`,
+  });
+  const collectionUrl = (homeId: string, id: string) => options.teamOwned ? `/collections/${id}` : `/projects/${homeId}/collections/${id}`;
+
+
 
   // List collections for a project
   fastify.get('/', async (request, reply) => {
     const { projectId } = request.params as { projectId: string };
     const { limit, offset, parent_id } = request.query as { limit?: string; offset?: string; parent_id?: string };
 
-    const project = await resolveProject(projectId);
+    const project = await resolveHome(projectId);
     if (!project) {
       return reply.code(404).send({ error: 'Project not found' });
     }
@@ -59,7 +80,7 @@ const collectionRoutes: FastifyPluginAsync = async (fastify) => {
 
     // Build parent_id filter: ?parent_id=<uuid> for children, ?parent_id=null for roots only
     let parentFilter = '';
-    const params: any[] = [project.id];
+    const params: any[] = [project.id, await getHiddenProjectHandles()];
     if (parent_id === 'null') {
       parentFilter = ' AND c.parent_id IS NULL';
     } else if (parent_id && UUID_RE.test(parent_id)) {
@@ -86,15 +107,15 @@ const collectionRoutes: FastifyPluginAsync = async (fastify) => {
       updated_at: string;
       total_count: string;
     }>(
-      `SELECT c.id, c.project_id, c.handle, c.name, c.description,
+      `SELECT c.id, c.project_id, c.team_id, c.handle, c.name, c.description,
               c.parent_id, c.view_mode, c.board_config,
               c.created_at, c.updated_at,
-              COUNT(cm.memory_id)::text AS memory_count,
+              COUNT(cm.memory_id) FILTER (WHERE EXISTS(SELECT 1 FROM memories count_memory JOIN projects count_project ON count_project.id=count_memory.project_id WHERE count_memory.id=cm.memory_id AND NOT(count_project.handle=ANY($2::text[]))))::text AS memory_count,
               (SELECT COUNT(*)::text FROM collections sub WHERE sub.parent_id = c.id) AS child_count,
               COUNT(*) OVER() AS total_count
        FROM collections c
        LEFT JOIN collection_memories cm ON c.id = cm.collection_id
-       WHERE c.project_id = $1${parentFilter}
+       WHERE c.${homeColumn} = $1${parentFilter}
        GROUP BY c.id
        ORDER BY c.updated_at DESC, c.id ASC
        LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
@@ -116,13 +137,13 @@ const collectionRoutes: FastifyPluginAsync = async (fastify) => {
         memory_count: string;
       }>(
         `SELECT c.parent_id, c.id, c.name, c.handle, c.view_mode,
-                COUNT(cm.memory_id)::text AS memory_count
+                COUNT(cm.memory_id) FILTER (WHERE EXISTS(SELECT 1 FROM memories count_memory JOIN projects count_project ON count_project.id=count_memory.project_id WHERE count_memory.id=cm.memory_id AND NOT(count_project.handle=ANY($2::text[]))))::text AS memory_count
          FROM collections c
          LEFT JOIN collection_memories cm ON c.id = cm.collection_id
          WHERE c.parent_id = ANY($1)
          GROUP BY c.id
          ORDER BY c.name ASC`,
-        [collectionIds]
+        [collectionIds, await getHiddenProjectHandles()]
       );
       for (const row of childRows) {
         if (!childrenMap.has(row.parent_id)) {
@@ -141,6 +162,7 @@ const collectionRoutes: FastifyPluginAsync = async (fastify) => {
     const collections = rows.map(({ total_count, memory_count, child_count, ...rest }) => ({
       ...rest,
       memory_count: parseInt(memory_count, 10),
+      home: homeInfo(project), url: collectionUrl(project.id,rest.id),
       child_count: parseInt(child_count, 10),
       children: childrenMap.get(rest.id) || [],
     }));
@@ -177,7 +199,7 @@ const collectionRoutes: FastifyPluginAsync = async (fastify) => {
       return reply.code(400).send({ error: 'parent_id must be a valid UUID' });
     }
 
-    const project = await resolveProject(projectId);
+    const project = await resolveHome(projectId);
     if (!project) {
       return reply.code(404).send({ error: 'Project not found' });
     }
@@ -185,7 +207,7 @@ const collectionRoutes: FastifyPluginAsync = async (fastify) => {
     // Validate parent exists and belongs to same project
     if (parent_id) {
       const parentCheck = await query(
-        'SELECT id, parent_id FROM collections WHERE id = $1 AND project_id = $2',
+        `SELECT id, parent_id FROM collections WHERE id = $1 AND ${homeColumn} = $2`,
         [parent_id, project.id]
       );
       if (parentCheck.length === 0) {
@@ -197,7 +219,7 @@ const collectionRoutes: FastifyPluginAsync = async (fastify) => {
     }
 
     const existing = await query(
-      'SELECT id FROM collections WHERE project_id = $1 AND handle = $2',
+      `SELECT id FROM collections WHERE ${homeColumn} = $1 AND handle = $2`,
       [project.id, handle]
     );
     if (existing.length > 0) {
@@ -216,13 +238,13 @@ const collectionRoutes: FastifyPluginAsync = async (fastify) => {
       created_at: string;
       updated_at: string;
     }>(
-      `INSERT INTO collections (project_id, handle, name, description, parent_id, view_mode, board_config)
+      `INSERT INTO collections (${homeColumn}, handle, name, description, parent_id, view_mode, board_config)
        VALUES ($1, $2, $3, $4, $5, $6, $7)
-       RETURNING id, project_id, handle, name, description, parent_id, view_mode, board_config, created_at, updated_at`,
+       RETURNING id, project_id, team_id, handle, name, description, parent_id, view_mode, board_config, created_at, updated_at`,
       [project.id, handle, name, description || null, parent_id || null, view_mode || 'list', JSON.stringify(board_config || {})]
     );
 
-    return reply.code(201).send({ collection: { ...rows[0], memory_count: 0 } });
+    return reply.code(201).send({ collection: { ...rows[0], memory_count: 0,home: homeInfo(project),url: collectionUrl(project.id,rows[0].id) } });
   });
 
   // Get collection with memories
@@ -233,7 +255,7 @@ const collectionRoutes: FastifyPluginAsync = async (fastify) => {
       return reply.code(400).send({ error: 'collectionId must be a UUID' });
     }
 
-    const project = await resolveProject(projectId);
+    const project = await resolveHome(projectId);
     if (!project) {
       return reply.code(404).send({ error: 'Project not found' });
     }
@@ -250,7 +272,7 @@ const collectionRoutes: FastifyPluginAsync = async (fastify) => {
       created_at: string;
       updated_at: string;
     }>(
-      'SELECT id, project_id, handle, name, description, parent_id, view_mode, board_config, created_at, updated_at FROM collections WHERE id = $1 AND project_id = $2',
+      `SELECT id, project_id, team_id, handle, name, description, parent_id, view_mode, board_config, created_at, updated_at FROM collections WHERE id = $1 AND ${homeColumn} = $2`,
       [collectionId, project.id]
     );
 
@@ -271,13 +293,13 @@ const collectionRoutes: FastifyPluginAsync = async (fastify) => {
           memory_count: string;
         }>(
           `SELECT c.id, c.handle, c.name, c.description, c.view_mode,
-                  COUNT(cm.memory_id)::text AS memory_count
+                  COUNT(cm.memory_id) FILTER (WHERE EXISTS(SELECT 1 FROM memories count_memory JOIN projects count_project ON count_project.id=count_memory.project_id WHERE count_memory.id=cm.memory_id AND NOT(count_project.handle=ANY($2::text[]))))::text AS memory_count
            FROM collections c
            LEFT JOIN collection_memories cm ON c.id = cm.collection_id
            WHERE c.parent_id = $1
            GROUP BY c.id
            ORDER BY c.name ASC`,
-          [collection.id]
+          [collection.id, await getHiddenProjectHandles()]
         )
       : [];
 
@@ -306,9 +328,9 @@ const collectionRoutes: FastifyPluginAsync = async (fastify) => {
        INNER JOIN memory_types mt ON m.memory_type_id = mt.id
        LEFT JOIN memory_types mt_parent ON mt.parent_id = mt_parent.id
        LEFT JOIN memory_type_statuses mts ON m.status_id = mts.id
-       WHERE cm.collection_id = $1
+       WHERE cm.collection_id = $1 AND NOT EXISTS(SELECT 1 FROM projects hp WHERE hp.id=m.project_id AND hp.handle=ANY($2::text[]))
        ORDER BY cm.position ASC, cm.added_at ASC`,
-      [collectionId]
+      [collectionId, await getHiddenProjectHandles()]
     );
 
     // Fetch tags for all memories in one query
@@ -374,6 +396,7 @@ const collectionRoutes: FastifyPluginAsync = async (fastify) => {
       const displayProject = meta?.['associated-project'] || foreignHandle || undefined;
       return {
         ...mem,
+        project_id,
         content_excerpt: generateExcerpt(content),
         tags: tagsMap.get(mem.id) || [],
         ...(meta && Object.keys(meta).length > 0 ? { metadata: meta } : {}),
@@ -385,6 +408,8 @@ const collectionRoutes: FastifyPluginAsync = async (fastify) => {
       collection: {
         ...collection,
         memory_count: memoryList.length,
+          home: (await listCollectionHomes({ id: collectionId })).collections[0]?.home,
+          teams: await collectionTeamLinks(collectionId),
         children: children.map(({ memory_count, ...c }) => ({
           ...c,
           memory_count: parseInt(memory_count, 10),
@@ -402,7 +427,7 @@ const collectionRoutes: FastifyPluginAsync = async (fastify) => {
       return reply.code(400).send({ error: 'collectionId must be a UUID' });
     }
 
-    const project = await resolveProject(projectId);
+    const project = await resolveHome(projectId);
     if (!project) {
       return reply.code(404).send({ error: 'Project not found' });
     }
@@ -416,7 +441,7 @@ const collectionRoutes: FastifyPluginAsync = async (fastify) => {
       view_mode: string;
       board_config: BoardConfig;
     }>(
-      'SELECT id, handle, name, description, parent_id, view_mode, board_config FROM collections WHERE id = $1 AND project_id = $2',
+      `SELECT id, handle, name, description, parent_id, view_mode, board_config FROM collections WHERE id = $1 AND ${homeColumn} = $2`,
       [collectionId, project.id]
     );
 
@@ -453,9 +478,9 @@ const collectionRoutes: FastifyPluginAsync = async (fastify) => {
        INNER JOIN memory_types mt ON m.memory_type_id = mt.id
        LEFT JOIN memory_types mt_parent ON mt.parent_id = mt_parent.id
        INNER JOIN memory_type_statuses mts ON m.status_id = mts.id
-       WHERE cm.collection_id = $1
+       WHERE cm.collection_id = $1 AND NOT EXISTS(SELECT 1 FROM projects hp WHERE hp.id=m.project_id AND hp.handle=ANY($2::text[]))
        ORDER BY mts.sort_order ASC, cm.position ASC`,
-      [collectionId]
+      [collectionId, await getHiddenProjectHandles()]
     );
 
     // Fetch tags for all memories
@@ -540,6 +565,7 @@ const collectionRoutes: FastifyPluginAsync = async (fastify) => {
       const displayProject = meta?.['associated-project'] || foreignHandle || undefined;
       columnMap.get(mem.status_value)!.memories.push({
         ...rest,
+        project_id,
         content_excerpt: generateExcerpt(content),
         tags: tagsMap.get(mem.id) || [],
         ...(meta && Object.keys(meta).length > 0 ? { metadata: meta } : {}),
@@ -620,7 +646,7 @@ const collectionRoutes: FastifyPluginAsync = async (fastify) => {
       return reply.code(400).send({ error: `Invalid view_mode. Must be one of: ${VALID_VIEW_MODES.join(', ')}` });
     }
 
-    const project = await resolveProject(projectId);
+    const project = await resolveHome(projectId);
     if (!project) {
       return reply.code(404).send({ error: 'Project not found' });
     }
@@ -673,13 +699,13 @@ const collectionRoutes: FastifyPluginAsync = async (fastify) => {
         created_at: string;
         updated_at: string;
       }>(
-        `UPDATE collections SET ${updateFields.join(', ')} WHERE id = $${paramIdx++} AND project_id = $${paramIdx}
-         RETURNING id, project_id, handle, name, description, parent_id, view_mode, board_config, created_at, updated_at`,
+        `UPDATE collections SET ${updateFields.join(', ')} WHERE id = $${paramIdx++} AND ${homeColumn} = $${paramIdx}
+         RETURNING id, project_id, team_id, handle, name, description, parent_id, view_mode, board_config, created_at, updated_at`,
         params
       );
     } catch (err: any) {
       // Catch trigger errors (P0001) for nesting constraint violations
-      if (err.code === 'P0001') {
+      if (err.code === 'P0001' || err.constraint === 'collection_parent_same_home_root') {
         return reply.code(400).send({ error: err.message });
       }
       throw err;
@@ -689,7 +715,7 @@ const collectionRoutes: FastifyPluginAsync = async (fastify) => {
       return reply.code(404).send({ error: 'Collection not found in this project' });
     }
 
-    return { collection: rows[0] };
+    return { collection: { ...rows[0],home: homeInfo(project),url: collectionUrl(project.id,rows[0].id) } };
   });
 
   // Delete collection
@@ -700,13 +726,13 @@ const collectionRoutes: FastifyPluginAsync = async (fastify) => {
       return reply.code(400).send({ error: 'collectionId must be a UUID' });
     }
 
-    const project = await resolveProject(projectId);
+    const project = await resolveHome(projectId);
     if (!project) {
       return reply.code(404).send({ error: 'Project not found' });
     }
 
     const result = await query(
-      'DELETE FROM collections WHERE id = $1 AND project_id = $2 RETURNING id',
+      `DELETE FROM collections WHERE id = $1 AND ${homeColumn} = $2 RETURNING id`,
       [collectionId, project.id]
     );
 
@@ -729,14 +755,14 @@ const collectionRoutes: FastifyPluginAsync = async (fastify) => {
       return reply.code(400).send({ error: 'memory_id must be a valid UUID' });
     }
 
-    const project = await resolveProject(projectId);
+    const project = await resolveHome(projectId);
     if (!project) {
       return reply.code(404).send({ error: 'Project not found' });
     }
 
     // Validate collection belongs to project
     const collectionCheck = await query(
-      'SELECT id FROM collections WHERE id = $1 AND project_id = $2',
+      `SELECT id FROM collections WHERE id = $1 AND ${homeColumn} = $2`,
       [collectionId, project.id]
     );
     if (collectionCheck.length === 0) {
@@ -792,14 +818,14 @@ const collectionRoutes: FastifyPluginAsync = async (fastify) => {
       return reply.code(400).send({ error: 'memoryId must be a UUID' });
     }
 
-    const project = await resolveProject(projectId);
+    const project = await resolveHome(projectId);
     if (!project) {
       return reply.code(404).send({ error: 'Project not found' });
     }
 
     // Validate collection belongs to project
     const collectionCheck = await query(
-      'SELECT id FROM collections WHERE id = $1 AND project_id = $2',
+      `SELECT id FROM collections WHERE id = $1 AND ${homeColumn} = $2`,
       [collectionId, project.id]
     );
     if (collectionCheck.length === 0) {
@@ -831,14 +857,14 @@ const collectionRoutes: FastifyPluginAsync = async (fastify) => {
       return reply.code(400).send({ error: 'items array is required with at least one entry' });
     }
 
-    const project = await resolveProject(projectId);
+    const project = await resolveHome(projectId);
     if (!project) {
       return reply.code(404).send({ error: 'Project not found' });
     }
 
     // Validate collection belongs to project
     const collectionCheck = await query(
-      'SELECT id FROM collections WHERE id = $1 AND project_id = $2',
+      `SELECT id FROM collections WHERE id = $1 AND ${homeColumn} = $2`,
       [collectionId, project.id]
     );
     if (collectionCheck.length === 0) {
@@ -883,71 +909,18 @@ const collectionRoutes: FastifyPluginAsync = async (fastify) => {
  * Registered under /api/collections
  */
 export const globalCollectionsRoute: FastifyPluginAsync = async (fastify) => {
-  fastify.get('/', async (_request, _reply) => {
-    const rows = await query<{
-      id: string;
-      handle: string;
-      name: string;
-      description: string | null;
-      project_id: string;
-      project_handle: string;
-      project_name: string;
-      memory_count: string;
-    }>(
-      `SELECT c.id, c.handle, c.name, c.description, c.project_id,
-              p.handle AS project_handle, p.name AS project_name,
-              COUNT(cm.memory_id)::text AS memory_count
-       FROM collections c
-       JOIN projects p ON c.project_id = p.id
-       LEFT JOIN collection_memories cm ON c.id = cm.collection_id
-       GROUP BY c.id, p.handle, p.name
-       ORDER BY p.name ASC, c.name ASC`
-    );
-
-    return {
-      collections: rows.map((r) => ({
-        ...r,
-        memory_count: parseInt(r.memory_count, 10),
-      })),
-    };
+  fastify.get<{ Querystring: { q?: string; project?: string; limit?: string; offset?: string; exclude_team?: string } }>('/', async (request, reply) => {
+    const { q, project, exclude_team } = request.query;
+    const limit = Number(request.query.limit ?? 100), offset = Number(request.query.offset ?? 0);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100 || !Number.isInteger(offset) || offset < 0 ||
+        (exclude_team && !UUID_RE.test(exclude_team))) return reply.code(400).send({ error: 'Invalid collection filters or pagination' });
+    return listCollectionHomes({ q, project, excludeTeam: exclude_team, limit, offset });
   });
-
-  // Global collection lookup by UUID (no project scope). Lets callers resolve a
-  // collection from an id alone without fetching the full list.
   fastify.get<{ Params: { id: string } }>('/:id', async (request, reply) => {
-    const { id } = request.params;
-
-    if (!UUID_RE.test(id)) {
-      return reply.code(400).send({ error: 'id must be a UUID' });
-    }
-
-    const rows = await query<{
-      id: string;
-      handle: string;
-      name: string;
-      description: string | null;
-      project_id: string;
-      project_handle: string;
-      project_name: string;
-      memory_count: string;
-    }>(
-      `SELECT c.id, c.handle, c.name, c.description, c.project_id,
-              p.handle AS project_handle, p.name AS project_name,
-              COUNT(cm.memory_id)::text AS memory_count
-       FROM collections c
-       JOIN projects p ON c.project_id = p.id
-       LEFT JOIN collection_memories cm ON c.id = cm.collection_id
-       WHERE c.id = $1
-       GROUP BY c.id, p.handle, p.name`,
-      [id]
-    );
-
-    if (rows.length === 0) {
-      return reply.code(404).send({ error: 'Collection not found' });
-    }
-
-    const r = rows[0];
-    return { collection: { ...r, memory_count: parseInt(r.memory_count, 10) } };
+    if (!UUID_RE.test(request.params.id)) return reply.code(400).send({ error: 'id must be a UUID' });
+    const result = await listCollectionHomes({ id: request.params.id, limit: 1 });
+    if (!result.collections[0]) return reply.code(404).send({ error: 'Collection not found' });
+    return { collection: { ...result.collections[0], teams: await collectionTeamLinks(request.params.id) } };
   });
 };
 
@@ -969,16 +942,18 @@ export const memoryCollectionsRoute: FastifyPluginAsync = async (fastify) => {
     }
 
     const rows = await query<{ id: string; handle: string; name: string; project_id: string; project_handle: string; project_name: string }>(
-      `SELECT c.id, c.handle, c.name, c.project_id, p.handle AS project_handle, p.name AS project_name
+      `SELECT c.id, c.handle, c.name, c.project_id,c.team_id,t.name AS team_name,p.handle AS project_handle,p.name AS project_name,p.display_name AS project_display_name
        FROM collections c
        JOIN collection_memories cm ON cm.collection_id = c.id
-       JOIN projects p ON c.project_id = p.id
-       WHERE cm.memory_id = $1
+       LEFT JOIN projects p ON c.project_id = p.id
+       LEFT JOIN session_teams t ON c.team_id=t.id
+       WHERE cm.memory_id = $1 AND EXISTS(SELECT 1 FROM memories m WHERE m.id=cm.memory_id AND m.project_id=$2)
+         AND (p.handle IS NULL OR NOT(p.handle=ANY($3::text[])))
        ORDER BY c.name ASC`,
-      [memoryId]
+      [memoryId,project.id,await getHiddenProjectHandles()]
     );
 
-    return { collections: rows };
+    return { collections: rows.map(collectionSummary) };
   });
 };
 

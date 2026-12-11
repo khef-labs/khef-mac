@@ -1,5 +1,6 @@
+import { selectionPosition } from './selectionPosition'
 import type { RefObject } from 'preact'
-import { useMemo } from 'preact/hooks'
+import { useLayoutEffect, useMemo, useRef } from 'preact/hooks'
 import { BookOpen, Copy, Pencil, Search, X, ImagePlus, ListTree, MessageSquareText, Send, Save } from 'lucide-preact'
 import { SpeechControls } from '../../components/shared/SpeechControls'
 import { ContentStyleMenu } from './ContentStyleMenu'
@@ -7,7 +8,7 @@ import clsx from 'clsx'
 import { CodeEditor } from '../../components/editor'
 import { SpreadsheetViewer } from '../../components/csv/SpreadsheetViewer'
 import { VideoPlayer } from '../../components/video/VideoPlayer'
-import { CanvasViewer } from '../../components/canvas/CanvasViewer'
+import { CanvasViewer, type CanvasSpeechReader } from '../../components/canvas/CanvasViewer'
 import { CANVAS_TYPES, extractVideoUrl } from './lib'
 import type { useContentSearch } from './useContentSearch'
 import type { useMemoryContentRenderer } from './useMemoryContentRenderer'
@@ -157,6 +158,34 @@ export function MemoryContentSection({
   onOpenReading,
   projectMetadata,
 }: Props) {
+  const boxRef = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const box = boxRef.current
+    const pane = contentRef.current
+    if (!box || !pane || !inlineCommentPos) return
+
+    // Keep the editor inside the visible pane, including selections near its edges.
+    const positionBox = () => {
+      const bounds = pane.getBoundingClientRect()
+      const originY = bounds.top + pane.clientTop - pane.scrollTop
+      const visibleTop = Math.max(pane.scrollTop, -originY)
+      const visibleBottom = Math.min(pane.scrollTop + pane.clientHeight, window.innerHeight - originY)
+      const top = Math.max(visibleTop, Math.min(inlineCommentPos.y + 8, visibleBottom))
+      box.style.top = top + 'px'
+      // Percent translation tracks the box's new height in the same layout as the caret.
+      box.style.transform = `translateY(clamp(${visibleTop - top}px, calc(${visibleBottom - top}px - 100%), 0px))`
+      box.style.left = Math.max(pane.scrollLeft, Math.min(inlineCommentPos.x - box.offsetWidth / 2,
+        pane.scrollLeft + pane.clientWidth - box.offsetWidth)) + 'px'
+    }
+    positionBox()
+    box.querySelector('textarea')?.focus({ preventScroll: true })
+    const observer = new ResizeObserver(positionBox)
+    observer.observe(box)
+    observer.observe(pane)
+    return () => observer.disconnect()
+  }, [inlineCommentPos, contentRef])
+
+  const canvasSpeech = useRef<CanvasSpeechReader | null>(null)
   const renderedContentWithSearchMatches = useMemo(
     () => highlightSearchMatches(
       renderer.renderedContent,
@@ -298,7 +327,9 @@ export function MemoryContentSection({
 
             <SpeechControls
               tts={tts}
-              onRead={() => tts.speak(memory?.content || '')}
+              onRead={() => CANVAS_TYPES.has(memory.type)
+                ? tts.speak(canvasSpeech.current?.readText() ?? Promise.reject(new Error('The canvas is still loading.')), 'text')
+                : tts.speak(memory?.content || '')}
               buttonClass={styles.editButton}
               activeButtonClass={styles.editButtonActive}
             />
@@ -514,7 +545,7 @@ export function MemoryContentSection({
               )}
             </>
           ) : memory?.type && CANVAS_TYPES.has(memory.type) && memory?.content ? (
-            <CanvasViewer content={memory.content} onPageNavigate={onCanvasNavigate} />
+              <CanvasViewer content={memory.content} sourceType={memory.metadata?.['external-source-type']} onPageNavigate={onCanvasNavigate} speechReaderRef={canvasSpeech} />
           ) : !renderer.renderedContent && memory?.content ? (
             <div class={styles.contentLoading}>
               <div class={styles.contentSpinner} />
@@ -552,21 +583,15 @@ export function MemoryContentSection({
                 let posX = floatingButtonPos.x
                 let posY = floatingButtonPos.y + 40
                 if (sel && !sel.isCollapsed && contentRef.current) {
-                  const range = sel.getRangeAt(0)
-                  const rect = range.getBoundingClientRect()
-                  const containerRect = contentRef.current.getBoundingClientRect()
-                  posX = rect.left - containerRect.left + rect.width / 2
-                  posY = rect.bottom - containerRect.top + 4
+                  const anchor = selectionPosition(contentRef.current, sel.getRangeAt(0))
+                  posX = anchor.x
+                  posY = anchor.bottom
                 }
                 comments.captureSelection()
                 setInlineCommentPos({ x: posX, y: posY })
                 inlineCommentOpenRef.current = true
                 setInlineCommentInput('')
                 setFloatingButtonPos(null)
-                requestAnimationFrame(() => {
-                  const inlineTextarea = document.querySelector<HTMLTextAreaElement>('[data-inline-comment-input]')
-                  inlineTextarea?.focus()
-                })
               }}
               title="Comment on selection (Alt+C)"
             >
@@ -578,10 +603,7 @@ export function MemoryContentSection({
             <div
               class={styles.inlineCommentBox}
               data-testid="comments--inline-box"
-              style={{
-                left: `${Math.max(0, inlineCommentPos.x - 150)}px`,
-                top: `${inlineCommentPos.y + 8}px`,
-              }}
+              ref={boxRef}
               onMouseDown={(e) => e.stopPropagation()}
             >
               {comments.pendingAnchor && (

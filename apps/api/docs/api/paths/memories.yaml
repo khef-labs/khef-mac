@@ -75,7 +75,7 @@ ProjectsByIdMemories:
           default: keyword
       - name: sort
         in: query
-          description: Sort field (when q is present, defaults to relevance). slide_order sorts numeric slide-order metadata, with missing values last.
+        description: Sort field (when q is present, defaults to relevance). slide_order sorts numeric slide-order metadata, with missing values last.
         schema:
           type: string
           enum:
@@ -83,7 +83,7 @@ ProjectsByIdMemories:
             - updated_at
             - created_at
             - title
-              - slide_order
+            - slide_order
       - name: order
         in: query
         description: Sort order (ignored for relevance)
@@ -885,7 +885,7 @@ MemoriesByIdExport:
       - memories
     summary: Export a memory in a specified format
     description: >
-      Export a memory as Markdown, Slack mrkdwn, or DOCX. Returns the memory content only (no metadata).
+      Export a memory as Markdown, Slack mrkdwn, or PDF or DOCX. Returns the memory content only (no metadata).
 
       - **markdown**: Returns content as `text/markdown` with attachment disposition
 
@@ -904,6 +904,7 @@ MemoriesByIdExport:
           enum:
             - markdown
             - docx
+            - pdf
             - slack
             - csv
             - xlsx
@@ -911,6 +912,10 @@ MemoriesByIdExport:
       '200':
         description: Exported content
         content:
+          application/pdf:
+            schema:
+              type: string
+              format: binary
           text/markdown:
             schema:
               type: string
@@ -952,7 +957,7 @@ MemoriesByIdSaveToDrive:
       - memories
     summary: Save memory to Google Drive sync folder
     description: |
-      Exports a memory as Markdown (default) or DOCX and writes it to the configured
+      Exports a memory as Markdown (default) or PDF or DOCX and writes it to the configured
       `drive.syncFolder` setting path. The filename is derived from the memory handle or title
       (kebab-case). Overwrites existing files (idempotent).
 
@@ -968,6 +973,7 @@ MemoriesByIdSaveToDrive:
           enum:
             - markdown
             - docx
+            - pdf
           default: markdown
       - name: subfolder
         in: query
@@ -1292,7 +1298,35 @@ MemoriesByIdComments:
     description: |
       Returns paginated comments for a memory. Supports ordering by created_at
       and filtering by status (active, orphaned, resolved).
+      Use view=threads for bounded parent and reply pages ordered by UUID, with
+      after, parent_id, or target_id UUID options. This mode returns all statuses;
+      thread buckets follow parent status. See docs/comment-history.md for the
+      cursor, counts, reply map and direct-link contracts.
     parameters:
+      - name: view
+        in: query
+        schema:
+          type: string
+          enum: [threads]
+        description: Opt into parent-thread pagination; omit for legacy row pages
+      - name: after
+        in: query
+        schema:
+          type: string
+          format: uuid
+        description: Continue after this UUID in thread mode
+      - name: parent_id
+        in: query
+        schema:
+          type: string
+          format: uuid
+        description: Page this parent comment's replies in thread mode
+      - name: target_id
+        in: query
+        schema:
+          type: string
+          format: uuid
+        description: Retrieve this comment's thread directly in thread mode
       - $ref: ../components/parameters.yaml#/MemoryId
       - name: limit
         in: query
@@ -1331,14 +1365,17 @@ MemoriesByIdComments:
         content:
           application/json:
             schema:
-              type: object
-              properties:
-                comments:
-                  type: array
-                  items:
-                    $ref: ../components/schemas.yaml#/Comment
-                pagination:
-                  $ref: ../components/schemas.yaml#/PaginationMetadata
+              anyOf:
+                - $ref: comment-history.yaml#/ThreadPage
+                - type: object
+                  required: [comments, pagination]
+                  properties:
+                    comments:
+                      type: array
+                      items:
+                        $ref: ../components/schemas.yaml#/Comment
+                    pagination:
+                      $ref: ../components/schemas.yaml#/PaginationMetadata
       '404':
         description: Memory not found
         content:

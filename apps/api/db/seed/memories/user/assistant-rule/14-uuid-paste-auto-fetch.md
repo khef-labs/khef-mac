@@ -17,8 +17,8 @@ After fetching:
 Do NOT ask "what do you want me to do with this UUID?" - the intent is clear: fetch and act on it.
 
 Examples of UUID-only messages:
-- `019bf6cf-b28e-7d55-947a-e3ebc0776331`
-- `019b678e-207f-7c8f-87ba-3654f4e1b68b`
+- `00000000-0000-7000-8000-166e21f285b1`
+- `00000000-0000-7000-8000-71509d8a61bb`
 
 These should trigger an immediate `get_memory_by_id` call.
 
@@ -35,12 +35,12 @@ When the user prefaces a UUID with a resource type, fetch that resource type ins
 | `chunk` | `get_session_chunk_by_id(chunk_id: "<uuid>")` |
 | `project` | `get_project(project_id: "<uuid>")` |
 | `job` | `get_kdag_job(job_id: "<uuid>")` |
-| `definition` | `get_job_definition(definition_id: "<uuid>")` |
+| `definition` | `get_job_definition(key: "<uuid>")` |
 | `tag` | `get_tag_memories(tag_id: "<uuid>")` |
 
 Examples:
-- `prompt 019bf6cf-b28e-7d55-947a-e3ebc0776331` → fetch the prompt
-- `collection 019b678e-207f-7c8f-87ba-3654f4e1b68b` → fetch the collection
-- `comment 019c02dd-f555-7b62-b0cb-df94e2d5168e` → fetch the comment
+- `prompt 00000000-0000-7000-8000-166e21f285b1` → fetch the prompt
+- `collection 00000000-0000-7000-8000-71509d8a61bb` → fetch the collection
+- `comment 00000000-0000-7000-8000-1ceb562f3ced` → fetch the comment
 
 A bare UUID with no prefix still defaults to `get_memory_by_id`.

@@ -13,7 +13,7 @@ export function SessionSummaryActionStatus({ action, hasSummary, hasDescription,
   hasDescription?: boolean
   error?: string | null
 }) {
-  const label = error ? 'Status unavailable' : action?.waiting_for_input ? 'Waiting for empty prompt…'
+  const label = error ? 'Status unavailable' : action?.waiting_for_input && action.phase !== 'failed' ? 'Waiting for empty prompt…'
     : action ? labels[action.phase] : hasSummary ? 'Summarized' : hasDescription ? 'Described' : 'No summary'
   return (
     <span

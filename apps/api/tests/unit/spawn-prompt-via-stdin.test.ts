@@ -15,6 +15,7 @@ vi.mock('child_process', async (importOriginal) => {
 
 import { spawn } from 'child_process';
 import { runClaude, runCodex } from '../../src/services/kdag-executor';
+import { getCodexBin } from '../../src/services/pty-runtime';
 
 /**
  * Build a fake ChildProcess that the runners can read stdout/stderr from
@@ -115,7 +116,7 @@ describe('runClaude / runCodex avoid E2BIG by piping the prompt via stdin', () =
 
     expect(spawn).toHaveBeenCalledTimes(1);
     const [command, argv, options] = vi.mocked(spawn).mock.calls[0];
-    expect(command).toBe('codex');
+    expect(command).toBe(getCodexBin() ?? 'codex');
     expect(Array.isArray(argv)).toBe(true);
     expect(options?.env).toMatchObject({ KHEF_KDAG: '1' });
 
@@ -129,6 +130,22 @@ describe('runClaude / runCodex avoid E2BIG by piping the prompt via stdin', () =
     expect((argv as string[])[(argv as string[]).length - 1]).toBe('-');
 
     expect(stdinChunks.join('')).toBe(bigPrompt);
+  });
+
+  it('runCodex uses a configured binary outside the API PATH', async () => {
+    const { child } = makeFakeChild();
+    vi.mocked(spawn).mockReturnValue(child);
+    const original = process.env.CODEX_BIN;
+    process.env.CODEX_BIN = '/bin/echo';
+    try {
+      const runPromise = runCodex({ promptText: 'tiny prompt' });
+      setImmediate(() => child.emit('close', 0));
+      await runPromise;
+      expect(vi.mocked(spawn).mock.calls[0][0]).toBe('/bin/echo');
+    } finally {
+      if (original === undefined) delete process.env.CODEX_BIN;
+      else process.env.CODEX_BIN = original;
+    }
   });
 
   it('runCodex sets a non-empty instructions override (empty trips OpenAI 400)', async () => {

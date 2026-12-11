@@ -79,4 +79,20 @@ describe('GET /api/kdag/definitions pagination', () => {
     const body = JSON.parse(res.payload);
     expect(body.pagination.limit).toBe(500);
   });
+
+  it('gets the same definition by key and UUID', async () => {
+    const key = mkKey(0);
+    const { rows: [{ id }] } = await client.query<{ id: string }>(
+      'SELECT id FROM kdag.job_definitions WHERE key = $1',
+      [key]
+    );
+
+    const byKey = await app.inject({ method: 'GET', url: `/api/kdag/definitions/${key}` });
+    const byId = await app.inject({ method: 'GET', url: `/api/kdag/definitions/${id}` });
+
+    expect(byKey.statusCode).toBe(200);
+    expect(byId.statusCode).toBe(200);
+    expect(byId.json()).toEqual(byKey.json());
+    expect(byId.json().definition).toMatchObject({ id, key });
+  });
 });

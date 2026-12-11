@@ -1,3 +1,4 @@
+import { LED_TEAMS_SQL, type LedTeam } from '../services/session-teams';
 /**
  * Session search routes.
  * Full-text search across session transcripts.
@@ -22,6 +23,7 @@ import {
   type SessionIdentityScope,
 } from '../services/session-identities';
 import { getPhysFootprint } from './stats';
+import { MESSAGES_SINCE_COMPACTION_SQL } from '../services/session-metrics';
 
 function formatMemoryBytes(bytes: number): string {
   if (bytes === 0) return '0 B';
@@ -112,6 +114,7 @@ interface SessionRow {
   name: string | null;
   summary: string | null;
   message_count: number | null;
+  messages_since_compaction: number | null;
   file_size: string;
   file_path: string;
   started_at: Date | null;
@@ -119,7 +122,10 @@ interface SessionRow {
   created_at: Date;
   updated_at: Date;
   nickname: string | null;
+  led_teams: LedTeam[];
   model: string | null;
+  current_model: string | null;
+  reasoning_effort: string | null;
   total_input_tokens: string | null;
   total_output_tokens: string | null;
   context_window_tokens: string | null;
@@ -228,8 +234,10 @@ function formatSession(r: SessionRow, checkResumable = false) {
     } : null,
     name: r.name,
     nickname: r.nickname,
+    led_teams: r.led_teams,
     summary: r.summary,
     message_count: r.message_count,
+    messages_since_compaction: r.messages_since_compaction,
     file_size: parseInt(r.file_size, 10),
     file_path: r.file_path,
     chunk_count: parseInt(r.chunk_count, 10),
@@ -238,6 +246,8 @@ function formatSession(r: SessionRow, checkResumable = false) {
     created_at: r.created_at.toISOString(),
     updated_at: r.updated_at.toISOString(),
     model: r.model ?? null,
+    current_model: r.current_model ?? null,
+    reasoning_effort: r.reasoning_effort ?? null,
     total_input_tokens: r.total_input_tokens ? parseInt(r.total_input_tokens, 10) : null,
     total_output_tokens: r.total_output_tokens ? parseInt(r.total_output_tokens, 10) : null,
     context_window_tokens: r.context_window_tokens ? parseInt(r.context_window_tokens, 10) : null,
@@ -450,8 +460,10 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
         p.display_name as project_display_name, p.name as project_name,
         s.name,
         s.nickname,
+        ${LED_TEAMS_SQL} AS led_teams,
         s.summary,
         s.message_count,
+        ${MESSAGES_SINCE_COMPACTION_SQL} AS messages_since_compaction,
         s.file_size,
         s.file_path,
         s.started_at,
@@ -459,6 +471,8 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
         s.created_at,
         s.updated_at,
         s.model,
+      s.current_model,
+      s.reasoning_effort,
         s.total_input_tokens,
         s.total_output_tokens,
         s.context_window_tokens,
@@ -818,6 +832,7 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
         p.display_name as project_display_name, p.name as project_name,
         s.name,
         s.nickname,
+        ${LED_TEAMS_SQL} AS led_teams,
         s.summary,
         s.message_count,
         s.file_size,
@@ -827,6 +842,8 @@ export default async function sessionSearchRoutes(fastify: FastifyInstance) {
         s.created_at,
         s.updated_at,
         s.model,
+      s.current_model,
+      s.reasoning_effort,
         s.total_input_tokens,
         s.total_output_tokens,
         s.context_window_tokens,

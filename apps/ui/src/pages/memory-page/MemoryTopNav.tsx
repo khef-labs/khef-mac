@@ -21,7 +21,7 @@ interface Props {
   navigateNext: () => void
   editor: Pick<ReturnType<typeof useMemoryContentEditor>,
     'handleTogglePin' | 'copyContent' | 'copiedContent' | 'handleCopyMarkdown' | 'copiedMarkdown' |
-    'handleExportSlack' | 'copiedSlack' | 'handleExportMarkdown' | 'handleExportDocx' |
+    'handleExportSlack' | 'copiedSlack' | 'handleExportMarkdown' | 'handleExportDocument' |
     'handleExportCsv' | 'handleExportXlsx' | 'handleExportHtml' | 'handleSaveToDrive' | 'exportAsPng'
   >
   setLocation: (path: string) => void
@@ -216,9 +216,13 @@ export function MemoryTopNav({
                 <FileText size={14} />
                 Markdown
               </button>
-              <button class={styles.exportOption} onClick={editor.handleExportDocx} title="Download as Word document">
+              <button class={styles.exportOption} onClick={() => editor.handleExportDocument('docx')} title="Download as Word document">
                 <FileDown size={14} />
                 DOCX
+              </button>
+              <button class={styles.exportOption} onClick={() => editor.handleExportDocument('pdf')} title="Download as PDF">
+                <FileDown size={14} />
+                PDF
               </button>
               {memory.type === 'csv' && (
                 <>
@@ -247,6 +251,10 @@ export function MemoryTopNav({
                   <button class={styles.exportOption} onClick={() => editor.handleSaveToDrive('docx')} title="Save as DOCX to Google Drive folder">
                     <HardDriveDownload size={14} />
                     Drive (.docx)
+                  </button>
+                  <button class={styles.exportOption} onClick={() => editor.handleSaveToDrive('pdf')} title="Save as PDF to Google Drive folder">
+                    <HardDriveDownload size={14} />
+                    Drive (.pdf)
                   </button>
                   {memory.type === 'csv' && (
                     <>

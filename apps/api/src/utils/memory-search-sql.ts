@@ -10,11 +10,11 @@
  * This module owns the pieces that must stay identical. Routes keep only what
  * genuinely differs: scope and filter parsing, and response shaping.
  *
- * Phase 1 of the search plan (memory `search-ranking-and-handle-lookup-fix`) is
- * deliberately behavior-neutral — the SQL emitted here reproduces what both
- * routes already produced, so later ranking diffs are isolated and reviewable.
+ * Global, project, and unified search share the strict and bounded recall
+ * sources so ranking changes do not silently diverge between entrypoints.
  */
 import { normalizeWebsearchQuery } from './search-query';
+import { conceptQuery, CONCEPT_CANDIDATE_LIMIT, fallbackOrderSql, relaxationTerms, relevanceDateTieSql, stripRecencyIntent, WEAK_STRICT_LIMIT } from './memory-search-concepts';
 
 /** Relative weight per match source. Title outranks content; chunks sit just
  *  below content because a chunk is a fragment of the same document. */
@@ -321,13 +321,14 @@ export function fallbackTokens(q: string): string[] {
 }
 
 /**
- * A sole strict match to a natural-language query is not enough evidence that
- * the search universe is complete: a long bookkeeping document can satisfy
- * every stem while suppressing all prefix candidates. Keep the trigger narrow
- * until a judged set supports widening it beyond one strict hit.
+ * A sole strict match retains the legacy prefix rescue. Recognized technical
+ * neighborhoods also permit a bounded anchored pass below WEAK_STRICT_LIMIT:
+ * several superficial strict hits must not suppress vocabulary-mismatch recall.
  */
 export function shouldExpandSparseStrictQuery(q: string, strictCount: number): boolean {
-  return strictCount === 1 && /\s/.test(String(q).trim()) && fallbackTokens(q).length >= 2;
+  if (!relaxationTerms(normalizeWebsearchQuery(q))) return false;
+  return /\s/.test(String(q).trim()) && fallbackTokens(q).length >= 2 &&
+    (strictCount === 1 || (strictCount < WEAK_STRICT_LIMIT && conceptQuery(q) !== null));
 }
 
 /**
@@ -548,6 +549,8 @@ export interface FallbackPlan {
   /** Present when a sparse strict result must be retained in the expanded set. */
   identifierTierExpr?: string;
   identifierBonusExpr?: string;
+  /** Additional concept candidates are bounded independently of page size. */
+  conceptCandidateLimit?: number;
 }
 
 /**
@@ -579,8 +582,14 @@ export function buildFallbackPlan(opts: {
   outerFilters?: OuterFilterSpec;
   /** Include strict matches in the same ranked/countable universe. */
   includeStrict?: boolean;
+  /** Complete weak strict universe, already resolved by the first pass. */
+  strictIds?: string[];
+  sort?: string;
+  order?: 'asc' | 'desc';
+  slideOrderExpr?: string;
 }): FallbackPlan {
-  const tokens = fallbackTokens(opts.q);
+  const terms = relaxationTerms(normalizeWebsearchQuery(stripRecencyIntent(opts.q)));
+  const tokens = terms && opts.mode !== 'tags' ? fallbackTokens(terms.positive) : [];
   if (tokens.length === 0) {
     return { params: [], ctes: [], titleBonusExpr: '', tokens };
   }
@@ -599,11 +608,22 @@ export function buildFallbackPlan(opts: {
   }
   opts = { ...opts, filterClause };
 
-  params.push(fallbackTsQuery(tokens));
+  for (const excluded of terms!.excluded) {
+    params.push(excluded);
+    const negative = `plainto_tsquery('english', $${params.length})`;
+    opts.filterClause += `NOT (m.content_tsv @@ ${negative}
+      OR to_tsvector('english', coalesce(m.title,'')) @@ ${negative}
+      OR EXISTS (SELECT 1 FROM memory_chunks mc_ex WHERE mc_ex.memory_id=m.id AND mc_ex.content_tsv @@ ${negative})
+      ${opts.mode === 'all' ? `OR EXISTS (SELECT 1 FROM memory_tags mta_ex JOIN tags t_ex ON t_ex.id=mta_ex.tag_id
+        WHERE mta_ex.memory_id=m.id AND to_tsvector('english', coalesce(t_ex.name,'')) @@ ${negative})` : ''}) AND `;
+  }
+
+  const concepts = opts.mode !== 'tags' ? conceptQuery(terms!.positive) : null;
+  if (!concepts) params.push(fallbackTsQuery(tokens));
   const tsIndex = params.length;
   const tsQuery = `to_tsquery('english', $${tsIndex})`;
 
-  const ctes = matchSourceUnions({
+  let ctes = concepts ? [] : matchSourceUnions({
     whereClause: opts.filterClause,
     searchQuery: tsQuery,
     tagPattern: `$${tsIndex}`,
@@ -612,16 +632,68 @@ export function buildFallbackPlan(opts: {
     includeTags: false,
   });
 
+  if (concepts && opts.mode !== 'tags') {
+    params.push(concepts.anchor);
+    const anchorQuery = `plainto_tsquery('english', $${params.length})`;
+    const titleVector = `to_tsvector('english', coalesce(m.title,''))`;
+    const tagVector = `to_tsvector('english', coalesce(t.name,''))`;
+    const evidence = (query: string) => `(
+      m.content_tsv @@ ${query} OR ${titleVector} @@ ${query}
+      OR EXISTS (SELECT 1 FROM memory_chunks mc_e WHERE mc_e.memory_id=m.id AND mc_e.content_tsv @@ ${query})
+      ${opts.mode === 'all' ? `OR EXISTS (SELECT 1 FROM memory_tags mta_e JOIN tags t ON t.id=mta_e.tag_id
+        WHERE mta_e.memory_id=m.id AND ${tagVector} @@ ${query})` : ''})`;
+    const coverage = concepts.groups.map(group => {
+      const variants = group.map(term => {
+        params.push(term);
+        return evidence(`plainto_tsquery('english', $${params.length})`);
+      });
+      return `(CASE WHEN (${variants.join(' OR ')}) THEN 1 ELSE 0 END)`;
+    }).join(' + ');
+    // Each source has its own indexed predicate; concatenating vectors here
+    // would prevent the parent/chunk GIN indexes from generating candidates.
+    const anchorSources = [
+      `SELECT m.id FROM memories m WHERE ${opts.filterClause}m.content_tsv @@ ${anchorQuery}`,
+      `SELECT m.id FROM memories m WHERE ${opts.filterClause}${titleVector} @@ ${anchorQuery}`,
+      `SELECT m.id FROM memory_chunks mc_a JOIN memories m ON m.id=mc_a.memory_id
+        WHERE ${opts.filterClause}mc_a.content_tsv @@ ${anchorQuery}`,
+    ];
+    if (opts.mode === 'all') anchorSources.push(
+      `SELECT m.id FROM tags t JOIN memory_tags mta_a ON mta_a.tag_id=t.id
+        JOIN memories m ON m.id=mta_a.memory_id WHERE ${opts.filterClause}${tagVector} @@ ${anchorQuery}`,
+    );
+    const explicitSort = ['created_at', 'updated_at', 'title'].includes(opts.sort ?? '') ||
+      (opts.sort === 'slide_order' && opts.slideOrderExpr);
+    const candidateOrder = explicitSort
+      ? fallbackOrderSql(opts.q, opts.sort!, opts.order ?? 'desc', opts.slideOrderExpr)
+      : `ORDER BY rank DESC, ${relevanceDateTieSql(opts.q)}`;
+    ctes = [`SELECT id, rank FROM (
+      WITH anchor_ids AS MATERIALIZED (${anchorSources.join(' UNION ')}),
+      evidence_scores AS MATERIALIZED (
+        SELECT m.id, m.title, m.created_at, m.updated_at, (${coverage}) AS coverage,
+          CASE WHEN ${titleVector} @@ ${anchorQuery} THEN 0.3 ELSE 0 END AS title_anchor_bonus
+        FROM anchor_ids ai JOIN memories m ON m.id=ai.id
+      )
+      SELECT m.id, m.coverage * 0.3 + m.title_anchor_bonus AS rank
+        FROM evidence_scores m WHERE m.coverage >= 2
+        ${candidateOrder} LIMIT ${CONCEPT_CANDIDATE_LIMIT}
+    ) concept_candidates`];
+  }
+
   let strictIdentifierTier: string | undefined;
   let strictIdentifierBonus: string | undefined;
   if (opts.includeStrict) {
     // A sparse strict hit must not disappear when the prefix universe is
     // expanded. Build both sources under the SAME filter clause and aggregate
     // by memory id in the caller, so count and pagination describe one set.
-    params.push(normalizeWebsearchQuery(opts.q));
+      params.push(normalizeWebsearchQuery(stripRecencyIntent(opts.q)));
     const strictTextParam = `$${params.length}`;
+      let strictClause = opts.filterClause;
+      if (opts.strictIds) {
+        params.push(opts.strictIds);
+        strictClause += `m.id = ANY($${params.length}::uuid[]) AND `;
+      }
     ctes.push(...matchSourceUnions({
-      whereClause: opts.filterClause,
+        whereClause: strictClause,
       searchQuery: `websearch_to_tsquery('english', ${strictTextParam})`,
       tagPattern: strictTextParam,
       mode: opts.mode,
@@ -634,7 +706,7 @@ export function buildFallbackPlan(opts: {
         params.push(String(opts.q).trim());
         uuidParam = `$${params.length}`;
       }
-      ctes.push(identifierMatchUnion({ whereClause: opts.filterClause, normalizedParam, uuidParam }));
+        ctes.push(identifierMatchUnion({ whereClause: strictClause, normalizedParam, uuidParam }));
       strictIdentifierTier = identifierTierExpr({ normalizedParam, uuidParam });
       strictIdentifierBonus = identifierBonusExpr({ normalizedParam, uuidParam });
     }
@@ -647,7 +719,7 @@ export function buildFallbackPlan(opts: {
   // them unconditionally left unused placeholders in content mode, and Postgres
   // rejects the whole statement with "could not determine data type of
   // parameter" — a live 500 on any zero-result content-mode query.
-  if (opts.mode === 'all') {
+  if (opts.mode === 'all' && !concepts) {
     const firstTagParamIndex = params.length + 1;
     for (const token of tokens) params.push(`${token}%`);
     ctes.push(fallbackTagUnion({
@@ -668,6 +740,7 @@ export function buildFallbackPlan(opts: {
     params, ctes, titleBonusExpr: titlePrefixBonusExpr(titlePrefixIndex), tokens,
     identifierTierExpr: strictIdentifierTier,
     identifierBonusExpr: strictIdentifierBonus,
+      ...(concepts && opts.mode !== 'tags' ? { conceptCandidateLimit: CONCEPT_CANDIDATE_LIMIT } : {}),
   };
 }
 

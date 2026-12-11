@@ -1,8 +1,10 @@
-import { defineConfig } from 'vitest/config';
+import { configDefaults, defineConfig } from 'vitest/config';
 
 export default defineConfig({
   test: {
     globals: true,
+    // MCP fixtures use node:test and must run through the Node test runner.
+    exclude: [...configDefaults.exclude, 'mcp-server/tests/**'],
     environment: 'node',
     globalSetup: './tests/global-setup.ts',
     setupFiles: ['./tests/setup-redis-db.ts'],

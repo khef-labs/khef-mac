@@ -1,3 +1,4 @@
+import { selectionPosition } from './selectionPosition'
 import { useEffect, useRef } from 'preact/hooks'
 import type { RefObject } from 'preact'
 
@@ -206,22 +207,13 @@ export function useMemoryPageShortcuts(deps: ShortcutDeps) {
         event.preventDefault()
         const sel = window.getSelection()
         if (sel && !sel.isCollapsed && deps.contentRef.current?.contains(sel.anchorNode)) {
-          const range = sel.getRangeAt(0)
-          const rect = range.getBoundingClientRect()
-          const containerRect = deps.contentRef.current.getBoundingClientRect()
-          const pos = {
-            x: rect.left - containerRect.left + rect.width / 2,
-            y: rect.bottom - containerRect.top,
-          }
+          const anchor = selectionPosition(deps.contentRef.current, sel.getRangeAt(0))
+          const pos = { x: anchor.x, y: anchor.bottom }
           deps.comments.captureSelection()
           deps.setFloatingButtonPos(null)
           deps.setInlineCommentPos(pos)
           deps.inlineCommentOpenRef.current = true
           deps.setInlineCommentInput('')
-          requestAnimationFrame(() => {
-            const inlineTextarea = document.querySelector<HTMLTextAreaElement>('[data-inline-comment-input]')
-            inlineTextarea?.focus()
-          })
         } else {
           // No selection — focus the bottom comment input
           const commentTextarea = document.querySelector<HTMLTextAreaElement>('[data-comment-input]')

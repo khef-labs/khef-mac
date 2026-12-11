@@ -15,6 +15,7 @@ import * as readline from 'readline';
 import pool, { query, querySingle } from '../db/client';
 import { reconcileSessionDocsInBackground } from './summary-embeddings';
 import { getStringSetting } from './settings';
+import { CLAUDE_CONTINUATION_PROMPT_RE, CLAUDE_CONTINUATION_CHUNK_RE } from './session-compaction-markers';
 import {
   buildUsageBuckets,
   hostTimezone,
@@ -48,7 +49,7 @@ const BATCH_SIZE = 20;         // Max sessions to process per sync cycle
 const SELF_HEAL_BYTES = 512 * 1024;
 
 /** The prompt Claude Code injects as the first user turn after /compact. */
-const CONTINUATION_PROMPT_RE = /^\s*This session is being continued/;
+const CONTINUATION_PROMPT_RE = CLAUDE_CONTINUATION_PROMPT_RE;
 
 interface ContentComposition {
   proseChars: number;
@@ -179,6 +180,8 @@ export interface ParsedMessage {
 
 export interface UsageStats {
   model: string | null;
+  currentModel?: string | null;
+  reasoningEffort?: string | null;
   totalInputTokens: number;
   totalOutputTokens: number;
   totalCacheCreationTokens: number;
@@ -256,6 +259,8 @@ export interface ResumeState {
   contextBaselineAt: Date | null;
   contextBaselineSharedTokens: number | null;
   model: string | null;
+  currentModel?: string | null;
+  reasoningEffort?: string | null;
   startedAt?: Date;
   endedAt?: Date;
   summary?: string;
@@ -306,6 +311,10 @@ export interface ParsedSessionWithOffsets extends ParsedSession {
   lastConsumedOffset: number;
 }
 
+function parseEffort(value: unknown): string | null {
+  return typeof value === 'string' && /^[a-z][a-z0-9_-]{0,31}$/i.test(value) ? value : null;
+}
+
 function emptyResumeState(): ResumeState {
   return {
     messageCountBefore: 0,
@@ -320,6 +329,8 @@ function emptyResumeState(): ResumeState {
     contextBaselineAt: null,
     contextBaselineSharedTokens: null,
     model: null,
+    currentModel: null,
+    reasoningEffort: null,
     providerRateLimits: null,
   };
 }
@@ -423,7 +434,7 @@ function extractSessionId(filename: string, structure: 'project' | 'date'): { se
     return { sessionId: basename };
   }
 
-  // Codex format: name-2026-01-31T17-49-39-019c1676-537c-79c2-b145-9cfef6b46c2d
+  // Codex format: name-2026-01-31T17-49-39-00000000-0000-7000-8000-2e33fc11d0b2
   // The session ID is the UUID at the end
   const uuidMatch = basename.match(/([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$/);
   if (uuidMatch) {
@@ -477,6 +488,8 @@ export async function parseClaudeSession(
   let contextBaselineAt: Date | null = prior.contextBaselineAt ?? null;
   let contextBaselineSharedTokens: number | null = prior.contextBaselineSharedTokens ?? null;
   let lastModel = prior.model;
+  let latestModel = prior.currentModel ?? null;
+  let reasoningEffort = prior.reasoningEffort ?? null;
   const usageEvents: UsageEvent[] = [];
   // `message.id`s whose usage has already been accrued this parse. See the
   // dedup note at the accrual site below.
@@ -508,6 +521,18 @@ export async function parseClaudeSession(
         if (ts) {
           if (!startedAt || ts < startedAt) startedAt = ts;
           if (!endedAt || ts > endedAt) endedAt = ts;
+        }
+      }
+
+      if (accrueUsage) {
+        const model = entry.type === 'api-request' ? entry.params?.model
+          : entry.type === 'assistant' ? entry.message?.model : undefined;
+        if (typeof model === 'string' && model && !model.startsWith('<')) {
+          const effort = entry.type === 'api-request' ? entry.params?.output_config?.effort
+            : entry.effort ?? entry.perTurnEffort;
+          if (model !== latestModel) reasoningEffort = null;
+          latestModel = model;
+          if (effort !== undefined) reasoningEffort = parseEffort(effort);
         }
       }
 
@@ -703,6 +728,8 @@ export async function parseClaudeSession(
     filePath,
     usage: {
       model: primaryModel,
+      currentModel: latestModel,
+      reasoningEffort,
       totalInputTokens,
       totalOutputTokens,
       totalCacheCreationTokens,
@@ -865,6 +892,8 @@ export async function parseCodexSession(
   let contextBaselineAt: Date | null = prior.contextBaselineAt ?? null;
   let contextBaselineSharedTokens: number | null = prior.contextBaselineSharedTokens ?? null;
   let currentModel = prior.model;
+  let latestModel = prior.currentModel ?? null;
+  let reasoningEffort = prior.reasoningEffort ?? null;
   let providerRateLimits = prior.providerRateLimits;
   let providerRateLimitsAt = prior.providerRateLimitsAt;
   const usageEvents: UsageEvent[] = [];
@@ -993,6 +1022,10 @@ export async function parseCodexSession(
         }
         if (typeof payload.model === 'string' && payload.model) {
           currentModel = payload.model;
+          if (accrueUsage) {
+            latestModel = payload.model;
+            reasoningEffort = parseEffort(payload.effort ?? payload.reasoning_effort);
+          }
           modelCounts.set(payload.model, (modelCounts.get(payload.model) || 0) + 1);
         }
         continue;
@@ -1003,6 +1036,10 @@ export async function parseCodexSession(
       // daily bucket and price resolver retain the exact model identifier.
       if (entry.type === 'turn_context') {
         const model = entry.payload?.model;
+        if (accrueUsage && typeof model === 'string' && model) {
+          latestModel = model;
+          reasoningEffort = parseEffort(entry.payload?.effort ?? entry.payload?.reasoning_effort);
+        }
         if (typeof model === 'string' && model) {
           currentModel = model;
           modelCounts.set(model, (modelCounts.get(model) || 0) + 1);
@@ -1151,6 +1188,11 @@ export async function parseCodexSession(
         }
         if (role === 'assistant' && entry.model) {
           currentModel = entry.model;
+          if (accrueUsage) {
+            if (entry.model !== latestModel) reasoningEffort = null;
+            latestModel = entry.model;
+            if (entry.effort !== undefined) reasoningEffort = parseEffort(entry.effort);
+          }
           modelCounts.set(entry.model, (modelCounts.get(entry.model) || 0) + 1);
         }
 
@@ -1236,6 +1278,8 @@ export async function parseCodexSession(
     filePath,
     usage: {
       model: primaryModel,
+      currentModel: latestModel,
+      reasoningEffort,
       totalInputTokens,
       totalOutputTokens,
       totalCacheCreationTokens,
@@ -1275,7 +1319,7 @@ export async function parseCodexSession(
  * message's timestamp for session_compactions.event_at) and detectCompactions
  * (to tag the chunk) share one source of truth.
  */
-const CONTINUATION_RE = /(^|\n\n)User: This session is being continued/;
+const CONTINUATION_RE = CLAUDE_CONTINUATION_CHUNK_RE;
 const CONTEXT_COMPACTION_RE = /(^|\n\n)Assistant: \[Tool: context_compaction\]/;
 
 /**
@@ -1557,6 +1601,9 @@ interface ExistingSession {
   context_baseline_at: Date | null;
   context_baseline_shared_tokens: number | null;
   model: string | null;
+  model_settings_synced: boolean;
+  current_model: string | null;
+  reasoning_effort: string | null;
   started_at: Date | null;
   ended_at: Date | null;
   summary: string | null;
@@ -1598,6 +1645,9 @@ async function getExistingSession(
     context_baseline_at: Date | null;
     context_baseline_shared_tokens: string | null;
     model: string | null;
+  model_settings_synced: boolean;
+  current_model: string | null;
+  reasoning_effort: string | null;
     started_at: Date | null;
     ended_at: Date | null;
     summary: string | null;
@@ -1606,7 +1656,7 @@ async function getExistingSession(
   }>(
     `SELECT id, file_size, synced_bytes, chunk_boundary_offset, message_count,
             total_input_tokens, total_output_tokens, total_cache_creation_tokens,
-            total_cache_read_tokens, context_window_tokens, model,
+            total_cache_read_tokens, context_window_tokens, model, current_model, reasoning_effort, model_settings_synced,
             context_prose_chars, context_tool_result_chars,
             context_baseline_tokens, context_baseline_at, context_baseline_shared_tokens,
             started_at, ended_at, summary, provider_rate_limits, provider_rate_limits_at
@@ -1631,6 +1681,9 @@ async function getExistingSession(
     context_baseline_at: result.context_baseline_at ?? null,
     context_baseline_shared_tokens: result.context_baseline_shared_tokens === null ? null : toInt(result.context_baseline_shared_tokens),
     model: result.model,
+    model_settings_synced: result.model_settings_synced,
+    current_model: result.current_model,
+    reasoning_effort: result.reasoning_effort,
     started_at: result.started_at,
     ended_at: result.ended_at,
     summary: result.summary,
@@ -1733,6 +1786,9 @@ export async function upsertSession(
           ended_at = $8,
           nickname = COALESCE($9, nickname),
           model = COALESCE($10, model),
+          model_settings_synced = true,
+          current_model = $26,
+          reasoning_effort = $27,
           total_input_tokens = $11,
           total_output_tokens = $12,
           total_cache_creation_tokens = $13,
@@ -1791,6 +1847,8 @@ export async function upsertSession(
           parsed.usage.contextBaselineTokens ?? null,
           parsed.usage.contextBaselineAt ?? null,
           parsed.usage.contextBaselineSharedTokens ?? null,
+          parsed.usage.currentModel ?? null,
+          parsed.usage.reasoningEffort ?? null,
         ]
       );
       sessionId = existing.id;
@@ -1804,8 +1862,9 @@ export async function upsertSession(
           total_cache_creation_tokens, total_cache_read_tokens, context_window_tokens,
           synced_bytes, chunk_boundary_offset, provider_rate_limits, provider_rate_limits_at,
           context_prose_chars, context_tool_result_chars,
-          context_baseline_tokens, context_baseline_at, context_baseline_shared_tokens
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)
+          context_baseline_tokens, context_baseline_at, context_baseline_shared_tokens,
+          current_model, reasoning_effort, model_settings_synced
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, true)
         RETURNING id`,
         [
           parsed.sessionId,
@@ -1836,6 +1895,8 @@ export async function upsertSession(
           parsed.usage.contextBaselineTokens ?? null,
           parsed.usage.contextBaselineAt ?? null,
           parsed.usage.contextBaselineSharedTokens ?? null,
+          parsed.usage.currentModel ?? null,
+          parsed.usage.reasoningEffort ?? null,
         ]
       );
       sessionId = result.rows[0].id;
@@ -2133,7 +2194,7 @@ export async function syncAssistantSessions(
         // Check after acquiring the lock: a watcher may have synced this file.
         if (!options?.force) {
           const existing = await getExistingSession(assistantId, sessionId);
-          if (existing && existing.file_size === stat.size) return null;
+          if (existing && existing.model_settings_synced && existing.file_size === stat.size) return null;
         }
 
         const parsed = config.structure === 'project'
@@ -2248,7 +2309,7 @@ async function syncOneSessionFileUnlocked(
   const { sessionId: sessionIdFromFile } = extractSessionId(filename, config.structure);
 
   const existing = await getExistingSession(assistantId, sessionIdFromFile);
-  if (existing && existing.file_size === stat.size) {
+  if (existing && existing.model_settings_synced && existing.file_size === stat.size) {
     return {
       skipped: true,
       isNew: false,
@@ -2295,7 +2356,7 @@ async function syncOneSessionFileUnlocked(
     existing !== null &&
     existing.synced_bytes !== null &&
     Math.floor(stat.size / SELF_HEAL_BYTES) !== Math.floor(existing.synced_bytes / SELF_HEAL_BYTES);
-  const wantTail = grew && haveOffsets && !crossesSelfHeal;
+  const wantTail = grew && haveOffsets && !crossesSelfHeal && existing?.model_settings_synced;
 
   const parseStart = Date.now();
   let parsed: ParsedSessionWithOffsets;
@@ -2323,6 +2384,8 @@ async function syncOneSessionFileUnlocked(
         contextBaselineAt: existing.context_baseline_at,
         contextBaselineSharedTokens: existing.context_baseline_shared_tokens,
         model: existing.model,
+        currentModel: existing.current_model,
+        reasoningEffort: existing.reasoning_effort,
         startedAt: existing.started_at ?? undefined,
         endedAt: existing.ended_at ?? undefined,
         summary: existing.summary ?? undefined,
@@ -2372,7 +2435,7 @@ async function syncOneSessionFileUnlocked(
 
   if (sessionId !== sessionIdFromFile) {
     const existingByParsedId = await getExistingSession(assistantId, sessionId);
-    if (existingByParsedId && existingByParsedId.file_size === stat.size) {
+    if (existingByParsedId && existingByParsedId.model_settings_synced && existingByParsedId.file_size === stat.size) {
       return {
         skipped: true,
         isNew: false,

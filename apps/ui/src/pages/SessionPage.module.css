@@ -1443,6 +1443,8 @@
   flex: 1;
   min-height: 180px;
   resize: none;
+  caret-color: var(--accent);
+  caret-animation: manual;
 }
 
 @media (max-width: 640px) {
@@ -1524,4 +1526,12 @@
   font-size: var(--text-xs);
   color: var(--muted);
   opacity: 0.8;
+}
+.sessionModelLabel { display: block; color: var(--muted); font-size: 12px; margin: 4px 0 8px; }
+:global([data-url-mention-target]) {
+  background: var(--accent);
+  color: var(--bg);
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+  scroll-margin: 5rem;
 }

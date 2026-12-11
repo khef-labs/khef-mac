@@ -1,0 +1,186 @@
+{
+  "description": "Frozen before Team Space retrieval implementation. Ownership only resolves relevance ties; sharing frequency is irrelevant.",
+  "projects": ["discovery", "editor", "hidden"],
+  "collections": [
+    {
+      "handle": "team-playbook",
+      "name": "Team playbook",
+      "home": "team:search",
+      "memories": ["owned-weak", "owned-tie", "hidden-inside-visible"],
+      "linked_to": ["editors"]
+    },
+    {
+      "handle": "search-relevance",
+      "name": "Search relevance",
+      "home": "project:discovery",
+      "linked_to": ["search"],
+      "memories": ["linked-strong", "duplicate", "linked-tie"]
+    },
+    {
+      "handle": "editor-search",
+      "name": "Editor search",
+      "home": "project:editor",
+      "linked_to": ["search", "editors"],
+      "memories": ["editor-match", "duplicate"]
+    },
+    {
+      "handle": "private-plans",
+      "name": "Private plans",
+      "home": "project:hidden",
+      "linked_to": ["search"],
+      "memories": ["hidden-match", "visible-via-hidden", "duplicate"]
+    },
+    {
+      "handle": "unlinked",
+      "name": "Unlinked",
+      "home": "project:discovery",
+      "memories": ["unlinked-match"]
+    },
+    {
+      "handle": "root",
+      "name": "Root",
+      "home": "project:discovery",
+      "linked_to": ["search"],
+      "memories": []
+    },
+    {
+      "handle": "direct-child",
+      "name": "Direct child",
+      "home": "project:discovery",
+      "parent": "root",
+      "linked_to": ["search"],
+      "memories": ["direct-child-match"]
+    },
+    {
+      "handle": "inherited-child",
+      "name": "Inherited child",
+      "home": "project:discovery",
+      "parent": "root",
+      "memories": ["inherited-child-match"]
+    },
+    {
+      "handle": "team-playbook",
+      "name": "Team playbook",
+      "home": "project:editor",
+      "linked_to": ["search"],
+      "memories": []
+    }
+  ],
+  "memories": [
+    {
+      "handle": "linked-strong",
+      "project": "discovery",
+      "title": "Fix OAuth token expiry",
+      "content": "OAuth token expiry requires refreshing expired bearer credentials before retrying the request."
+    },
+    {
+      "handle": "owned-weak",
+      "project": "editor",
+      "title": "Meeting notes",
+      "content": "Someone mentioned OAuth. Follow up about the token at a future meeting; expiry details are elsewhere."
+    },
+    {
+      "handle": "owned-tie",
+      "project": "editor",
+      "title": "Release checklist",
+      "content": "Release checklist verifies packaging and startup."
+    },
+    {
+      "handle": "linked-tie",
+      "project": "discovery",
+      "title": "Release checklist",
+      "content": "Release checklist verifies packaging and startup."
+    },
+    {
+      "handle": "duplicate",
+      "project": "editor",
+      "title": "Recovery guide",
+      "content": "Recovery guide for interrupted indexing."
+    },
+    {
+      "handle": "editor-match",
+      "project": "editor",
+      "title": "Keyboard navigation",
+      "content": "Keyboard navigation in editor search results."
+    },
+    {
+      "handle": "hidden-match",
+      "project": "hidden",
+      "title": "Recovery guide",
+      "content": "Recovery guide for interrupted indexing."
+    },
+    {
+      "handle": "unlinked-match",
+      "project": "discovery",
+      "title": "Recovery guide",
+      "content": "Recovery guide for interrupted indexing."
+    },
+    {
+      "handle": "direct-child-match",
+      "project": "editor",
+      "title": "Direct child notes",
+      "content": "Nested scope membership remains after unlinking the root."
+    },
+    {
+      "handle": "inherited-child-match",
+      "project": "discovery",
+      "title": "Inherited child notes",
+      "content": "Nested scope membership follows the root link."
+    },
+    {
+      "handle": "hidden-inside-visible",
+      "project": "hidden",
+      "title": "Recovery guide",
+      "content": "Recovery guide for interrupted indexing."
+    },
+    {
+      "handle": "visible-via-hidden",
+      "project": "editor",
+      "title": "Recovery guide",
+      "content": "Recovery guide for interrupted indexing."
+    }
+  ],
+  "judgments": [
+    {
+      "query": "team-playbook",
+      "collection_first": "team-playbook"
+    },
+    {
+      "query": "Team playbook",
+      "collection_first": "team-playbook"
+    },
+    {
+      "query": "OAuth token expiry",
+      "before": "linked-strong",
+      "after": "owned-weak"
+    },
+    {
+      "query": "Release checklist",
+      "before": "owned-tie",
+      "after": "linked-tie"
+    },
+    {
+      "query": "Recovery guide",
+      "exact_memories": ["duplicate"]
+    },
+    {
+      "query": "Keyboard navigation",
+      "exact_memories": ["editor-match"]
+    },
+    {
+      "query": "Nested scope membership",
+      "after_unlink_root": ["direct-child-match"],
+      "excluded_after_unlink": ["inherited-child-match"]
+    },
+    {
+      "query": "Recovery guide",
+      "excluded_memories": [
+        "hidden-inside-visible",
+        "visible-via-hidden",
+        "hidden-match",
+        "unlinked-match"
+      ],
+      "excluded_breadcrumbs": ["Private plans"]
+    }
+  ]
+}

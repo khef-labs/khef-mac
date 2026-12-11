@@ -34,7 +34,10 @@ export interface CollectionResultCardData {
   handle: string
   name: string
   description: string | null
-  project_id: string
+  project_id: string | null
+  team_id?: string | null
+  home?: { name: string }
+  url?: string
   project_handle: string
   memory_count: number
 }
@@ -56,7 +59,7 @@ export function CollectionResultCard({ collection, onClick }: CollectionResultCa
         <span class={styles.kindBadge}>
           <Layers size={12} /> Collection
         </span>
-        <span class={styles.handle}>{collection.project_handle}</span>
+        <span class={styles.handle}>{collection.home?.name || collection.project_handle}</span>
       </div>
 
       <h3 class={styles.title}>{collection.name}</h3>

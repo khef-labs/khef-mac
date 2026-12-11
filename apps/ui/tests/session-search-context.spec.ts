@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test'
 
-const SESSION_ID = '78abc035-dcb1-420d-89cd-7617b469e1b7'
+const SESSION_ID = '00000000-0000-7000-8000-ac7a755e650f'
 const TARGET_TEXT = 'needle context anchor'
 
 function json(body: unknown) {
@@ -37,7 +37,7 @@ test('clicking a transcript search result opens and highlights it in context', a
         message_count: chunks.length,
         started_at: '2026-09-20T12:00:00.000Z',
         ended_at: '2026-09-20T12:10:00.000Z',
-        project: { id: '019bfb22-c7f9-7fa8-8383-9da68a0620aa', handle: 'khef', display_name: 'Khef', name: 'khef' },
+        project: { id: '00000000-0000-7000-8000-d8e010a2a2c0', handle: 'khef', display_name: 'Khef', name: 'khef' },
         assistant: { handle: 'codex-cli', name: 'Codex CLI' },
         file_path: `/tmp/${SESSION_ID}.jsonl`,
         status: 'ended',

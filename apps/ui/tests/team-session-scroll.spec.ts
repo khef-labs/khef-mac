@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test'
 
-const TEAM_ID = '2517b1b6-3982-4611-873c-ef1a085521b2'
-const SESSION_ID = '78abc035-dcb1-420d-89cd-7617b469e1b6'
+const TEAM_ID = '00000000-0000-7000-8000-624bf55df56f'
+const SESSION_ID = '00000000-0000-7000-8000-f5965e638a77'
 
 function json(body: unknown) {
   return { status: 200, contentType: 'application/json', body: JSON.stringify(body) }

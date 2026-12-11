@@ -16,7 +16,9 @@ INSERT INTO kdag.input_types (key, description, format) VALUES
   ('collection_handle', 'Collection handle to add imported memories to',                       'text'),
   ('session_id',        'Session id identifying a synced session (the JSONL filename; not always UUID-shaped)',  'text'),
   ('summary_input_chunk_count', 'Session chunk boundary the summary transcript was gathered from, computed at job-creation time; becomes session_summary_snapshots.chunk_count on completion (integer-as-text)', 'text'),
-  ('artifact_html',     'Raw HTML of a Claude Artifact to classify and import as a khef memory',              'text')
+  ('artifact_html',     'Raw HTML of a Claude Artifact to classify and import as a khef memory',              'text'),
+  ('mode',              'Artifact import mode: html (default), auto, or markdown',                         'text'),
+  ('source_type',       'Import source: claude-artifact (default) or claude-doc for connector HTML exports', 'text')
 ON CONFLICT (key) DO UPDATE SET
   description = EXCLUDED.description,
   format      = EXCLUDED.format;

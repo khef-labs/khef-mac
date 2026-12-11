@@ -80,6 +80,7 @@ test.describe('DBX sidebar right-click context menu', () => {
     await context.grantPermissions(['clipboard-read', 'clipboard-write'])
     await page.goto('/dbx')
     await page.waitForLoadState('domcontentloaded')
+      await page.getByRole('tab', { name: 'Saved queries', exact: true }).click()
 
     const row = page.getByTestId(`saved-query-row--${queryHandle}`)
     await expect(row).toBeVisible()
@@ -107,6 +108,7 @@ test.describe('DBX sidebar right-click context menu', () => {
     await context.grantPermissions(['clipboard-read', 'clipboard-write'])
     await page.goto('/dbx')
     await page.waitForLoadState('domcontentloaded')
+      await page.getByRole('tab', { name: 'Scripts', exact: true }).click()
 
     const row = page.getByTestId(`dbx-script-row--${scriptId}`)
     await expect(row).toBeVisible()
@@ -136,6 +138,7 @@ test.describe('DBX sidebar right-click context menu', () => {
     await page.setViewportSize({ width: 1280, height: 480 })
     await page.goto('/dbx')
     await page.waitForLoadState('domcontentloaded')
+      await page.getByRole('tab', { name: 'Scripts', exact: true }).click()
 
     const row = page.getByTestId(`dbx-script-row--${scriptId}`)
     await expect(row).toBeVisible()

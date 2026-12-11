@@ -58,7 +58,7 @@ describe('Hybrid memory search', () => {
     const res = await app.inject({
       method: 'POST',
       url: `/api/projects/${projectId}/memories`,
-      payload: { handle, title, content, type },
+      payload: { handle, title, content, type, ...(['context', 'pattern', 'commands'].includes(type) ? { parent_type: 'knowledge' } : {}) },
     });
     expect(res.statusCode).toBe(201);
     ids[handle] = JSON.parse(res.payload).memory.id;

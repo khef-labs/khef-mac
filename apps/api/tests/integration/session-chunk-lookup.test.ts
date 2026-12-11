@@ -8,8 +8,8 @@ process.env.DATABASE_URL = TEST_DATABASE_URL;
 import sessionSearchRoutes from '../../src/routes/session-search';
 
 const SESSION_ID = 'chunk-lookup-session';
-const CHUNK_ID = '5158e674-1227-4e17-ab3a-0d3d81bf577d';
-const MISSING_CHUNK_ID = '5158e674-1227-4e17-ab3a-0d3d81bf577e';
+const CHUNK_ID = '00000000-0000-7000-8000-4c871bc9c789';
+const MISSING_CHUNK_ID = '00000000-0000-7000-8000-c84059721b83';
 const PROJECT_HANDLE = 'chunk-lookup-project';
 
 describe('GET /api/sessions/chunks/:chunkId', () => {

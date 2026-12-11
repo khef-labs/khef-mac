@@ -8,15 +8,27 @@
 import type { FastifyPluginAsync } from 'fastify';
 import type { VectorResult, Collection } from '@khef/kvec';
 import pool from '../db/client';
+import { lexicalMemoryIds } from '../services/lexical-memory-search';
+import { urlComparisonKey } from '../utils/url-mentions';
+import { searchUrlMentions } from '../services/url-mention-search';
+import { listCollectionHomes } from '../services/collection-space';
+import { searchTeamSpace } from '../services/team-space-search';
+import { SemanticModeUnavailableError } from '../services/hybrid-memory-search';
 import { query } from '../db/client';
 import { buildCaseBoostPattern, normalizeWebsearchQuery } from '../utils/search-query';
 import { getHiddenProjectHandles } from '../utils/hidden-projects';
+import { relevanceDateTieSql, stripRecencyIntent } from '../utils/memory-search-concepts';
 import {
   hybridMemorySearch,
   shouldShortCircuitForIdentifier,
+  semanticDeadlineMs,
+  exactIdentifierSearchMeta,
+  type SearchMeta,
+  type DegradationReason,
 } from '../services/hybrid-memory-search';
 import {
   buildFallbackPlan,
+  shouldExpandSparseStrictQuery,
   matchSourceUnions,
   identifierMatchUnion,
   identifierTierExpr,
@@ -40,6 +52,19 @@ import {
 // ---------------------------------------------------------------------------
 // Query auto-splitting (same logic as vector-search.ts)
 // ---------------------------------------------------------------------------
+
+class UnifiedVectorTimeout extends Error {
+  constructor() { super('vector retrieval timed out'); }
+}
+
+/** One stalled vector backend must not hold healthy memory/fulltext groups. */
+async function withVectorDeadline<T>(run: () => Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
+  return new Promise<T>((resolve, reject) => {
+    timer = setTimeout(() => reject(new UnifiedVectorTimeout()), semanticDeadlineMs());
+    Promise.resolve().then(run).then(resolve, reject).finally(() => clearTimeout(timer));
+  });
+}
 
 const MAX_BIGRAMS = 5;
 
@@ -121,6 +146,7 @@ interface DocResult {
 }
 
 interface UnifiedSearchResult {
+  collections?: unknown[];
   memories: MemoryResult[];
   source_code: SourceResult[];
   commits: CommitResult[];
@@ -131,6 +157,8 @@ interface UnifiedSearchResult {
     duration_ms: number;
     backends: string[];
     errors: string[];
+    memory_search_meta?: SearchMeta;
+    collection_pagination?: { total_count: number; limit: number; offset: number; has_more: boolean };
   };
 }
 
@@ -227,11 +255,12 @@ async function searchMemories(
      */
     embedding?: number[];
     embedFailed?: boolean;
+    embedFailureReason?: DegradationReason;
     /** Prepared by the handler BEFORE the shared embed, so an exact identifier
      *  can suppress the embed entirely rather than discover it too late. */
     scope: MemoryScope;
   },
-): Promise<{ results: MemoryResult[]; degradation?: string }> {
+): Promise<{ results: MemoryResult[]; degradation?: string; searchMeta?: SearchMeta }> {
   // Scope and identifier verdict are prepared by the handler before the shared
   // embed decision — see prepareMemoryScope.
   const { filterClause, filterParams, unknownProject } = opts.scope;
@@ -241,6 +270,7 @@ async function searchMemories(
   // The shared embed is the ONLY embed. If it failed, this leg runs keyword-only
   // rather than letting the adapter embed the text again.
   const canRunSemantic = !shortCircuit && !opts.embedFailed && opts.embedding != null;
+  let lexicalCandidateLimit: number | undefined;
 
   const fusion = await hybridMemorySearch({
     requestedMode: canRunSemantic ? 'hybrid' : 'keyword',
@@ -250,22 +280,28 @@ async function searchMemories(
     filterClause,
     filterParams,
     runLexical: async ({ limit: depth }) => {
-      const ranked = await lexicalMemoryIds(q, filterClause, filterParams, depth);
+        const ranked = await lexicalMemoryIds(q, filterClause, filterParams, depth, limit => { lexicalCandidateLimit = limit; });
       return { rankedIds: ranked, exhausted: ranked.length < depth };
     },
     ...(canRunSemantic
-      ? { semanticSource: await getMemoriesCollection(), embedding: opts.embedding }
+      ? { loadSemanticSource: getMemoriesCollection, embedding: opts.embedding }
       : {}),
   });
 
   // Surface a degraded semantic leg. Without this the caller sees an apparently
   // healthy, complete memory answer and would conclude the corpus holds nothing
   // rather than that retrieval was impaired.
+  if (shortCircuit) fusion.searchMeta = exactIdentifierSearchMeta('hybrid');
+  else if (opts.embedFailed) fusion.searchMeta = {
+    requested_mode: 'hybrid', executed_mode: 'keyword', degraded: true,
+    reason: opts.embedFailureReason ?? 'semantic_unavailable', failure_stage: 'embedding',
+  };
+  if (lexicalCandidateLimit) fusion.searchMeta.lexical_candidate_limit = lexicalCandidateLimit;
   const degradation = fusion.searchMeta.degraded
-    ? `memories: semantic unavailable (${fusion.searchMeta.reason}) — keyword results only`
+    ? `memories: semantic unavailable (${fusion.searchMeta.reason}; stage: ${fusion.searchMeta.failure_stage ?? 'unknown'}) — keyword results only`
     : undefined;
 
-  if (fusion.memoryIds.length === 0) return { results: [], degradation };
+  if (fusion.memoryIds.length === 0) return { results: [], degradation, searchMeta: fusion.searchMeta };
 
   const rows = await pool.query(`
     SELECT
@@ -310,117 +346,7 @@ async function searchMemories(
     })
     .filter(Boolean) as MemoryResult[];
 
-  return { results, degradation };
-}
-
-/**
- * Lexical candidate ids for the fusion leg.
- *
- * Deliberately reuses the shared ranking builder rather than the hand-rolled
- * `ts_rank` query this route used to carry, so identifier precedence, authority
- * weighting, and the title boost apply here exactly as they do on the memory
- * routes.
- */
-async function lexicalMemoryIds(
-  q: string,
-  filterClause: string,
-  filterParams: unknown[],
-  depth: number,
-): Promise<string[]> {
-  const params: unknown[] = [...filterParams];
-  const searchText = normalizeWebsearchQuery(q);
-  params.push(searchText);
-  const searchParamIndex = params.length;
-
-  const ctes = matchSourceUnions({
-    whereClause: filterClause,
-    searchQuery: `websearch_to_tsquery('english', $${searchParamIndex})`,
-    tagPattern: `$${searchParamIndex}`,
-    mode: 'all',
-  });
-
-  // Every component of the rank expression must match the memory routes, or the
-  // same query ranks differently here. Omitting the case boost and title bonus
-  // was measured as a real divergence: fused scores differed in the eighth
-  // decimal and swapped two adjacent results.
-  const casePattern = buildCaseBoostPattern(searchText);
-  let caseBoostParamIndex: number | null = null;
-  if (casePattern) {
-    params.push(casePattern);
-    caseBoostParamIndex = params.length;
-  }
-  const caseBoost = caseBoostExpr(caseBoostParamIndex);
-
-  const firstToken = titlePrefixToken(searchText);
-  let titlePrefixParamIndex: number | null = null;
-  if (firstToken) {
-    params.push(firstToken + '%');
-    titlePrefixParamIndex = params.length;
-  }
-  const titleBonus = titlePrefixBonusExpr(titlePrefixParamIndex);
-
-  params.push(normalizeIdentifier(q));
-  const normalizedParam = `$${params.length}`;
-  let uuidParam: string | null = null;
-  if (isUuidLike(q)) {
-    params.push(String(q).trim());
-    uuidParam = `$${params.length}`;
-  }
-  ctes.push(identifierMatchUnion({ whereClause: filterClause, normalizedParam, uuidParam }));
-
-  params.push(depth);
-
-  const sql = `
-    WITH matching_memories AS (
-      ${ctes.join(' UNION ')}
-    )
-    SELECT m.id,
-      ((MAX(mm.rank) ${caseBoost} ${titleBonus} ${identifierBonusExpr({ normalizedParam, uuidParam })}) * ${authorityModifierExpr()}) AS search_rank,
-      ${identifierTierExpr({ normalizedParam, uuidParam })} AS identifier_tier
-    FROM memories m
-    INNER JOIN matching_memories mm ON m.id = mm.id
-    INNER JOIN memory_types mt ON m.memory_type_id = mt.id
-    LEFT JOIN memory_type_statuses mts ON m.status_id = mts.id
-    GROUP BY m.id, mt.name, mts.status_value
-    ORDER BY identifier_tier DESC, search_rank DESC, m.updated_at DESC, m.id ASC
-    LIMIT $${params.length}
-  `;
-
-  const res = await pool.query<{ id: string }>(sql, params);
-  if (res.rows.length > 0) return res.rows.map((r) => r.id);
-
-  // Zero-result fallback, matching the dedicated routes. Without it a query that
-  // matches nothing strictly returned nothing here while the memory routes
-  // recovered results through per-token prefix expansion — the JSDoc above
-  // claims one ranking, and omitting this made that claim false.
-  const plan = buildFallbackPlan({
-    q,
-    mode: 'all',
-    filterClause,
-    filterParams: [...filterParams],
-  });
-  if (plan.tokens.length === 0) return [];
-
-  const fbParams: unknown[] = plan.params.slice();
-  fbParams.push(depth);
-
-  const fbSql = `
-    WITH matching_memories AS (
-      ${plan.ctes.join(' UNION ')}
-    )
-    SELECT m.id,
-      ((MAX(mm.rank) ${plan.titleBonusExpr}) * ${authorityModifierExpr()}) AS search_rank
-    FROM memories m
-    INNER JOIN matching_memories mm ON m.id = mm.id
-    INNER JOIN memory_types mt ON m.memory_type_id = mt.id
-    LEFT JOIN memory_type_statuses mts ON m.status_id = mts.id
-    GROUP BY m.id, mt.name, mts.status_value
-    ORDER BY search_rank DESC, m.updated_at DESC, m.id ASC
-    LIMIT $${fbParams.length}
-  `;
-
-  const fb = await pool.query<{ id: string }>(fbSql, fbParams);
-  return fb.rows.map((r) => r.id);
+  return { results, degradation, searchMeta: fusion.searchMeta };
 }
 
 /**
@@ -429,8 +355,9 @@ async function lexicalMemoryIds(
  */
 async function searchSourceCode(
   q: string,
-  opts: { repo?: string; limit: number; embedding?: number[] },
+  opts: { repo?: string; limit: number; embedding?: number[]; embedFailed?: boolean },
 ): Promise<SourceResult[]> {
+  if (opts.embedFailed) return [];
   const collection = await getSourceCollection();
   if (!collection) return [];
 
@@ -520,8 +447,9 @@ async function searchSourceCode(
  */
 async function searchCommits(
   q: string,
-  opts: { repo?: string; limit: number; embedding?: number[] },
+  opts: { repo?: string; limit: number; embedding?: number[]; embedFailed?: boolean },
 ): Promise<CommitResult[]> {
+  if (opts.embedFailed) return [];
   const collection = await getCommitsCollection();
   if (!collection) return [];
 
@@ -577,7 +505,7 @@ async function searchCommits(
  */
 async function searchSessions(
   q: string,
-  opts: { project?: string; limit: number; excludeSessionId?: string; embedding?: number[] },
+  opts: { project?: string; limit: number; excludeSessionId?: string; embedding?: number[]; embedFailed?: boolean; onSemanticFailure?: () => void },
 ): Promise<SessionResult[]> {
   // --- Fulltext (PostgreSQL tsquery) ---
   const fulltextPromise = (async (): Promise<SessionResult[]> => {
@@ -633,7 +561,8 @@ async function searchSessions(
   })();
 
   // --- Semantic (vector) ---
-  const semanticPromise = (async (): Promise<SessionResult[]> => {
+  const semanticPromise = withVectorDeadline(async (): Promise<SessionResult[]> => {
+    if (opts.embedFailed) return [];
     const collection = await getSessionsCollection();
     const filter: Record<string, unknown> = {};
     if (opts.project) filter.project_dir = opts.project;
@@ -672,7 +601,7 @@ async function searchSessions(
       return mapped.filter(r => r.session_id !== opts.excludeSessionId).slice(0, opts.limit);
     }
     return mapped;
-  })();
+  }).catch(() => { opts.onSemanticFailure?.(); return [] as SessionResult[]; });
 
   const [fulltextResults, semanticResults] = await Promise.all([fulltextPromise, semanticPromise]);
 
@@ -699,8 +628,9 @@ async function searchSessions(
  */
 async function searchDocs(
   q: string,
-  opts: { project?: string; limit: number; embedding?: number[] },
+  opts: { project?: string; limit: number; embedding?: number[]; embedFailed?: boolean },
 ): Promise<DocResult[]> {
+  if (opts.embedFailed) return [];
   const collection = await getOrCreateDocsCollection();
 
   const filter: Record<string, unknown> = {};
@@ -770,6 +700,10 @@ const unifiedSearch: FastifyPluginAsync = async (fastify) => {
       limit?: number | string;
       backends?: string; // comma-separated: memories,source,commits,sessions,docs
       exclude_session_id?: string;
+      offset?: number | string;
+      project_ids?: string;
+        team_id?: string;
+        mode?: 'keyword' | 'semantic' | 'hybrid';
     };
   }>('/', async (request, reply) => {
     const { q, project, repo, exclude_session_id } = request.query;
@@ -783,14 +717,45 @@ const unifiedSearch: FastifyPluginAsync = async (fastify) => {
 
     const requestedBackends = request.query.backends
       ? new Set(request.query.backends.split(',').map(b => b.trim()))
-      : new Set(['memories', 'source', 'commits', 'sessions', 'docs']);
-    const supportedBackends = new Set(['memories', 'source', 'commits', 'sessions', 'docs']);
+      : new Set(['memories', 'source', 'commits', 'sessions', 'docs', 'collections']);
+    const supportedBackends = new Set(['memories', 'source', 'commits', 'sessions', 'docs', 'collections']);
     const unsupported = [...requestedBackends].filter(b => !supportedBackends.has(b));
     if (unsupported.length > 0) {
       return reply.status(400).send({ error: `Unsupported search backend: ${unsupported.join(', ')}` });
     }
 
     const start = Date.now();
+    const projectIds = request.query.project_ids?.split(',').filter(Boolean);
+    if (projectIds?.some(value => !isUuidLike(value))) return reply.code(400).send({ error: 'project_ids must contain UUIDs' });
+    if (request.query.team_id) {
+      const offset = Number(request.query.offset ?? 0);
+      if (!isUuidLike(request.query.team_id) || !Number.isInteger(limit) || limit < 1 || limit > 100 ||
+          !Number.isInteger(offset) || offset < 0 || (request.query.mode && !['keyword','hybrid','semantic'].includes(request.query.mode))) {
+        return reply.code(400).send({ error: 'Invalid team search options' });
+      }
+      try {
+        const result = await searchTeamSpace(q, { teamId: request.query.team_id, project, projectIds,mode: request.query.mode ?? 'keyword',
+          limit, offset, backends: requestedBackends });
+        return { ...result, meta: { ...result.meta, duration_ms: Date.now() - start } };
+      } catch (error) {
+        if (error instanceof SemanticModeUnavailableError) return reply.code(503).send({ error: error.message,
+          search_meta: { requested_mode: 'semantic', executed_mode: 'unavailable', degraded: true, reason: error.reason, failure_stage: error.stage } });
+        throw error;
+      }
+    }
+    if (urlComparisonKey(q)) {
+      const offset = Number(request.query.offset ?? 0);
+      const projectIds = request.query.project_ids?.split(',').filter(Boolean);
+      if (!Number.isInteger(limit) || limit < 1 || limit > 100 ||
+          !Number.isInteger(offset) || offset < 0 ||
+          projectIds?.some(id => !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id))) {
+        return reply.status(400).send({ error: 'Invalid URL search pagination or project_ids' });
+      }
+      const response = await searchUrlMentions(q, {
+        project, projectIds, backends: requestedBackends, limit, offset, excludeSessionId: exclude_session_id,
+      });
+      return { ...response, meta: { ...response.meta, duration_ms: Date.now() - start } };
+    }
     const errors: string[] = [];
     const activeBackends: string[] = [];
 
@@ -823,10 +788,11 @@ const unifiedSearch: FastifyPluginAsync = async (fastify) => {
     const embedNow = async (): Promise<void> => {
       try {
         const kvec = getKvec();
-        const [emb] = await kvec.getEmbedder().embed([q]);
+        const [emb] = await withVectorDeadline(() => kvec.getEmbedder().embed([q]));
         embedding = emb;
       } catch (err: any) {
-        errors.push(`embed: ${err.message}`);
+        embedFailureReason = err instanceof UnifiedVectorTimeout ? 'semantic_timeout' : 'semantic_unavailable';
+        errors.push(`embed: ${embedFailureReason} (embedding)`);
         // Recorded explicitly so downstream legs can tell "attempt failed" from
         // "never attempted". Continue — keyword/fulltext backends still work.
         embedFailed = true;
@@ -835,6 +801,9 @@ const unifiedSearch: FastifyPluginAsync = async (fastify) => {
 
     let embedding: number[] | undefined;
     let embedFailed = false;
+    let embedFailureReason: DegradationReason | undefined;
+    let memorySearchMeta: SearchMeta | undefined;
+    let collectionPagination: UnifiedSearchResult['meta']['collection_pagination'];
 
     // Concurrent when anything else needs the vector; sequential only when the
     // memory verdict is the sole input to the decision.
@@ -871,6 +840,12 @@ const unifiedSearch: FastifyPluginAsync = async (fastify) => {
 
     // Build parallel search promises
     const promises: Record<string, Promise<unknown>> = {};
+    if (requestedBackends.has('collections')) {
+      activeBackends.push('collections');
+      promises.collections = listCollectionHomes({ q, project,projectIds,limit: Math.max(1, Math.min(100, limit)),offset: Math.max(0,Number(request.query.offset ?? 0)) })
+        .then(result => { collectionPagination = result.pagination; return result.collections; })
+        .catch(() => { errors.push('collections: lookup unavailable'); return []; });
+    }
 
     if (requestedBackends.has('memories')) {
       activeBackends.push('memories');
@@ -883,9 +858,10 @@ const unifiedSearch: FastifyPluginAsync = async (fastify) => {
           // rest of the fan-out still answers.
           return { results: [] as MemoryResult[], degradation: error ?? undefined };
         }
-        return searchMemories(q, { limit, embedding, embedFailed, scope });
+          return searchMemories(q, { limit, embedding, embedFailed, embedFailureReason, scope });
       })()
-        .then(({ results, degradation }) => {
+          .then(({ results, degradation, searchMeta }) => {
+            memorySearchMeta = searchMeta;
           // Bounded reason only — raw infrastructure text never reaches a caller.
           if (degradation) errors.push(degradation);
           return results;
@@ -895,25 +871,27 @@ const unifiedSearch: FastifyPluginAsync = async (fastify) => {
 
     if (requestedBackends.has('source')) {
       activeBackends.push('source_code');
-      promises.source_code = searchSourceCode(q, { repo, limit, embedding })
+      promises.source_code = withVectorDeadline(() => searchSourceCode(q, { repo, limit, embedding, embedFailed }))
         .catch(err => { errors.push(`source: ${err.message}`); return []; });
     }
 
     if (requestedBackends.has('commits')) {
       activeBackends.push('commits');
-      promises.commits = searchCommits(q, { repo, limit, embedding })
+      promises.commits = withVectorDeadline(() => searchCommits(q, { repo, limit, embedding, embedFailed }))
         .catch(err => { errors.push(`commits: ${err.message}`); return []; });
     }
 
     if (requestedBackends.has('sessions')) {
       activeBackends.push('sessions');
-      promises.sessions = searchSessions(q, { project, limit, excludeSessionId: exclude_session_id, embedding })
+      promises.sessions = searchSessions(q, { project, limit, excludeSessionId: exclude_session_id, embedding, embedFailed,
+        onSemanticFailure: () => { errors.push('sessions: semantic retrieval unavailable; fulltext results retained'); },
+      })
         .catch(err => { errors.push(`sessions: ${err.message}`); return []; });
     }
 
     if (requestedBackends.has('docs')) {
       activeBackends.push('docs');
-      promises.docs = searchDocs(q, { project, limit, embedding })
+      promises.docs = withVectorDeadline(() => searchDocs(q, { project, limit, embedding, embedFailed }))
         .catch(err => { errors.push(`docs: ${err.message}`); return []; });
     }
 
@@ -926,6 +904,7 @@ const unifiedSearch: FastifyPluginAsync = async (fastify) => {
     const duration = Date.now() - start;
 
     const response: UnifiedSearchResult = {
+      collections: (results.collections as unknown[]) ?? [],
       memories: (results.memories as MemoryResult[]) ?? [],
       source_code: (results.source_code as SourceResult[]) ?? [],
       commits: (results.commits as CommitResult[]) ?? [],
@@ -936,6 +915,8 @@ const unifiedSearch: FastifyPluginAsync = async (fastify) => {
         duration_ms: duration,
         backends: activeBackends,
         errors,
+          ...(collectionPagination ? { collection_pagination: collectionPagination } : {}),
+          ...(memorySearchMeta ? { memory_search_meta: memorySearchMeta } : {}),
       },
     };
 

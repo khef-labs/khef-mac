@@ -1,6 +1,6 @@
 import { FastifyPluginAsync } from 'fastify';
 import type { PoolClient } from 'pg';
-import archiver from 'archiver';
+import { ZipArchive } from 'archiver';
 import { getClient, query } from '../db/client';
 import { saveSnapshot, saveSnapshotIfContentChanged } from '../services/snapshots';
 import { CreateMemoryInput, Memory, Comment, UpdateMemoryInput, FullMemoryInput, MemorySearchParams, PaginationMetadata, SearchMode, CompactMemory, RelationType, TagRef, ENTITY_TYPE } from '../types';
@@ -18,6 +18,7 @@ import {
 } from '../services/hybrid-memory-search';
 import { getMemoriesCollection } from '../services/kvec-service';
 import { SYNC_FLAGS_SELECT } from '../utils/sync-eligibility';
+import { fallbackOrderSql, relevanceDateTieSql, stripRecencyIntent, WEAK_STRICT_LIMIT } from '../utils/memory-search-concepts';
 import { sanitizeTags } from '../utils/tags';
 import { buildCaseBoostPattern, normalizeWebsearchQuery } from '../utils/search-query';
 import {
@@ -70,30 +71,13 @@ async function resolveMemoryTypeId(
       : { error: `Invalid memory type: ${parentType} > ${type}` };
   }
 
-  if (parentType === null) {
-    const result = await client.query<{ id: string }>(
-      'SELECT id FROM memory_types WHERE name = $1 AND parent_id IS NULL',
-      [type]
-    );
-    return result.rows[0]
-      ? { id: result.rows[0].id }
-      : { error: `Invalid standalone memory type: ${type}` };
-  }
-
-  const result = await client.query<{ id: string; parent_id: string | null }>(
-    `SELECT id, parent_id
-     FROM memory_types
-     WHERE name = $1
-     ORDER BY (parent_id IS NULL) DESC`,
+  const result = await client.query<{ id: string }>(
+    'SELECT id FROM memory_types WHERE name = $1 AND parent_id IS NULL',
     [type]
   );
-  if (result.rows.length === 0) return { error: `Invalid memory type: ${type}` };
-
-  const standalone = result.rows.find(row => row.parent_id === null);
-  if (standalone) return { id: standalone.id };
-  if (result.rows.length === 1) return { id: result.rows[0].id };
-
-  return { error: `Ambiguous memory type: ${type}. Provide parent_type to select a subtype.` };
+  return result.rows[0]
+    ? { id: result.rows[0].id }
+    : { error: `Standalone memory type not found: ${type}. To select a subtype, provide parent_type.` };
 }
 
 const chunkText = (text: string): string[] => {
@@ -173,7 +157,7 @@ function buildSeedFrontmatter(
 }
 
 function sendEmptyZip(reply: any, projectHandle: string) {
-  const archive = archiver('zip', { zlib: { level: 9 } });
+  const archive = new ZipArchive({ zlib: { level: 9 } });
   reply.raw.setHeader('Content-Type', 'application/zip');
   reply.raw.setHeader('Content-Disposition', `attachment; filename="${projectHandle}-export.zip"`);
   archive.pipe(reply.raw);
@@ -284,7 +268,7 @@ const projectMemoryRoutes: FastifyPluginAsync = async (fastify) => {
     // If search query is provided, use full-text search
     if (q && q.trim()) {
       // Rewrite literal `NOT word` to `-word` so websearch_to_tsquery honors it.
-      const searchText = normalizeWebsearchQuery(q);
+      const searchText = normalizeWebsearchQuery(stripRecencyIntent(q));
       // Build search conditions for CTE
       const searchConditions: string[] = [];
       searchConditions.push('m.project_id = $1');
@@ -498,7 +482,7 @@ const projectMemoryRoutes: FastifyPluginAsync = async (fastify) => {
         GROUP BY m.id, m.project_id, m.handle, m.title, m.content, m.memory_type_id, m.status_id,
                  m.status_updated_at, m.created_at, m.updated_at, mt.name, mt_parent.name, mt_parent.id, mts.status_value
         ${sortKey === 'relevance'
-          ? `ORDER BY identifier_tier DESC, search_rank DESC, m.updated_at DESC, m.id ASC`
+          ? `ORDER BY identifier_tier DESC, search_rank DESC, ${relevanceDateTieSql(String(q ?? ''))}`
           : sortKey === 'updated_at'
             ? `ORDER BY m.updated_at ${orderKey.toUpperCase()}, m.id ASC`
             : sortKey === 'created_at'
@@ -637,7 +621,7 @@ const projectMemoryRoutes: FastifyPluginAsync = async (fastify) => {
             ? `ORDER BY m.created_at ${orderKey.toUpperCase()}, m.id ASC`
             : sortKey === 'title'
               ? `ORDER BY m.title ${orderKey.toUpperCase()}, m.id ASC`
-              : `ORDER BY m.updated_at DESC, m.id ASC`}
+              : `ORDER BY ${relevanceDateTieSql(String(q ?? ''))}`}
         LIMIT $${params.length + 1} OFFSET $${params.length + 2}
       `;
       params.push(limitNum, offsetNum);
@@ -647,6 +631,7 @@ const projectMemoryRoutes: FastifyPluginAsync = async (fastify) => {
 
     let results: LexicalRow[] = [];
     let totalCount = 0;
+    let lexicalCandidateLimit: number | undefined;
 
     /**
      * Execute the lexical pass: strict query, count, and fallback.
@@ -686,7 +671,7 @@ const projectMemoryRoutes: FastifyPluginAsync = async (fastify) => {
           // incompletely. (An earlier comment here claimed count sources could not
           // drift because the UNION builder is shared — true of the builder, false
           // of the predicate fed into it.)
-          const searchText = normalizeWebsearchQuery(q);
+          const searchText = normalizeWebsearchQuery(stripRecencyIntent(q));
           const countParamsBase = fallbackFilterParams.slice();
           let countWhere = fallbackFilterClause !== null ? `${fallbackFilterClause} AND ` : '';
 
@@ -808,6 +793,13 @@ const projectMemoryRoutes: FastifyPluginAsync = async (fastify) => {
         isSearching && (totalCount === 0 || expandSparse) &&
         mode !== 'tags' && fallbackFilterClause !== null
       ) {
+        let strictRows = results;
+        if (expandSparse && totalCount > 0 && (lexicalOffset > 0 || results.length < totalCount) && lexicalPageParamIndex >= 0) {
+          const allStrictParams = params.slice();
+          allStrictParams[lexicalPageParamIndex] = WEAK_STRICT_LIMIT;
+          allStrictParams[lexicalPageParamIndex + 1] = 0;
+          strictRows = await query<LexicalRow>(sql, allStrictParams);
+        }
         const plan = buildFallbackPlan({
           q: String(q),
           mode,
@@ -815,13 +807,16 @@ const projectMemoryRoutes: FastifyPluginAsync = async (fastify) => {
           filterParams: fallbackFilterParams,
           outerFilters: { tag, handle: filterHandle, name: filterName },
           includeStrict: expandSparse,
+            strictIds: expandSparse ? strictRows.map(row => row.id) : undefined,
+            sort: sortKey, order: orderKey,
         });
         if (plan.tokens.length > 0) {
+          lexicalCandidateLimit = plan.conceptCandidateLimit;
           const fbParams: any[] = plan.params.slice();
           const fbCtes = plan.ctes;
           const titleBonusFbExpr = plan.titleBonusExpr;
           let strictTierExpr = '0';
-          if (expandSparse) {
+          if (expandSparse && !plan.conceptCandidateLimit) {
             let strictId = results[0]?.id;
             if (!strictId && lexicalPageParamIndex >= 0) {
               const firstPageParams = params.slice();
@@ -859,7 +854,7 @@ const projectMemoryRoutes: FastifyPluginAsync = async (fastify) => {
             LEFT JOIN memory_type_statuses mts ON m.status_id = mts.id
             GROUP BY m.id, m.project_id, m.handle, m.title, m.content, m.memory_type_id, m.status_id,
                      m.status_updated_at, m.created_at, m.updated_at, mt.name, mt_parent.name, mt_parent.id, mts.status_value
-            ORDER BY strict_match_tier DESC, identifier_tier DESC, search_rank DESC, m.updated_at DESC, m.id ASC
+            ${fallbackOrderSql(String(q), sortKey, orderKey)}
             LIMIT $${fbParams.length + 1} OFFSET $${fbParams.length + 2}
           `;
           // When fusing, the fallback is a lexical CANDIDATE source, not a page:
@@ -946,10 +941,11 @@ const projectMemoryRoutes: FastifyPluginAsync = async (fastify) => {
             const ranked = results.map((r) => r.id);
             return {
               rankedIds: ranked.slice(0, wantDepth),
-              exhausted: totalCount > 0 ? totalCount <= wantDepth : ranked.length < wantDepth,
+              exhausted: lexicalCandidateLimit && totalCount >= lexicalCandidateLimit
+                  ? false : totalCount > 0 ? totalCount <= wantDepth : ranked.length < wantDepth,
             };
           },
-          semanticSource: await getMemoriesCollection(),
+          loadSemanticSource: getMemoriesCollection,
         });
       } catch (err) {
         if (err instanceof SemanticModeUnavailableError) {
@@ -960,6 +956,7 @@ const projectMemoryRoutes: FastifyPluginAsync = async (fastify) => {
               executed_mode: retrievalMode,
               degraded: true,
               reason: err.reason,
+              failure_stage: err.stage,
             },
           });
         }
@@ -999,11 +996,16 @@ const projectMemoryRoutes: FastifyPluginAsync = async (fastify) => {
       fusedScoreById = new Map(fusion.results.map((r) => [r.memoryId, r.score]));
     }
 
+    if (lexicalCandidateLimit) {
+      searchMeta ??= { requested_mode: retrievalMode, executed_mode: 'keyword', degraded: false };
+      searchMeta.lexical_candidate_limit = lexicalCandidateLimit;
+    }
     const isCompact = compact === 'true';
 
     if (isCompact) {
       // Fetch tags for all memories in one query
       const memoryIds = results.map(r => r.id);
+
       const tagsMap = new Map<string, TagRef[]>();
 
       if (memoryIds.length > 0) {
@@ -1056,6 +1058,7 @@ const projectMemoryRoutes: FastifyPluginAsync = async (fastify) => {
         ...(searchMeta ? { search_meta: searchMeta } : {}),
         pagination: {
           total_count: totalCount,
+          ...(lexicalCandidateLimit && totalCount >= lexicalCandidateLimit ? { total_count_is_exact: false } : {}),
           // Keyed on fusion, not on search_meta: an exact-identifier request
           // carries search_meta but keeps the keyword count contract.
           ...(fusedScoreById ? { total_count_is_exact: fusedCountIsExact } : {}),
@@ -1105,6 +1108,7 @@ const projectMemoryRoutes: FastifyPluginAsync = async (fastify) => {
       ...(searchMeta ? { search_meta: searchMeta } : {}),
       pagination: {
         total_count: totalCount,
+          ...(lexicalCandidateLimit && totalCount >= lexicalCandidateLimit ? { total_count_is_exact: false } : {}),
         ...(fusedScoreById ? { total_count_is_exact: fusedCountIsExact } : {}),
         limit: limitNum,
         offset: offsetNum,
@@ -1348,11 +1352,11 @@ const projectMemoryRoutes: FastifyPluginAsync = async (fastify) => {
       await client.query('BEGIN');
 
       // Type names are scoped to their parent. Resolve them deterministically:
-      // explicit parent, standalone match, or a sole child match.
+      // explicit parent, or standalone match only.
       const typeResolution = await resolveMemoryTypeId(client, type, parent_type);
       if ('error' in typeResolution) {
         await client.query('ROLLBACK');
-        return reply.code(400).send({ error: typeResolution.error });
+        return reply.code(404).send({ error: typeResolution.error });
       }
       const memoryTypeId = typeResolution.id;
 
@@ -1510,7 +1514,7 @@ const projectMemoryRoutes: FastifyPluginAsync = async (fastify) => {
       const typeResolution = await resolveMemoryTypeId(client, type, parent_type);
       if ('error' in typeResolution) {
         await client.query('ROLLBACK');
-        return reply.code(400).send({ error: typeResolution.error });
+        return reply.code(404).send({ error: typeResolution.error });
       }
       const memoryTypeId = typeResolution.id;
       let statusIdToSet: string | null = null;
@@ -1746,7 +1750,7 @@ const projectMemoryRoutes: FastifyPluginAsync = async (fastify) => {
         const typeResolution = await resolveMemoryTypeId(client, type, parent_type);
         if ('error' in typeResolution) {
           await client.query('ROLLBACK');
-          return reply.code(400).send({ error: typeResolution.error });
+          return reply.code(404).send({ error: typeResolution.error });
         }
         nextMemoryTypeId = typeResolution.id;
         updateFields.push(`memory_type_id = $${paramIndex++}`);
@@ -2286,7 +2290,7 @@ const projectMemoryRoutes: FastifyPluginAsync = async (fastify) => {
 
     // Build zip
     const ext = format === 'docx' ? '.docx' : '.md';
-    const archive = archiver('zip', { zlib: { level: 9 } });
+    const archive = new ZipArchive({ zlib: { level: 9 } });
 
     reply.raw.setHeader('Content-Type', 'application/zip');
     reply.raw.setHeader('Content-Disposition', `attachment; filename="${project.handle}-export.zip"`);

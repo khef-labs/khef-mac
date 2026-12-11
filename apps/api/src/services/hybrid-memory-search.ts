@@ -21,8 +21,12 @@ import {
   SemanticUnavailableError,
   type SemanticCandidateOptions,
   type SemanticCandidateResult,
+  type SemanticFailureStage,
+  withSemanticAvailability,
 } from './memory-semantic-candidates';
 import { fuseRankings, computeCountSemantics, RRF_K, type FusedResult } from '../utils/rank-fusion';
+import { hasExplicitRecencyIntent } from '../utils/memory-search-concepts';
+import { query } from '../db/client';
 
 /** Milliseconds the semantic leg may take before the request degrades to
  *  keyword-only. The original 750 ms threshold was based on an M1 benchmark
@@ -32,7 +36,7 @@ import { fuseRankings, computeCountSemantics, RRF_K, type FusedResult } from '..
  *  leaving enough headroom for slower machines and cold local services. */
 export const SEMANTIC_DEADLINE_MS = 3_000;
 
-function semanticDeadlineMs(): number {
+export function semanticDeadlineMs(): number {
   const configured = Number(process.env.KHEF_SEMANTIC_DEADLINE_MS);
   return Number.isFinite(configured) && configured > 0
     ? configured
@@ -63,10 +67,12 @@ export type ExecutedMode = 'keyword' | 'semantic' | 'hybrid';
  */
 export class SemanticModeUnavailableError extends Error {
   readonly reason: DegradationReason;
-  constructor(reason: DegradationReason) {
+  readonly stage: SemanticFailureStage;
+  constructor(reason: DegradationReason, stage: SemanticFailureStage = 'unknown') {
     super(`semantic retrieval unavailable: ${reason}`);
     this.name = 'SemanticModeUnavailableError';
     this.reason = reason;
+    this.stage = stage;
   }
 }
 
@@ -75,6 +81,8 @@ export interface SearchMeta {
   executed_mode: ExecutedMode;
   degraded: boolean;
   reason?: DegradationReason;
+  failure_stage?: SemanticFailureStage;
+  lexical_candidate_limit?: number;
   /** True when an exact identifier match skipped semantic retrieval entirely.
    *  Not a degradation — the result universe is deliberately keyword-only. */
   exact_identifier_short_circuit?: boolean;
@@ -121,8 +129,9 @@ export interface HybridSearchOptions {
   runLexical: (opts: { limit: number }) => Promise<{ rankedIds: string[]; exhausted: boolean }>;
   /** Semantic candidate retrieval. Injected so tests can stall, fail, or fix
    *  ranks without the sidecar. */
-  runSemantic?: (opts: { limit: number }) => Promise<SemanticCandidateResult>;
+  runSemantic?: (opts: { limit: number; onStage: (stage: SemanticFailureStage) => void }) => Promise<SemanticCandidateResult>;
   semanticSource?: SemanticCandidateOptions['source'];
+  loadSemanticSource?: () => Promise<SemanticCandidateOptions['source']>;
   embedding?: number[] | null;
   pushdownFilter?: Record<string, unknown>;
   updatedAtById?: Map<string, number>;
@@ -137,6 +146,7 @@ export interface HybridSearchOptions {
    * the case where a caller wants tier ordering without the short circuit.
    */
   exactIdentifierIds?: string[];
+  contextPriorityById?: Map<string, number>;
 }
 
 /** Resolves to a sentinel instead of rejecting, so a timeout is a value the
@@ -171,9 +181,9 @@ function normalizeLexical(
   return { rankedIds: result.rankedIds.slice(0, candidateDepth), exhausted: false };
 }
 
-function withDeadline<T>(p: Promise<T>, ms: number): Promise<T | typeof TIMED_OUT> {
+function withDeadline<T>(p: Promise<T>, ms: number, onTimeout?: () => void): Promise<T | typeof TIMED_OUT> {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => resolve(TIMED_OUT), ms);
+    const timer = setTimeout(() => { onTimeout?.(); resolve(TIMED_OUT); }, ms);
     p.then(
       (v) => { clearTimeout(timer); resolve(v); },
       (e) => { clearTimeout(timer); reject(e); },
@@ -265,21 +275,33 @@ export async function hybridMemorySearch(
     : Promise.resolve().then(() => opts.runLexical({ limit: candidateDepth }));
 
   const semanticStarted = Date.now();
+  let semanticStage: SemanticFailureStage = 'unknown';
+  let deadlineStage: SemanticFailureStage = 'unknown';
+  const onStage = (stage: SemanticFailureStage) => { semanticStage = stage; };
   const semanticPromise: Promise<SemanticCandidateResult | typeof TIMED_OUT> | null =
     wantsSemantic
       ? withDeadline(
-          Promise.resolve().then(() => opts.runSemantic
-            ? opts.runSemantic({ limit: candidateDepth })
-            : getSemanticCandidates({
+            Promise.resolve().then(async () => {
+              if (opts.runSemantic) return opts.runSemantic({ limit: candidateDepth, onStage });
+              let source = opts.semanticSource;
+              if (!source && opts.loadSemanticSource) {
+                onStage('index');
+                source = await withSemanticAvailability(opts.loadSemanticSource, 'index');
+              }
+              return getSemanticCandidates({
                 q: opts.q,
                 embedding: opts.embedding,
                 limit: candidateDepth,
-                source: opts.semanticSource!,
+                  source: source!,
+                  onStage,
                 filterClause: opts.filterClause,
                 filterParams: opts.filterParams,
                 pushdownFilter: opts.pushdownFilter,
-              })),
+                  contextPriorityById: opts.contextPriorityById,
+                });
+            }),
           deadlineMs,
+            () => { deadlineStage = semanticStage; },
         )
       : null;
 
@@ -324,6 +346,7 @@ export async function hybridMemorySearch(
 
   let semanticResult: SemanticCandidateResult | null = null;
   let degradedReason: DegradationReason | undefined;
+    let failureStage: SemanticFailureStage | undefined;
   let semanticDurationMs: number | null = null;
 
   if (semanticOutcome) {
@@ -335,11 +358,13 @@ export async function hybridMemorySearch(
       // silently keyword-only one that looks healthy.
       if (semanticOutcome.reason instanceof SemanticUnavailableError) {
         degradedReason = 'semantic_unavailable';
+          failureStage = semanticOutcome.reason.stage;
       } else {
         throw semanticOutcome.reason;
       }
     } else if (semanticOutcome.value === TIMED_OUT) {
       degradedReason = 'semantic_timeout';
+        failureStage = deadlineStage;
     } else {
       semanticResult = semanticOutcome.value;
     }
@@ -349,7 +374,7 @@ export async function hybridMemorySearch(
   // executed_mode 'keyword' for a request that ran no lexical query would be
   // false, and an empty result would present failure as a legitimate answer.
   if (degradedReason && opts.requestedMode === 'semantic') {
-    throw new SemanticModeUnavailableError(degradedReason);
+      throw new SemanticModeUnavailableError(degradedReason, failureStage);
   }
 
   const lexical = normalizeLexical(lexicalOutcome.value, candidateDepth);
@@ -366,10 +391,22 @@ export async function hybridMemorySearch(
     });
   }
 
-  const fused = fuseRankings({
+    let tieDates = opts.updatedAtById;
+    if (hasExplicitRecencyIntent(opts.q)) {
+      const ids = [...new Set(sources.flatMap(source => source.rankedIds))];
+      if (ids.length > 0) {
+        const dates = await query<{ id: string; created_at: Date }>(
+          'SELECT id, created_at FROM memories WHERE id = ANY($1::uuid[])', [ids],
+        );
+        tieDates = new Map(dates.map(row => [row.id, new Date(row.created_at).getTime()]));
+      }
+    }
+    const fused = fuseRankings({
     sources,
     exactIdentifierIds: exactIds,
-    updatedAtById: opts.updatedAtById,
+      updatedAtById: tieDates,
+      preferRecencyOnScoreTie: hasExplicitRecencyIntent(opts.q),
+      contextPriorityById: opts.contextPriorityById,
   });
 
   const sourcesExhausted: boolean[] = [];
@@ -403,6 +440,7 @@ export async function hybridMemorySearch(
       executed_mode: executedMode,
       degraded: degradedReason !== undefined,
       ...(degradedReason ? { reason: degradedReason } : {}),
+        ...(failureStage ? { failure_stage: failureStage } : {}),
     },
     diagnostics: {
       lexicalCount: lexical.rankedIds.length,

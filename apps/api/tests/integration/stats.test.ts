@@ -96,7 +96,7 @@ describe('Stats Endpoint', () => {
     const memB = await app.inject({
       method: 'POST',
       url: `/api/projects/${projectId}/memories`,
-      payload: { handle: 'pat-1', title: 'Pattern 1', content: 'A pattern', type: 'pattern', tags: ['api'] },
+      payload: { handle: 'pat-1', title: 'Pattern 1', content: 'A pattern', type: 'pattern', parent_type: 'knowledge', tags: ['api'] },
     });
     const bId = JSON.parse(memB.payload).memory.id;
 

@@ -35,7 +35,7 @@ test('Kpic browses many folders in a searchable drawer and offers Trash-backed s
   let saveBody: any
   await page.route('**/api/image-browser/save-as-memory', async (route) => {
     saveBody = route.request().postDataJSON()
-    await route.fulfill({ json: { memory: { id: '01a146a0-c8ad-7d2a-9894-67e4227bf9ae', title: saveBody.title, project_id: 'user-id', handle: 'large-png', type: 'reference' }, file: { id: 'file-id', url: '/api/files/file-id', mime_type: 'image/png', size: 250000, converted: false } } })
+    await route.fulfill({ json: { memory: { id: '00000000-0000-7000-8000-076ee2b26596', title: saveBody.title, project_id: 'user-id', handle: 'large-png', type: 'reference' }, file: { id: 'file-id', url: '/api/files/file-id', mime_type: 'image/png', size: 250000, converted: false } } })
   })
   await page.route('**/api/image-browser/shrink', async (route) => {
     shrinkBody = route.request().postDataJSON()
@@ -108,5 +108,5 @@ test('Kpic browses many folders in a searchable drawer and offers Trash-backed s
   await saveDialog.getByRole('button', { name: 'Save memory' }).click()
   expect(saveBody).toEqual({ path: '/Users/test/Pictures/Large.png', project_id: 'user', title: 'Picture to remember' })
   await expect(saveDialog.getByText('Saved as memory')).toBeVisible()
-  await expect(saveDialog.getByRole('link', { name: 'Open memory' })).toHaveAttribute('href', '/memories/01a146a0-c8ad-7d2a-9894-67e4227bf9ae')
+  await expect(saveDialog.getByRole('link', { name: 'Open memory' })).toHaveAttribute('href', '/memories/00000000-0000-7000-8000-076ee2b26596')
 })

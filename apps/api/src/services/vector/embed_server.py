@@ -21,6 +21,7 @@ API:
 
 import argparse
 import contextlib
+import errno
 import gc
 import json
 import logging
@@ -453,24 +454,33 @@ def main():
     parser.add_argument('--model', default='all-mpnet-base-v2', help='Model name')
     args = parser.parse_args()
 
-    model_name = args.model
-    print(f'[embed-server] Loading model: {model_name}...')
-    with suppress_output():
-        model = SentenceTransformer(model_name)
-        # Get dimensions from a test embedding
-        test_emb = model.encode(['test'], convert_to_numpy=True)
-        dimensions = test_emb.shape[1]
-    print(f'[embed-server] Model loaded ({dimensions} dimensions, device {getattr(model, "device", "unknown")}, '
-          f'peak RSS {peak_rss_mb():.0f} MiB, memory cap {MAX_MEMORY_MB} MiB)')
-
-    server = HTTPServer((args.host, args.port), EmbedHandler)
-    print(f'[embed-server] Listening on http://{args.host}:{args.port}')
-
+    # Reserve the port before loading the model. A competing launcher must not
+    # repeatedly allocate an MPS model only to fail at bind time.
     try:
+        server = HTTPServer((args.host, args.port), EmbedHandler)
+    except OSError as error:
+        if error.errno != errno.EADDRINUSE:
+            raise
+        print(f'[embed-server] {args.host}:{args.port} is already in use; '
+              'stop the other launcher before retrying.', file=sys.stderr, flush=True)
+        raise SystemExit(78)
+
+    model_name = args.model
+    try:
+        print(f'[embed-server] Loading model: {model_name}...')
+        with suppress_output():
+            model = SentenceTransformer(model_name)
+            # Get dimensions from a test embedding
+            test_emb = model.encode(['test'], convert_to_numpy=True)
+            dimensions = test_emb.shape[1]
+        print(f'[embed-server] Model loaded ({dimensions} dimensions, device {getattr(model, "device", "unknown")}, '
+              f'peak RSS {peak_rss_mb():.0f} MiB, memory cap {MAX_MEMORY_MB} MiB)')
+        print(f'[embed-server] Listening on http://{args.host}:{args.port}')
         server.serve_forever()
     except KeyboardInterrupt:
         print('\n[embed-server] Shutting down...')
-        server.shutdown()
+    finally:
+        server.server_close()
 
 
 if __name__ == '__main__':

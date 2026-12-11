@@ -27,8 +27,8 @@ describe('diffDocs', () => {
 
 describe('docRefId', () => {
   it('extracts the UUID from a summary doc id', () => {
-    expect(docRefId('summary:019f7ae2-b80f-7a0b-93c1-2c6678923c28')).toBe(
-      '019f7ae2-b80f-7a0b-93c1-2c6678923c28'
+    expect(docRefId('summary:00000000-0000-7000-8000-1055559a64c7')).toBe(
+      '00000000-0000-7000-8000-1055559a64c7'
     );
   });
 

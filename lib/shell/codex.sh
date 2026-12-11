@@ -17,25 +17,39 @@
 # the context flags after user arguments so `resume <nickname>` is resolved by
 # codeks before Codex receives its own configuration options.
 codeks500() {
+    if [[ "$#" -eq 1 && "$1" == "resume" ]]; then
+        codexresume -c model_context_window=500000 \
+            -c model_auto_compact_token_limit=450000
+        return
+    fi
     "$KHEF_DIR/lib/shell/codeks.sh" "$@" \
         -c model_context_window=500000 \
         -c model_auto_compact_token_limit=450000
 }
 
 codeks1m() {
+    if [[ "$#" -eq 1 && "$1" == "resume" ]]; then
+        codexresume -c model_context_window=1000000 \
+            -c model_auto_compact_token_limit=900000
+        return
+    fi
     "$KHEF_DIR/lib/shell/codeks.sh" "$@" \
         -c model_context_window=1000000 \
         -c model_auto_compact_token_limit=900000
 }
 
 # Resume a recent Codex session for the current project.
-# Usage: codexresume [nickname-or-prefix]
+# Usage: codexresume [nickname-or-prefix] [Codex options...]
 #   codexresume        # list top 5 codex sessions, pick interactively
 #   codexresume xenia  # resume latest codex session with nickname "xenia"
 #   codexresume a1b2   # resume first session matching ID prefix
 codexresume() {
     trap 'echo ""; return 0' INT
-    local prefix="${1:-}"
+    local prefix=""
+    if [[ -n "${1:-}" && "$1" != -* ]]; then
+        prefix="$1"
+        shift
+    fi
     local project=$(basename "$(pwd)")
     local api="$KHEF_API/api"
     local codex_sessions_root="$HOME/.codex/sessions"
@@ -58,7 +72,7 @@ codexresume() {
 
         if [ -n "$nick_match" ]; then
             echo "Resuming: $prefix ($nick_match)"
-            "$codeks_bin" resume "$nick_match"
+            "$codeks_bin" resume "$nick_match" "$@"
             return
         fi
 
@@ -98,12 +112,12 @@ PY
 
             if [ -n "$prefix_match" ]; then
                 echo "Resuming: $prefix_match"
-                "$codeks_bin" resume "$prefix_match"
+                "$codeks_bin" resume "$prefix_match" "$@"
                 return
             fi
         fi
 
-        "$codeks_bin" resume "$prefix"
+        "$codeks_bin" resume "$prefix" "$@"
         return
     fi
 
@@ -118,7 +132,7 @@ PY
     fi
 
     local rows
-    rows=$(python3 - "$(pwd)" "$codex_sessions_root" <<'PY' 2>/dev/null
+    rows=$(python3 - "$(pwd)" "$codex_sessions_root" "${BASH_SOURCE[0]%/*}/session-model.py" <<'PY' 2>/dev/null
 import json
 import os
 import sys
@@ -127,6 +141,8 @@ from pathlib import Path
 
 cwd = sys.argv[1]
 root = Path(sys.argv[2])
+import runpy
+latest_settings = runpy.run_path(sys.argv[3])["latest_settings"]
 matches = []
 
 for path in root.rglob("*.jsonl"):
@@ -146,7 +162,11 @@ for path in root.rglob("*.jsonl"):
 
 for mtime, session_id, path in sorted(matches, reverse=True)[:5]:
     modified = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M")
-    print(f"{modified}\t{session_id}\t{path}")
+    try:
+        model_label = latest_settings(path, "codex-cli")
+    except OSError:
+        model_label = ""
+    print(f"{modified}\t{session_id}\t{path}\t{model_label}")
 PY
 )
 
@@ -160,7 +180,7 @@ PY
     session_ids=$(printf '%s\n' "$rows" | cut -f2 | paste -sd, -)
     # Local discovery already established exact cwd membership. Include hidden
     # projects so their explicitly requested session IDs can still be enriched.
-    api_sessions=$(curl -sf "$api/sessions?assistant=codex-cli&session_ids=$session_ids&limit=$count&includeHidden=true" 2>/dev/null || true)
+    api_sessions=$(curl -sf --connect-timeout 1 --max-time 3 "$api/sessions?assistant=codex-cli&session_ids=$session_ids&limit=$count&includeHidden=true" 2>/dev/null || true)
     if [ -n "$api_sessions" ] && printf '%s' "$api_sessions" | jq -e '.sessions | arrays' > /dev/null 2>&1; then
         api_available=1
     fi
@@ -183,7 +203,13 @@ PY
             nick=$(printf '%s' "$api_sessions" | jq -r --arg sid "$sid" \
                 '[.sessions[]? | select(.id == $sid) | .nickname][0] // empty' 2>/dev/null)
         fi
-        printf "  %2d) %s  %-14s %s\n" "$i" "$mod" "${nick:---}" "$sid"
+        local model_label
+        model_label=$(printf '%s' "$row" | cut -f4)
+        if [ -z "$model_label" ] && [ "$api_available" -eq 1 ]; then
+            model_label=$(printf '%s' "$api_sessions" | jq -r --arg sid "$sid" \
+                '[.sessions[]? | select(.id == $sid)][0] | "\(.current_model // "model unknown") \(.reasoning_effort // "effort unknown")"' 2>/dev/null)
+        fi
+        printf "  %2d) %s  %-14s %s  %s\n" "$i" "$mod" "${nick:---}" "$sid" "${model_label:-model unknown; effort unknown}"
 
         local display_row
         display_row=$(printf '%s\t%s' "$sid" "$nick")
@@ -208,7 +234,7 @@ PY
         session_id=$(printf '%s' "$selected" | cut -f1)
         nick=$(printf '%s' "$selected" | cut -f2)
         echo "Resuming: ${nick:+$nick }($session_id)"
-        "$codeks_bin" resume "$session_id"
+        "$codeks_bin" resume "$session_id" "$@"
     else
         echo "Invalid selection"
         return 1

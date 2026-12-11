@@ -5,6 +5,7 @@ import {
   uploadFile,
   exportMemory,
   saveMemoryToDrive,
+  type DriveFormat,
   convertXlsxToCsv,
   deleteMemory,
   setMemoryMetadataField,
@@ -224,7 +225,7 @@ export function useMemoryContentEditor({
     }
   }, [memory])
 
-  const handleExportDocx = useCallback(async () => {
+  const handleExportDocument = useCallback(async (format: 'docx' | 'pdf') => {
     if (!memory) return
     try {
       const diagramTheme = (memory.metadata?.['export-image-theme'] as DiagramTheme) || getDiagramTheme()
@@ -234,19 +235,20 @@ export function useMemoryContentEditor({
       const imageQuality = qualityStr ? (Number(qualityStr) as ImageQuality) : (getHighQualityRendering() ? getImageQuality() : undefined)
       const displayStr = memory.metadata?.['export-png-display-scale-percent']
       const displaySize = displayStr ? Number(displayStr) : (getHighQualityRendering() ? getDisplaySize() : undefined)
-      const result = await exportMemory(memory.id, 'docx', { diagramTheme, diagramScale, imageQuality, displaySize })
+      const result = await exportMemory(memory.id, format, { diagramTheme, diagramScale, imageQuality, displaySize })
       if ('blob' in result) {
         const url = URL.createObjectURL(result.blob)
         const a = document.createElement('a')
         a.href = url
-        a.download = `${memory.handle}-${exportTimestamp()}.docx`
+        a.download = `${memory.handle}-${exportTimestamp()}.${format}`
         document.body.appendChild(a)
         a.click()
         document.body.removeChild(a)
         URL.revokeObjectURL(url)
       }
     } catch (err) {
-      console.error('DOCX export failed:', err)
+      showToast(`Failed to export ${format.toUpperCase()}`)
+      console.error('Document export failed:', err)
     }
   }, [memory])
 
@@ -309,7 +311,7 @@ export function useMemoryContentEditor({
     }
   }, [memory])
 
-  const handleSaveToDrive = useCallback(async (format: 'markdown' | 'docx' | 'csv' | 'xlsx' | 'html') => {
+  const handleSaveToDrive = useCallback(async (format: DriveFormat) => {
     if (!memory) return
     const driveFolder = getSettings().drive.syncFolder
     if (!driveFolder) {
@@ -623,7 +625,7 @@ export function useMemoryContentEditor({
     handleCopyMarkdown,
     handleTogglePin,
     handleExportMarkdown,
-    handleExportDocx,
+    handleExportDocument,
     handleExportCsv,
     handleExportXlsx,
     handleExportHtml,

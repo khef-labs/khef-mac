@@ -5,6 +5,11 @@ ProjectsByIdFiles:
       - files
     summary: Upload a file
     description: Upload a file to a project. Supports images, PDFs, CSVs, and Office documents.
+    description: |
+      Upload a multipart file to project storage. Agents can use the upload_file
+      MCP tool with an absolute local file path to call this endpoint and receive
+      a hosted URL plus image/link Markdown for a memory. Text-import tools such
+      as create_memory_from_file do not upload binary images or attachments.
     parameters:
       - $ref: ../components/parameters.yaml#/ProjectId
     requestBody:

@@ -54,6 +54,17 @@ describe('memory watcher notifications', () => {
     ];
   }
 
+  function chromeRenderer(pid: number, bytes: number, type = 'renderer'): ProcessRow {
+    return {
+      pid,
+      ppid: 1,
+      mem: bytes,
+      cmprs: 0,
+      cpu: 0,
+      args: `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --type=${type}`,
+    };
+  }
+
   function useRss(totalBytes: number): void {
     __setMemoryWatcherProcessSourceForTest(async () => itermRows(totalBytes));
   }
@@ -75,16 +86,26 @@ describe('memory watcher notifications', () => {
        VALUES ('memory.watch.enabled', 'true', 'boolean')
        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`
     );
+    await client.query(
+      `INSERT INTO settings (key, value, value_type)
+       VALUES ('memory.chrome.renderer.warn_bytes', $1, 'number')
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+      [String(2 * GB)]
+    );
   });
 
   afterAll(async () => {
     __setMemoryWatcherProcessSourceForTest(null);
     clearNotification(id);
+    clearNotification('memory.chrome.renderer.5252');
+    clearNotification('memory.chrome.renderer.5253');
     await client.end();
   });
 
   beforeEach(() => {
     clearNotification(id);
+    clearNotification('memory.chrome.renderer.5252');
+    clearNotification('memory.chrome.renderer.5253');
     footprints.clear();
   });
 
@@ -232,6 +253,36 @@ describe('memory watcher notifications', () => {
     useRss(8 * GB);
     await __runMemoryWatcherTickForTest();
     expect(getNotification(id)).toBeUndefined();
+  });
+
+  it('warns on a heavy Chrome renderer but not a GPU process', async () => {
+    __setMemoryWatcherProcessSourceForTest(async () => [
+      chromeRenderer(5252, 2.5 * GB),
+      chromeRenderer(5253, 3 * GB, 'gpu-process'),
+    ]);
+    footprints.set(5252, 2.2 * GB);
+    await __runMemoryWatcherTickForTest();
+
+    const warning = getNotification('memory.chrome.renderer.5252');
+    expect(warning?.title).toBe('Chrome renderer above 2.00 GB');
+    expect(warning?.body).toContain('PID 5252');
+    expect(warning?.body).toContain('Chrome Task Manager');
+    expect(getNotification('memory.chrome.renderer.5253')).toBeUndefined();
+  });
+
+  it('uses the renderer physical footprint and clears its warning when it exits', async () => {
+    __setMemoryWatcherProcessSourceForTest(async () => [chromeRenderer(5252, 2.5 * GB)]);
+    footprints.set(5252, 1.7 * GB);
+    await __runMemoryWatcherTickForTest();
+    expect(getNotification('memory.chrome.renderer.5252')).toBeUndefined();
+
+    footprints.set(5252, 2.3 * GB);
+    await __runMemoryWatcherTickForTest();
+    expect(getNotification('memory.chrome.renderer.5252')).toBeTruthy();
+
+    __setMemoryWatcherProcessSourceForTest(async () => []);
+    await __runMemoryWatcherTickForTest();
+    expect(getNotification('memory.chrome.renderer.5252')).toBeUndefined();
   });
 
     it('does not start another process scan while one tick is still running', async () => {

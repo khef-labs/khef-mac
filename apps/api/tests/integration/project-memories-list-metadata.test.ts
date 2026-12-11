@@ -54,7 +54,7 @@ describe('Project Memories List — metadata in non-compact response', () => {
     const m1 = await app.inject({
       method: 'POST',
       url: `/api/projects/${projectId}/memories`,
-      payload: { handle: 'mem-with-meta', title: 'Has metadata', content: 'x', type: 'context' },
+      payload: { handle: 'mem-with-meta', title: 'Has metadata', content: 'x', type: 'context', parent_type: 'knowledge' },
     });
     memWithMetaId = JSON.parse(m1.body).memory.id;
     await app.inject({
@@ -71,7 +71,7 @@ describe('Project Memories List — metadata in non-compact response', () => {
     const m2 = await app.inject({
       method: 'POST',
       url: `/api/projects/${projectId}/memories`,
-      payload: { handle: 'mem-without-meta', title: 'No metadata', content: 'y', type: 'context' },
+      payload: { handle: 'mem-without-meta', title: 'No metadata', content: 'y', type: 'context', parent_type: 'knowledge' },
     });
     memWithoutMetaId = JSON.parse(m2.body).memory.id;
 
@@ -79,7 +79,7 @@ describe('Project Memories List — metadata in non-compact response', () => {
     const m3 = await app.inject({
       method: 'POST',
       url: `/api/projects/${projectId}/memories`,
-      payload: { handle: 'mem-mid', title: 'Mid', content: 'z', type: 'context' },
+      payload: { handle: 'mem-mid', title: 'Mid', content: 'z', type: 'context', parent_type: 'knowledge' },
     });
     memMidId = JSON.parse(m3.body).memory.id;
     await app.inject({
@@ -91,7 +91,7 @@ describe('Project Memories List — metadata in non-compact response', () => {
     const m4 = await app.inject({
       method: 'POST',
       url: `/api/projects/${projectId}/memories`,
-      payload: { handle: 'mem-last', title: 'Last', content: 'w', type: 'context' },
+      payload: { handle: 'mem-last', title: 'Last', content: 'w', type: 'context', parent_type: 'knowledge' },
     });
     memLastId = JSON.parse(m4.body).memory.id;
     await app.inject({

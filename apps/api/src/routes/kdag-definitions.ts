@@ -8,7 +8,7 @@ import { query, querySingle, getClient } from '../db/client';
 import { getHiddenDefinitionKeys } from '../utils/hidden-definitions';
 import { readFileSync, existsSync } from 'fs';
 import { resolve } from 'path';
-import archiver from 'archiver';
+import { ZipArchive } from 'archiver';
 import * as yaml from 'js-yaml';
 
 const REPO_ROOT = resolve(process.cwd(), '..', '..');
@@ -201,7 +201,7 @@ export default async function jobDefinitionRoutes(fastify: FastifyInstance) {
   });
 
   /**
-   * GET /:key - Get definition with steps and required inputs
+   * GET /:key - Get definition by key or UUID, with steps and required inputs
    */
   fastify.get('/:key', async (
     request: FastifyRequest<{ Params: { key: string } }>,
@@ -211,7 +211,7 @@ export default async function jobDefinitionRoutes(fastify: FastifyInstance) {
 
     const definition = await querySingle<any>(
       `SELECT id, key, name, description, is_system, is_favorite, created_at, updated_at
-       FROM kdag.job_definitions WHERE key = $1`,
+       FROM kdag.job_definitions WHERE key = $1 OR id::text = $1`,
       [key]
     );
 
@@ -764,7 +764,7 @@ export default async function jobDefinitionRoutes(fastify: FastifyInstance) {
       reply.type('application/zip');
       reply.header('Content-Disposition', `attachment; filename="${definition.key}-export.zip"`);
 
-      const archive = archiver('zip', { zlib: { level: 9 } });
+      const archive = new ZipArchive({ zlib: { level: 9 } });
       archive.on('error', (err: Error) => { throw err; });
 
       for (const file of files) {

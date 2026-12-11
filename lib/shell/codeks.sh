@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # codeks — Launch Codex CLI with khef session registration (codex khef session).
 #
-# Launches `codex` and concurrently watches ~/.codex/sessions/**/*.jsonl for
-# the freshly-created transcript whose session_meta.payload.cwd matches the
-# current working directory. Once found, registers it with khef using the
+# Launches `codex` and discovers the transcript held open by its process.
+# Once found, registers it with khef using the
 # real session UUID from session_meta.payload.id (no synthetic UUIDs).
 #
 # Usage: codeks [codex args...]
@@ -58,32 +57,30 @@ fi
 # for claude. Bare UUIDs and the no-arg interactive form pass straight through.
 
 # Resolve a khef nickname to the most recent codex session UUID.
-# Echoes the UUID on success, nothing on miss. Never errors out — callers
-# decide what to do with empty output.
+# Echoes the UUID on success, nothing on miss. Returns an error if the lookup fails.
 resolve_codex_nickname() {
   local nick="${1:-}"
   [ -z "$nick" ] && return 0
-  curl -sf "$API/api/sessions/by-nickname/$nick" 2>/dev/null | python3 -c "
-import sys, json
-try:
-    data = json.load(sys.stdin)
-    codex = [s for s in (data.get('sessions') or []) if s.get('assistant') == 'codex-cli']
-    if codex:
-        print(codex[-1].get('session_id') or '')
-except Exception:
-    pass
-" 2>/dev/null
+  curl -fsSG "$API/api/session-identities/resolve/for-resume" --data-urlencode "nickname=$nick" \
+    --data 'assistant=codex-cli' |
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["session_id"] or "")'
 }
 
 RESUME_SESSION_ID=""
 
-if [[ "${1:-}" == "resume" && -n "${2:-}" ]]; then
+# A leading option belongs to Codex's picker (for example -c or --last),
+# rather than naming a Khef identity. Context helpers append -c even when
+# the caller supplied only `resume`.
+if [[ "${1:-}" == "resume" && -n "${2:-}" && "${2:-}" != -* ]]; then
   # Pass through full UUIDs and any 8+ hex-char prefix unchanged.
   if [[ "$2" =~ ^[0-9a-f-]{8,}$ ]]; then
     RESUME_SESSION_ID="$2"
   else
     nick="$2"
-    resolved=$(resolve_codex_nickname "$nick")
+    if ! resolved=$(resolve_codex_nickname "$nick"); then
+      echo "codeks: failed to look up nickname '$nick' in Khef." >&2
+      exit 1
+    fi
     if [ -n "$resolved" ]; then
       printf "\033[0;90mResuming codex session: \033[1;36m%s\033[0m (%s)\n" "$nick" "$resolved"
       # Rewrite the args so the rest of the script + codex see the UUID.
@@ -97,14 +94,20 @@ if [[ "${1:-}" == "resume" && -n "${2:-}" ]]; then
   fi
 fi
 
+source "$(dirname "${BASH_SOURCE[0]}")/active-resume-guard.sh"
+if [ -n "$RESUME_SESSION_ID" ]; then
+  khef_confirm_active_resume "$API" codex-cli "$RESUME_SESSION_ID" || exit 1
+fi
+
 CWD="$(pwd)"
 TERM_SID="${ITERM_SESSION_ID:-}"
 TERM_SID="${TERM_SID##*:}"
 STATUS_FILE="${TMPDIR:-/tmp}/khef-codex-session-$$.env"
-# A zero-byte marker created at launch time. BSD find on macOS rejects
-# -newermt "@<epoch>", so we use -newer <marker> instead.
+# The Codex process closes its transcript between writes, so lsof cannot be
+# the only discovery path. Birth time keeps an older session in the same cwd
+# from being mistaken for this launch when its transcript is updated.
 TIME_MARKER="${TMPDIR:-/tmp}/khef-codex-marker-$$"
-: > "$TIME_MARKER"
+DISCOVERY_LOCK_HELD=0
 DISCOVERY_PID=""
 HEARTBEAT_INTERVAL_S="${KHEF_CODEX_HEARTBEAT_S:-30}"
 
@@ -158,6 +161,33 @@ update_iterm_session_vars() {
   set_iterm_user_var "codex_session_short" "$short_session_id"
   set_iterm_user_var "codex_nickname" "$nickname"
   set_iterm_user_var "codex_badge" "$badge"
+}
+
+# Serializing fresh launches in one cwd makes birth-time discovery attributable
+# even when Codex closes its JSONL between writes and native hooks are disabled.
+# lockf uses a kernel lock on an inherited descriptor: a killed wrapper releases
+# it automatically, with no stale-owner file or cleanup race.
+release_discovery_lock() {
+  [ "$DISCOVERY_LOCK_HELD" -eq 1 ] || return 0
+  exec 9>&-
+  DISCOVERY_LOCK_HELD=0
+}
+
+acquire_discovery_lock() {
+  local lock_root="${TMPDIR:-/tmp}/khef-codeks-launch-locks"
+  local key
+  local timeout="${KHEF_CODEKS_LOCK_WAIT_S:-20}"
+  [[ "$timeout" =~ ^[1-9][0-9]*$ ]] || timeout=20
+  mkdir -p "$lock_root"
+  key=$(printf '%s' "$CWD" | shasum -a 256 | cut -d' ' -f1)
+  exec 9> "$lock_root/$key.lock"
+  DISCOVERY_LOCK_HELD=1
+  if ! lockf -s -t "$timeout" 9; then
+    release_discovery_lock
+    echo "codeks: waited ${timeout}s for another launch in $CWD to identify its transcript; try again after that session starts or exits." >&2
+    return 1
+  fi
+  : > "$TIME_MARKER"
 }
 
 find_codex_session_file_by_id() {
@@ -268,9 +298,11 @@ register_session_with_retry() {
   set +e
   local match="$1"
 
-  while ! register_session_file "$match"; do
+  while kill -0 "$$" 2>/dev/null; do
+    if register_session_file "$match"; then return 0; fi
     sleep 5
   done
+  return 1
 }
 
 # --- Background heartbeat: keep the session marked active in khef ---
@@ -285,7 +317,8 @@ heartbeat_loop() {
   local interval="$3"
   local body
 
-  while sleep "$interval"; do
+  while kill -0 "$$" 2>/dev/null && sleep "$interval"; do
+    kill -0 "$$" 2>/dev/null || break
     body=$(printf '{"session_id":"%s","file_path":"%s","pid":%d' "$sid" "$file_path" "$$")
     if [ -n "$TERM_SID" ]; then
       body="${body},\"terminal_session_id\":\"${TERM_SID}\""
@@ -308,28 +341,64 @@ discover_session() {
   # offline, and registration must resume once the API comes back.
   while true; do
     sleep "$poll"
+      # The wrapper can be SIGKILLed while this background process holds the
+      # discovery lock. Exit so its inherited FD closes automatically.
+      kill -0 "$$" 2>/dev/null || return 0
     elapsed=$((elapsed + poll))
     # Gentle backoff so we don't hammer the filesystem
     if [ "$elapsed" -ge 10 ]; then poll=5
     elif [ "$elapsed" -ge 4 ]; then poll=2
     fi
 
-    local match=""
-    while IFS= read -r f; do
-      [ -f "$f" ] || continue
-      local meta_cwd
-      meta_cwd=$(head -n1 "$f" 2>/dev/null | json_field "payload.cwd")
-      if [ "$meta_cwd" = "$cwd" ]; then
-        match="$f"
-        break
-      fi
-    done < <(find "$CODEX_SESSIONS_ROOT" -type f -name '*.jsonl' -newer "$TIME_MARKER" 2>/dev/null)
+    local match="" child f meta_cwd
+    # A recently modified transcript in the same cwd may belong to another
+    # session. Only register a transcript actually open in our Codex child.
+    while IFS= read -r child; do
+      while IFS= read -r f; do
+        [[ "$f" == "$CODEX_SESSIONS_ROOT"/*.jsonl && -f "$f" ]] || continue
+        meta_cwd=$(head -n1 "$f" 2>/dev/null | json_field "payload.cwd")
+        if [ "$meta_cwd" = "$cwd" ]; then
+          match="$f"
+          break
+        fi
+      done < <(lsof -Fn -p "$child" 2>/dev/null | sed -n 's/^n//p')
+      [ -n "$match" ] && break
+    done < <(pgrep -P "$$" 2>/dev/null)
+
+    if [ -z "$match" ]; then
+      # A fresh Codex transcript may already be closed when lsof runs. The
+      # per-cwd launch lock ensures this wrapper is the only codeks process
+      # creating a new transcript after its marker. Birth time excludes older
+      # sessions still writing in the same directory.
+      match=$(find "$CODEX_SESSIONS_ROOT" -type f -name '*.jsonl' -newer "$TIME_MARKER" -print0 2>/dev/null | python3 -c '
+import json, os, sys
+
+marker, cwd = sys.argv[1:]
+born = os.stat(marker).st_birthtime
+matches = []
+for raw in sys.stdin.buffer.read().split(b"\0"):
+    if not raw:
+        continue
+    path = os.fsdecode(raw)
+    try:
+        if os.stat(path).st_birthtime < born:
+            continue
+        with open(path, encoding="utf-8") as fh:
+            payload = json.loads(fh.readline()).get("payload", {})
+        if payload.get("cwd") == cwd and payload.get("originator") != "codex_exec":
+            matches.append(path)
+    except (OSError, ValueError, TypeError):
+        continue
+if len(matches) == 1:
+    print(matches[0])
+' "$TIME_MARKER" "$cwd")
+    fi
 
     [ -z "$match" ] && continue
 
-    if register_session_file "$match"; then
-      return 0
-    fi
+    release_discovery_lock
+    register_session_with_retry "$match"
+    return 0
   done
 }
 
@@ -338,6 +407,7 @@ cleanup() {
   if [ -n "$DISCOVERY_PID" ]; then
     kill "$DISCOVERY_PID" 2>/dev/null || true
   fi
+  release_discovery_lock
   if [ -f "$STATUS_FILE" ]; then
     local sid nick heartbeat_pid voice_reporter_pid
     sid=$(grep '^KHEF_SESSION_ID=' "$STATUS_FILE" | cut -d= -f2- || true)
@@ -381,12 +451,16 @@ if [ -n "$RESUME_SESSION_ID" ]; then
     register_session_with_retry "$resume_file" &
     DISCOVERY_PID=$!
   else
+    acquire_discovery_lock
     discover_session "$CWD" &
     DISCOVERY_PID=$!
+    release_discovery_lock
   fi
 else
+  acquire_discovery_lock
   discover_session "$CWD" &
   DISCOVERY_PID=$!
+  release_discovery_lock
 fi
 
 # Hand the TTY to Codex. Discovery, registration, and deactivation all run

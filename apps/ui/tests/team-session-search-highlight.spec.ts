@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test'
 
-const TEAM_ID = '2517b1b6-3982-4611-873c-ef1a085521b2'
-const SESSION_ID = '78abc035-dcb1-420d-89cd-7617b469e1b6'
+const TEAM_ID = '00000000-0000-7000-8000-624bf55df56f'
+const SESSION_ID = '00000000-0000-7000-8000-f5965e638a77'
 
 function json(body: unknown) {
   return { status: 200, contentType: 'application/json', body: JSON.stringify(body) }
@@ -64,7 +64,7 @@ test('team session search highlights matches in parsed and raw transcript views'
     await expect(page.getByRole('button', { name: 'Save to memory' })).toBeVisible()
     await page.getByRole('button', { name: 'Reply with message' }).click()
     const reply = page.getByRole('dialog', { name: 'Reply with message' })
-    await expect(reply.getByRole('textbox', { name: 'Message' })).toHaveValue('> Find A+B in the report\n\n')
+    await expect(reply.getByRole('textbox', { name: 'Message' })).toHaveValue('Find A+B in the report\n\n')
     await reply.getByRole('textbox', { name: 'Message' }).press('Escape')
     await expect(reply).toHaveCount(0)
     await page.getByRole('button', { name: 'Back to results' }).click()

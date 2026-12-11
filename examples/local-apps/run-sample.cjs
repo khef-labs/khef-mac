@@ -1,0 +1,5 @@
+const path = require('node:path')
+const { spawnSync } = require('node:child_process')
+const tsx = require.resolve('tsx/cli', { paths: [path.resolve(__dirname, '../../apps/api')] })
+const result = spawnSync(process.execPath, [tsx, path.join(__dirname, 'sample/server.ts')], { stdio: 'inherit' })
+process.exitCode = result.status ?? (result.signal === 'SIGINT' ? 0 : 1)

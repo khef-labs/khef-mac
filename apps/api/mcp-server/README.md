@@ -1,5 +1,35 @@
 # khef MCP Server
 
+## Upload images, screenshots and attachments
+
+Use **`upload_file`** to upload a file from disk into Khef project storage. This is
+also the tool to find for **image upload**, **screenshot upload**, **photo**,
+**attachment**, or **embed image in memory** tasks. `create_memory_from_file` and
+`update_memory_from_file` read text; they do not upload binary files.
+
+```json
+{
+  "project_id": "khef",
+  "file_path": "/absolute/path/screenshot.png"
+}
+```
+
+The tool returns `id`, an absolute Khef-hosted `url`, the API `relative_url`, and
+ready-to-paste `markdown`. Insert that Markdown with `update_memory` or
+`update_memory_section` when embedding an image or linking an attachment; uploading
+does not change a memory automatically. File paths refer to the machine running
+the MCP server. PNG, JPEG, GIF and WebP images are supported; convert HEIC to PNG
+first. The existing API also supports PDF, text/CSV, Office, audio and video files.
+Use optional `mime_type` for extensionless files. The API enforces its configured
+size limit (500MB hard cap). Uploads stream from disk without embedding base64 data
+in the tool response. Errors are returned without automatic retries, avoiding
+duplicate uploads after an uncertain network result.
+
+After installing/building this MCP change, reload the session to refresh its tool
+inventory. The Khef API upload endpoint is already available; no API restart is
+needed for this wrapper.
+
+
 Model Context Protocol (MCP) server that enables AI agents to interact with the khef API for storing and retrieving project memories.
 
 ## Features

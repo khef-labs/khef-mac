@@ -124,7 +124,7 @@ export async function deliverLiveMessage(
     return { message, ...delivery, queued: false };
   }
   const message = await sendLiveMessage(fromSessionId, toSessionId, content, {
-    fromLabel: sender, nudgeText: inboxNudge(nudge), deliveryState: 'queued',
+    fromLabel: sender, nudgeText: nudge, deliveryState: 'queued',
   });
   const result = await flushLiveMessageSession(toSessionId);
   const current = (await checkLiveMessages(toSessionId, { peek: true, limit: 10000 })).find(m => m.id === message.id);
@@ -193,10 +193,6 @@ async function withDeliveryLease<T>(sessionId: string, run: () => Promise<T>): P
   }
 }
 
-function inboxNudge(text: string): string {
-  return text.includes('(use check_live_messages to read)') ? text : `${text} (use check_live_messages to read)`;
-}
-
 export async function flushLiveMessageSession(sessionId: string): Promise<LiveTerminalDelivery & { ids: string[] }> {
   return await withDeliveryLease(sessionId, () => flushPendingSession(sessionId))
     ?? { delivered: false, queued: true, ids: [], delivery_error: 'Waiting for recipient delivery.' };
@@ -237,7 +233,7 @@ async function flushPendingSession(
   if (!ids.length) return { delivered: false, queued: false, ids: [] };
   const single = messages.find(m => m.id === ids[0])!;
   const text = ids.length === 1
-    ? inboxNudge(single.nudge_text ?? buildNudge(single.content, single.from_label ?? single.from_session_id, { prefixShort: true }))
+      ? singleMessageNudge(single)
     : `${ids.length} live messages are waiting. Use check_live_messages to read them.`;
   const result = await deliverLiveNudge(sessionId, text, async () => {
     const pending = await checkLiveMessages(sessionId, { peek: true, limit: 10000 });
@@ -262,6 +258,15 @@ async function flushPendingSession(
     retry_at: retryAt,
   }, undefined, 'sending', attemptId);
   return { ...result, queued: result.queued || uncertain, ids };
+}
+
+function singleMessageNudge(message: LiveMessage): string {
+  const nudge = message.nudge_text ?? buildNudge(message.content, message.from_label ?? message.from_session_id, { prefixShort: true });
+  // Older queued messages stored this suffix even when their full text was shown.
+  if (message.content.replace(/\s+/g, ' ').trim().length <= NUDGE_SHORT_THRESHOLD) {
+    return nudge.replace(/ \(use check_live_messages to read\)$/, '');
+  }
+  return nudge;
 }
 
 let worker: ReturnType<typeof setTimeout> | undefined;

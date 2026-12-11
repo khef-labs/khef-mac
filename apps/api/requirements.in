@@ -1,0 +1,12 @@
+# Direct Python dependencies. Regenerate requirements.txt with npm run python:lock.
+
+# Local embedding service
+sentence-transformers>=2.2.0
+torch>=2.0.0
+python-dotenv>=1.0.0
+
+# AST-aware source code chunking
+llama-index-core>=0.12.0
+# Keep bundled offline grammars and tree_sitter.Parser compatibility for CodeSplitter.
+# Newer releases download grammars on demand; 2.x also removes get_parser.
+tree-sitter-language-pack>=0.6.0,<1

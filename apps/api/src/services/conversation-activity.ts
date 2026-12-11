@@ -35,9 +35,11 @@ function humanPrompt(entry: any): boolean {
   const hasImage = blocks.some((block) => ['image', 'input_image'].includes(block?.type));
   if (!text && !hasImage) return false; // Tool results are also user-role records.
 
-  // Terminal delivery and session bootstrap can look like user turns in JSONL.
-  // A voice prompt marked by Khef is an actual message sent by Roger.
-  if (!text.includes('[khef-voice:') && /^(Live message from |Message from )/.test(text)) return false;
+  // Delivered Khef UI, Voice, and inter-session messages are conversation
+  // activity. Scheduled/system nudges must not activate a session.
+  if (/^(?:Live message from |Message from )(?:kdag(?:\s|\(|:)|system:)/i.test(text)) return false;
+  // Claude records the session menu's summary-load prompt as a slash command.
+  if (entry.type === 'user' && /^(?:<command-message>get-session-summary<\/command-message>\s*)?<command-name>\/get-session-summary<\/command-name>/.test(text)) return true;
   if (/^(?:\d+ live messages are waiting\.|<command-name>|<command-message>|<local-command-stdout>|<local-command-caveat>)/.test(text)) return false;
   if (/^(# AGENTS\.md instructions for|<environment_context>)/.test(text)) return false;
   return true;

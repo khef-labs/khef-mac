@@ -171,6 +171,11 @@ export async function createKapiRequest(
   return res.request
 }
 
+export async function duplicateKapiRequest(id: string): Promise<KapiRequest> {
+  const res = await client.post(`kapi/requests/${id}/duplicate`).json<{ request: KapiRequest }>()
+  return res.request
+}
+
 export async function updateKapiRequest(
   id: string,
   input: Partial<KapiRequest>

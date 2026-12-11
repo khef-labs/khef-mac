@@ -1,3 +1,4 @@
+import { selectionPosition } from './memory-page/selectionPosition'
 import { useState, useEffect, useCallback, useRef, useMemo } from 'preact/hooks'
 import { useLocation, useSearch } from 'wouter-preact'
 import { AlertTriangle } from 'lucide-preact'
@@ -127,7 +128,7 @@ export function MemoryPage({ id }: Props) {
   const tts = useSpeechSynthesis()
 
   // Highlight the current block being read aloud
-  useTtsHighlight(contentRef, tts.isSpeaking, tts.currentChunkIndex, tts.chunks, tts.spokenCharIndex)
+  useTtsHighlight(contentRef, tts.isSpeaking && !isReadingOpen, tts.currentChunkIndex, tts.chunks, tts.spokenCharIndex)
 
   const {
     collectionName,
@@ -231,8 +232,15 @@ export function MemoryPage({ id }: Props) {
     rawContent: memory?.content || '',
     contentRef,
     renderedContent: renderer.renderedContent,
-    initialComments: memory?.comments,
   })
+
+  const commentVersion = useRef({ id: '', updatedAt: '' })
+  useEffect(() => {
+    if (!memory || memory.id !== id) return
+    const previous = commentVersion.current
+    if (previous.id === memory.id && previous.updatedAt !== memory.updated_at) void comments.fetchComments()
+    commentVersion.current = { id: memory.id, updatedAt: memory.updated_at }
+  }, [memory?.id, memory?.updated_at, comments.fetchComments])
 
   // Stop speech when navigating to a different memory
   useEffect(() => {
@@ -266,7 +274,7 @@ export function MemoryPage({ id }: Props) {
         // Phase 2: Load project-dependent data in parallel
         const [memWithTags, proj, relationsData, graphData, typesData] = await Promise.all([
           // Re-fetch with project ID to get tags (only if we have projectId)
-          projectId ? getMemory(id, projectId, { comments: true }).catch(() => mem) : Promise.resolve(mem),
+          projectId ? getMemory(id, projectId).catch(() => mem) : Promise.resolve(mem),
           projectId ? getProject(projectId).catch(() => null) : Promise.resolve(null),
           isValidUuid ? getMemoryRelations(id).catch(() => []) : Promise.resolve([]),
           isValidUuid ? getMemoryGraph(id, { depth: 1, compact: true, max_nodes: 10 }).catch(() => null) : Promise.resolve(null),
@@ -360,13 +368,8 @@ export function MemoryPage({ id }: Props) {
           setFloatingButtonPos(null)
           return
         }
-        const range = sel.getRangeAt(0)
-        const rect = range.getBoundingClientRect()
-        const containerRect = container.getBoundingClientRect()
-        setFloatingButtonPos({
-          x: rect.left - containerRect.left + rect.width / 2,
-          y: rect.top - containerRect.top - 8,
-        })
+        const anchor = selectionPosition(container, sel.getRangeAt(0))
+        setFloatingButtonPos({ x: anchor.x, y: anchor.top - 8 })
       })
     }
 
@@ -432,12 +435,12 @@ export function MemoryPage({ id }: Props) {
         data.anchor_prefix = comments.pendingAnchor.anchor_prefix
         data.anchor_suffix = comments.pendingAnchor.anchor_suffix
       }
-      await createComment(id, data)
+      const created = await createComment(id, data)
       setInlineCommentPos(null)
       inlineCommentOpenRef.current = false
       setInlineCommentInput('')
       comments.clearAnchor()
-      comments.fetchComments()
+      comments.fetchComments(created.id)
     } catch {
       // Fall through — error is shown in the bottom section
     } finally {
@@ -503,6 +506,7 @@ export function MemoryPage({ id }: Props) {
       requestedId={id}
       memoryId={memory.id}
       memoryType={memory.type}
+      sourceType={memory.metadata?.['external-source-type']}
       content={memory.content}
       renderFragment={renderer.renderSlideFragment}
       navPosition={navPosition}
@@ -524,6 +528,7 @@ export function MemoryPage({ id }: Props) {
       content={memory.content}
       html={renderer.renderedContent}
       contentStyleClass={renderer.contentStyleClass}
+      tts={tts}
       onClose={() => setIsReadingOpen(false)}
     />
   )

@@ -2,6 +2,7 @@ services:
   postgres:
     image: pgvector/pgvector:pg17
     container_name: ${POSTGRES_CONTAINER:-khef}
+    restart: unless-stopped
     shm_size: '256mb'
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
@@ -21,6 +22,7 @@ services:
   kroki:
     image: yuzutech/kroki
     container_name: khef-kroki
+    restart: unless-stopped
     depends_on:
       - kroki-mermaid
     environment:
@@ -31,12 +33,14 @@ services:
   kroki-mermaid:
     image: yuzutech/kroki-mermaid
     container_name: khef-kroki-mermaid
+    restart: unless-stopped
     expose:
       - "8002"
 
   redis:
     image: redis:7-alpine
     container_name: khef-redis
+    restart: unless-stopped
     ports:
       - "127.0.0.1:${REDIS_PORT:-6399}:6379"
     command: redis-server --maxmemory 64mb --maxmemory-policy allkeys-lru --save ""

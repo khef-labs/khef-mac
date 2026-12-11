@@ -105,6 +105,18 @@ describe('session tail parse (DBG-002 Phase 2)', () => {
     return r.rows[0];
   }
 
+  it('backfills unchanged files after an old API synced them without model settings', async () => {
+    const turn = JSON.parse(assistantLine(0,100));
+    turn.effort = 'medium';
+    writeFile([JSON.stringify(turn)]);
+    await syncOneSessionFile(FILE_PATH,await emptyProjectMap());
+    await client.query('UPDATE sessions SET current_model=NULL, reasoning_effort=NULL, model_settings_synced=false WHERE id=$1',[SESSION_UUID]);
+    const refreshed = await syncOneSessionFile(FILE_PATH,await emptyProjectMap());
+    expect(refreshed.skipped).toBe(false);
+    expect((await client.query('SELECT current_model,reasoning_effort,model_settings_synced FROM sessions WHERE id=$1',[SESSION_UUID])).rows[0]).toEqual({current_model:'claude-test',reasoning_effort:'medium',model_settings_synced:true});
+    expect((await syncOneSessionFile(FILE_PATH,await emptyProjectMap())).skipped).toBe(true);
+  });
+
   it('tail sync produces session_chunks identical to a full parse of the same file', async () => {
     const base = Array.from({ length: 8 }, (_, i) => assistantLine(i, 100));
     writeFile(base);

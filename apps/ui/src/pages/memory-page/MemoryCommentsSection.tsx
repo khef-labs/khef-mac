@@ -1,3 +1,4 @@
+import { CommentPagination, ReplyPagination } from '../../components/comments/CommentPagination'
 import { useState } from 'preact/hooks'
 import { Pencil, Copy, Check, Trash2, Send, ChevronDown, RotateCcw, User, Bot, MessageCircle, ChevronRight as ChevronRightIcon, FileText } from 'lucide-preact'
 import clsx from 'clsx'
@@ -56,8 +57,8 @@ export function MemoryCommentsSection({
               <span class={styles.commentCount} data-testid="comments--count">{snapshotComments.length}</span>
             )
           ) : (
-            comments.openThreads.length > 0 && (
-              <span class={styles.commentCount} data-testid="comments--count">{comments.openThreads.length}</span>
+            comments.openThreadCount > 0 && (
+              <span class={styles.commentCount} data-testid="comments--count">{comments.openThreadCount}</span>
             )
           )}
         </h2>
@@ -140,6 +141,7 @@ export function MemoryCommentsSection({
                       {thread.anchor_text && (
                         <button
                           class={styles.commentAnchorBadge}
+                          disabled={thread.anchor_valid === false}
                           onClick={() => comments.scrollToAnchor(thread)}
                           title="Click to scroll to anchored text"
                         >
@@ -225,6 +227,7 @@ export function MemoryCommentsSection({
               {/* Expanded replies */}
               {comments.isThreadExpanded(thread.id) && thread.replies.length > 0 && (
                 <div class={styles.repliesContainer}>
+                      <ReplyPagination comments={comments} parentId={thread.id} />
                   {thread.replies.map((reply) => (
                     <div key={reply.id} class={styles.replyItem} data-comment-id={reply.id}>
                       <span class={styles.replyArrow}>↳</span>
@@ -284,6 +287,7 @@ export function MemoryCommentsSection({
               {/* Reply input (shown when replying to this thread) */}
               {comments.replyingToId === thread.id && (
                 <div class={styles.repliesContainer}>
+                      <ReplyPagination comments={comments} parentId={thread.id} />
                   <div class={styles.replyInputArea}>
                     <div class={styles.replyInputRow}>
                       <textarea
@@ -323,7 +327,7 @@ export function MemoryCommentsSection({
       )}
 
       {/* Resolved threads (collapsible) */}
-      {comments.resolvedThreads.length > 0 && (
+      {comments.resolvedThreadCount > 0 && (
         <div class={styles.resolvedSection}>
           <div class={styles.resolvedHeader}>
             <button
@@ -337,16 +341,16 @@ export function MemoryCommentsSection({
                   transition: 'transform 0.15s',
                 }}
               />
-              {comments.resolvedThreads.length} resolved{' '}
+              {comments.resolvedThreadCount} resolved{' '}
               {comments.resolvedThreads.length !== 1 ? 'threads' : 'thread'}
             </button>
             <button
               class={styles.deleteResolvedButton}
               onClick={() => comments.deleteResolved()}
-              title="Delete all resolved comments"
+              title="Delete every resolved comment and all replies attached to it, including unloaded replies"
             >
               <Trash2 size={12} />
-              Delete resolved
+              Delete all resolved comments and their replies
             </button>
           </div>
           {comments.showResolved && (
@@ -362,6 +366,7 @@ export function MemoryCommentsSection({
                       {thread.anchor_text && (
                         <button
                           class={styles.commentAnchorBadge}
+                          disabled={thread.anchor_valid === false}
                           onClick={() => comments.scrollToAnchor(thread)}
                           title="Click to scroll to anchored text"
                         >
@@ -406,6 +411,7 @@ export function MemoryCommentsSection({
                   </div>
                   {comments.isThreadExpanded(thread.id) && thread.replies.length > 0 && (
                     <div class={styles.repliesContainer}>
+                      <ReplyPagination comments={comments} parentId={thread.id} />
                       {thread.replies.map((reply) => (
                         <div key={reply.id} class={clsx(styles.replyItem, styles.commentItemResolved)} data-comment-id={reply.id}>
                           <span class={styles.replyArrow}>↳</span>
@@ -500,6 +506,7 @@ export function MemoryCommentsSection({
                   </div>
                   {comments.isThreadExpanded(thread.id) && thread.replies.length > 0 && (
                     <div class={styles.repliesContainer}>
+                      <ReplyPagination comments={comments} parentId={thread.id} />
                       {thread.replies.map((reply) => (
                         <div key={reply.id} class={clsx(styles.replyItem, styles.commentItemOrphaned)} data-comment-id={reply.id}>
                           <span class={styles.replyArrow}>↳</span>
@@ -525,6 +532,7 @@ export function MemoryCommentsSection({
       )}
 
       {/* Comment input area (general, non-anchored) */}
+      <CommentPagination comments={comments} />
       <div class={styles.commentInputArea}>
         <div class={styles.commentInputRow}>
           <textarea

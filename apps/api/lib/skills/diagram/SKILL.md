@@ -13,12 +13,12 @@ Create richly styled diagrams as khef `diagram`-type memories using Mermaid, D2,
 2. **Pick the best language** based on diagram type (see Language Selection below)
 3. **Apply domain-aware color grouping** -- group entities/nodes by domain and assign a consistent color palette
 4. **Wrap content in a code fence** -- `` ```mermaid ``, `` ```d2 ``, `` ```plantuml ``, or `` ```graphviz ``
-5. **Verify it renders** -- POST to `/api/diagram/preview` (see Verifying a render below)
+5. **Verify and inspect the render** -- POST to `/api/diagram/preview`, then view the rendered diagram before saving (see Verifying a render below)
 6. **Save as a `diagram`-type memory** with descriptive handle, title, and relevant tags
 
 ## Verifying a render
 
-Check the diagram compiles before saving it. One call, no browser:
+Check that the diagram compiles before saving it:
 
 ```bash
 curl -s -X POST http://localhost:3201/api/diagram/preview \
@@ -27,6 +27,8 @@ curl -s -X POST http://localhost:3201/api/diagram/preview \
 ```
 
 A `422` with `"Failed to render"` means it did not compile; the message names the line and column.
+
+**Visual inspection is required.** A successful response only proves that Kroki produced an image. View the rendered SVG in the Khef preview or save a PNG from the configured Kroki gateway (`POST /<type>/png`) and open it with an image-viewing tool. Check that all nodes and labels appear, text is readable, nothing overlaps or clips, and colors have enough contrast. Fix visible problems and inspect the new render before saving. If the image cannot be viewed, report that visual validation was not completed; do not describe the diagram as visually checked.
 
 ### D2 architecture diagrams: switch the layout engine first
 
@@ -225,7 +227,7 @@ Follow these to avoid Kroki parse errors:
 
 - Always group related entities by domain before assigning colors
 - For ERDs with many tables, keep entity attribute blocks concise -- 4-6 key columns, not every field
-- Verify with `/api/diagram/preview` before saving; the khef UI preview works too but the curl is faster
+- Verify with `/api/diagram/preview` and visually inspect the rendered image before saving
 - For large ERDs, set `svg-max-width: 1250` in frontmatter for better readability
 - When the user describes a system, infer logical domain groupings and suggest colors
 - Sequence diagrams generally do not need custom colors -- Mermaid themes handle them

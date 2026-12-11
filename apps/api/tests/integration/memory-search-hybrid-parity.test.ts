@@ -71,7 +71,7 @@ describe('Hybrid search route parity', () => {
   const add = async (project: string, handle: string, title: string, content: string) => {
     const res = await app.inject({
       method: 'POST', url: `/api/projects/${project}/memories`,
-      payload: { handle, title, content, type: 'context' },
+      payload: { handle, title, content, type: 'context', parent_type: 'knowledge' },
     });
     expect(res.statusCode).toBe(201);
     ids[handle] = JSON.parse(res.payload).memory.id;

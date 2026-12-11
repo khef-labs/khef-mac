@@ -1,7 +1,8 @@
 import { useState, useEffect, useCallback } from 'preact/hooks'
 import { useLocation } from 'wouter-preact'
 import { ExternalLink, Link2, Loader2 } from 'lucide-preact'
-import { getCollectionBoard, getMemory, updateCollection, updateMemoryStatus, updateMemory, getProjectMemoryTypes, deleteMemory, removeFromCollection } from '../../lib/api'
+import { getCollectionBoard,
+  collectionPageUrl, getMemory, updateCollection, updateMemoryStatus, updateMemory, getProjectMemoryTypes, deleteMemory, removeFromCollection } from '../../lib/api'
 import { getFullTypeLabel } from '../../lib/memoryTypes'
 import { setNavContext } from '../../lib/navContext'
 import type { BoardColumn, CollectionMemoryItem } from '../../types'
@@ -229,7 +230,7 @@ export function BoardView({ projectId, collectionId, filterText, typeFilter, onB
     }))
 
     try {
-      await updateMemoryStatus(projectId, cardId, targetStatus)
+      await updateMemoryStatus(card.project_id || projectId, cardId, targetStatus)
       showToast(`Moved to ${columns.find(c => c.status_value === targetStatus)?.display_name || targetStatus}`)
     } catch (err) {
       // Rollback
@@ -261,7 +262,7 @@ export function BoardView({ projectId, collectionId, filterText, typeFilter, onB
       }
     } else {
       const allMemIds = columns.flatMap(col => col.memories.map(m => m.id))
-      const source = `/projects/${projectId}/collections/${collectionId}`
+      const source = collectionPageUrl(projectId,collectionId)
       setNavContext(allMemIds, mem.id, source)
       setLocation(`/memories/${mem.id}?context=collection&contextId=${collectionId}`)
     }
@@ -287,11 +288,11 @@ export function BoardView({ projectId, collectionId, filterText, typeFilter, onB
     }
     if (!card || card.type === type) return
     try {
-      const data = await getProjectMemoryTypes(projectId)
+      const data = await getProjectMemoryTypes(card.project_id || projectId)
       const info = data?.memory_types.find((t: any) => t.type === type)
       const statusValues = info?.statuses?.map((s: any) => s.value).filter(Boolean) || []
       const nextStatus = statusValues.includes(card.status) ? card.status : statusValues[0] || card.status
-      await updateMemory(projectId, memoryId, { type: type as any, status: nextStatus as any })
+      await updateMemory(card.project_id || projectId, memoryId, { type: type as any, status: nextStatus as any })
       // Reload board since type change may affect column grouping
       loadBoard()
       showToast(`Type changed to ${type}`)
@@ -323,7 +324,7 @@ export function BoardView({ projectId, collectionId, filterText, typeFilter, onB
       return updated
     })
     try {
-      await updateMemoryStatus(projectId, memoryId, status)
+      await updateMemoryStatus(prevColumns.flatMap(column => column.memories).find(row => row.id===memoryId)?.project_id || projectId, memoryId, status)
       showToast(`Status changed to ${status}`)
     } catch (err) {
       setColumns(prevColumns)
@@ -350,7 +351,7 @@ export function BoardView({ projectId, collectionId, filterText, typeFilter, onB
   const handleConfirmDelete = async () => {
     if (!deleteTarget) return
     try {
-      await deleteMemory(projectId, deleteTarget.id)
+      await deleteMemory(deleteTarget.project_id || projectId, deleteTarget.id)
       setColumns(cols => cols.map(col => ({
         ...col,
         memories: col.memories.filter(m => m.id !== deleteTarget.id),
@@ -380,7 +381,7 @@ export function BoardView({ projectId, collectionId, filterText, typeFilter, onB
       {contextMenu && (
         <CollectionCardMenu
           memory={contextMenu.memory}
-          projectId={projectId}
+          projectId={contextMenu.memory.project_id || projectId}
           position={contextMenu.position}
           onChangeType={handleContextTypeChange}
           onChangeStatus={handleContextStatusChange}

@@ -1,8 +1,9 @@
 import { expect, test } from '@playwright/test'
 
-const SESSION_ID = '78abc035-dcb1-420d-89cd-7617b469e1b6'
-const CHUNK_ID = '5158e674-1227-4e17-ab3a-0d3d81bf577d'
+const SESSION_ID = '00000000-0000-7000-8000-f5965e638a77'
+const CHUNK_ID = '00000000-0000-7000-8000-4c871bc9c789'
 const TURN_TEXT = 'Copy this exact turn text.'
+const LATER_TEXT = 'A distinct response after a tool call.'
 
 function json(body: unknown) {
   return { status: 200, contentType: 'application/json', body: JSON.stringify(body) }
@@ -47,7 +48,7 @@ test('turn context menu copies, saves, or replies to an addressable chunk', asyn
   await page.route('**/api/projects', (route) =>
     route.fulfill(json({
       projects: [{
-        id: '019bfb22-c7f9-7fa8-8383-9da68a0620aa',
+        id: '00000000-0000-7000-8000-d8e010a2a2c0',
         handle: 'khef',
         name: 'Khef',
         display_name: 'Khef',
@@ -72,8 +73,8 @@ test('turn context menu copies, saves, or replies to an addressable chunk', asyn
     createdMemory = route.request().postDataJSON()
     await route.fulfill(json({
       memory: {
-        id: '019fcb55-d90f-7658-8b4a-f28c4453879a',
-        project_id: '019bfb22-c7f9-7fa8-8383-9da68a0620aa',
+        id: '00000000-0000-7000-8000-fe793e6b2b53',
+        project_id: '00000000-0000-7000-8000-d8e010a2a2c0',
         ...createdMemory,
       },
     }))
@@ -87,12 +88,17 @@ test('turn context menu copies, saves, or replies to an addressable chunk', asyn
         message_count: 1,
         started_at: '2026-09-20T12:00:00.000Z',
         ended_at: '2026-09-20T12:01:00.000Z',
-        project: { id: '019bfb22-c7f9-7fa8-8383-9da68a0620aa', handle: 'khef', display_name: 'Khef', name: 'khef' },
+        project: { id: '00000000-0000-7000-8000-d8e010a2a2c0', handle: 'khef', display_name: 'Khef', name: 'khef' },
         assistant: { handle: 'codex-cli', name: 'Codex CLI' },
         file_path: `/tmp/${SESSION_ID}.jsonl`,
         status: 'active',
       },
-      chunks: [{ id: CHUNK_ID, chunk_index: 0, message_count: 1, content: `Assistant: ${TURN_TEXT}` }],
+        chunks: [{
+          id: CHUNK_ID,
+          chunk_index: 0,
+          message_count: 1,
+          content: `Assistant: ${TURN_TEXT}\n[Tool: functions.exec] hidden command\nAssistant: ${LATER_TEXT}`,
+        }],
     }))
   )
 
@@ -115,7 +121,7 @@ test('turn context menu copies, saves, or replies to an addressable chunk', asyn
 
   const dialog = page.getByRole('dialog', { name: 'Save to memory' })
   await expect(dialog).toBeVisible()
-  await expect(dialog.getByLabel('Project')).toHaveValue('019bfb22-c7f9-7fa8-8383-9da68a0620aa')
+  await expect(dialog.getByLabel('Project')).toHaveValue('00000000-0000-7000-8000-d8e010a2a2c0')
   await expect(dialog.getByLabel('Title')).toHaveValue(TURN_TEXT)
   await expect(dialog.getByLabel('Content')).toHaveValue(TURN_TEXT)
   await dialog.getByLabel('Tags').fill('session, useful')
@@ -138,34 +144,41 @@ test('turn context menu copies, saves, or replies to an addressable chunk', asyn
   const replyDialog = page.getByRole('dialog', { name: 'Reply with message' })
   await expect(replyDialog).toBeVisible()
   const messageInput = replyDialog.getByLabel('Message')
-  const quoted = `> ${TURN_TEXT}\n\n`
-  await expect(messageInput).toHaveValue(quoted)
+  const draft = `${TURN_TEXT}\n\n`
+  await expect(messageInput).toHaveValue(draft)
   await expect(replyDialog.getByRole('button', { name: 'Send message' })).toBeDisabled()
-  await messageInput.fill(`${quoted}Please review this correction.`)
+  await messageInput.fill(`${draft}Please review this correction.`)
   await replyDialog.click({ position: { x: 5, y: 5 } })
-  await expect(messageInput).toHaveValue(`${quoted}Please review this correction.`)
+  await expect(messageInput).toHaveValue(`${draft}Please review this correction.`)
   await page.keyboard.press('Escape')
   await expect(replyDialog).toBeHidden()
 
   await turn.click({ button: 'right' })
   await page.getByRole('button', { name: 'Reply with message' }).click()
-  await messageInput.fill(`${quoted}Please review this correction.`)
+  await messageInput.fill(`${draft}Please review this correction.`)
   await page.keyboard.press('Escape')
   await expect(replyDialog).toBeHidden()
 
   await turn.click({ button: 'right' })
   await page.getByRole('button', { name: 'Reply with message' }).click()
-  await messageInput.fill(`${quoted}Please review this correction.`)
+  await messageInput.fill(`${draft}Please review this correction.`)
   await replyDialog.getByRole('button', { name: 'Cancel' }).click()
   await expect(replyDialog).toBeHidden()
 
   await turn.click({ button: 'right' })
   await page.getByRole('button', { name: 'Reply with message' }).click()
-  await messageInput.fill(`${quoted}Please review this correction.`)
+  await messageInput.fill(`${draft}Please review this correction.`)
   await replyDialog.getByRole('button', { name: 'Send message' }).click()
   await expect(replyDialog).toBeHidden()
   await expect.poll(() => sentMessage).toEqual({
     from_session_id: 'khef-ui',
-    content: `${quoted}Please review this correction.`.trim(),
+    content: `${draft}Please review this correction.`.trim(),
   })
+
+    await page.getByPlaceholder('Search messages...').fill('distinct response')
+    await page.getByText(LATER_TEXT, { exact: false }).click()
+    const target = page.locator('[class*="searchContextTarget"]')
+    await expect(target).toContainText(LATER_TEXT)
+    await page.getByRole('button', { name: 'Tools' }).click()
+    await expect(target).toContainText(LATER_TEXT)
 })

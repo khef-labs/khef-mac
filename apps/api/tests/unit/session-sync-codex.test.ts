@@ -26,7 +26,7 @@ afterEach(() => {
 describe('Codex session sync parsing', () => {
   it('records top-level compacted events used by current Codex rollouts', async () => {
     const filePath = writeJsonl([
-      { type: 'session_meta', payload: { id: '019de64b-39f2-7e21-a056-33aa5c87c322', cwd: '/tmp' } },
+      { type: 'session_meta', payload: { id: '00000000-0000-7000-8000-c50780fce854', cwd: '/tmp' } },
       { timestamp: '2026-10-13T00:38:36.000Z', type: 'response_item', payload: {
         type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Before compaction' }],
       } },
@@ -53,7 +53,7 @@ describe('Codex session sync parsing', () => {
 
   it('keeps two nearby compacted events in distinct chunks', async () => {
     const filePath = writeJsonl([
-      { type: 'session_meta', payload: { id: '019de64b-39f2-7e21-a056-33aa5c87c322', cwd: '/tmp' } },
+      { type: 'session_meta', payload: { id: '00000000-0000-7000-8000-c50780fce854', cwd: '/tmp' } },
       { timestamp: '2026-10-13T00:38:37.436Z', type: 'compacted', payload: {
         message: '', replacement_history: [{ type: 'compaction', encrypted_content: 'first' }],
       } },
@@ -77,7 +77,7 @@ describe('Codex session sync parsing', () => {
         timestamp: '2026-05-02T01:27:37.903Z',
         type: 'session_meta',
         payload: {
-          id: '019de64b-39f2-7e21-a056-33aa5c87c322',
+          id: '00000000-0000-7000-8000-c50780fce854',
           timestamp: '2026-05-02T01:26:22.968Z',
           cwd: '/Users/example/projects/example-org/example-project',
           originator: 'codex-tui',
@@ -128,7 +128,7 @@ describe('Codex session sync parsing', () => {
           type: 'function_call',
           name: 'check_live_messages',
           call_id: 'call_messages',
-          arguments: '{"session_id":"019de64b-39f2-7e21-a056-33aa5c87c322"}',
+          arguments: '{"session_id":"00000000-0000-7000-8000-c50780fce854"}',
         },
       },
       {
@@ -205,7 +205,7 @@ describe('Codex session sync parsing', () => {
 
     const parsed = await parseCodexSession(filePath);
 
-    expect(parsed.sessionId).toBe('019de64b-39f2-7e21-a056-33aa5c87c322');
+    expect(parsed.sessionId).toBe('00000000-0000-7000-8000-c50780fce854');
     expect(parsed.name).toBe('rollout');
     expect(parsed.projectPath).toBe('/Users/example/projects/example-org/example-project');
     expect(parsed.startedAt?.toISOString()).toBe('2026-05-02T01:26:22.968Z');
@@ -214,7 +214,7 @@ describe('Codex session sync parsing', () => {
       'Please inspect Codex sync.',
       'I will inspect the session file.',
       '[Tool: exec_command] {"cmd":"rg codex"}',
-      '[Tool: check_live_messages] {"session_id":"019de64b-39f2-7e21-a056-33aa5c87c322"}',
+      '[Tool: check_live_messages] {"session_id":"00000000-0000-7000-8000-c50780fce854"}',
       '[Tool Result: check_live_messages] live inbox content',
       '[Tool: context_compaction] Codex stored this compaction summary as encrypted_content; Khef cannot decrypt it.',
       '[Tool: context_compaction] Codex reported that context compaction completed.',
@@ -243,7 +243,7 @@ describe('Codex session sync parsing', () => {
 
   it('captures provider rate limits below the tail usage watermark', async () => {
     const filePath = writeJsonl([
-      { type: 'session_meta', payload: { id: '019de64b-39f2-7e21-a056-33aa5c87c322', timestamp: '2026-05-02T01:26:22.968Z', cwd: '/tmp', model: 'gpt-5.3-codex' } },
+      { type: 'session_meta', payload: { id: '00000000-0000-7000-8000-c50780fce854', timestamp: '2026-05-02T01:26:22.968Z', cwd: '/tmp', model: 'gpt-5.3-codex' } },
       {
         type: 'event_msg',
         timestamp: '2026-05-02T01:27:47.000Z',
@@ -291,7 +291,7 @@ describe('readCodexSessionMeta', () => {
         timestamp: '2026-05-02T01:27:37.903Z',
         type: 'session_meta',
         payload: {
-          id: '019de64b-39f2-7e21-a056-33aa5c87c322',
+          id: '00000000-0000-7000-8000-c50780fce854',
           timestamp: '2026-05-02T01:26:22.968Z',
           cwd: '/Users/example/projects/example-org/example-project',
         },
@@ -311,7 +311,7 @@ describe('readCodexSessionMeta', () => {
     const meta = await readCodexSessionMeta(filePath);
 
     expect(meta).not.toBeNull();
-    expect(meta!.sessionId).toBe('019de64b-39f2-7e21-a056-33aa5c87c322');
+    expect(meta!.sessionId).toBe('00000000-0000-7000-8000-c50780fce854');
     expect(meta!.cwd).toBe('/Users/example/projects/example-org/example-project');
     expect(meta!.startedAt?.toISOString()).toBe('2026-05-02T01:26:22.968Z');
     expect(meta!.filePath).toBe(filePath);
@@ -329,13 +329,13 @@ describe('readCodexSessionMeta', () => {
   it('skips malformed JSON lines while scanning for session_meta', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-meta-malformed-'));
     TEMP_DIRS.push(dir);
-    const filePath = path.join(dir, 'rollout-2026-05-01T20-26-22-019de64b-39f2-7e21-a056-33aa5c87c322.jsonl');
+    const filePath = path.join(dir, 'rollout-2026-05-01T20-26-22-00000000-0000-7000-8000-c50780fce854.jsonl');
     const lines = [
       'not-json-at-all',
       JSON.stringify({
         type: 'session_meta',
         payload: {
-          id: '019de64b-39f2-7e21-a056-33aa5c87c322',
+          id: '00000000-0000-7000-8000-c50780fce854',
           cwd: '/Users/example/projects/example-org/example-project',
           timestamp: '2026-05-02T01:26:22.968Z',
         },
@@ -344,6 +344,6 @@ describe('readCodexSessionMeta', () => {
     fs.writeFileSync(filePath, lines.join('\n'), 'utf8');
 
     const meta = await readCodexSessionMeta(filePath);
-    expect(meta?.sessionId).toBe('019de64b-39f2-7e21-a056-33aa5c87c322');
+    expect(meta?.sessionId).toBe('00000000-0000-7000-8000-c50780fce854');
   });
 });

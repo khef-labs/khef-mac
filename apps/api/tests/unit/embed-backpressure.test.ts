@@ -11,6 +11,7 @@ const spawnSpy = vi.fn();
 vi.mock('child_process', () => ({ spawn: (...args: any[]) => spawnSpy(...args) }));
 
 import { PythonSidecarProvider, TransientEmbedError, isTransientEmbedError } from '@khef/kvec';
+import Fastify from 'fastify';
 
 const OK_EMBEDDING = [[0.1, 0.2, 0.3]];
 
@@ -163,6 +164,16 @@ describe('PythonSidecarProvider backpressure (DBG-002 Phase 3)', () => {
     expect(isTransientEmbedError({ transient: true })).toBe(true);
     expect(isTransientEmbedError(new Error('tokenizer: TextEncodeInput ...'))).toBe(false);
     expect(isTransientEmbedError(null)).toBe(false);
+  });
+
+  it('returns a retryable HTTP error when an embed request cannot recover', async () => {
+    const app = Fastify();
+    app.get('/search', async () => { throw new TransientEmbedError('Embed server restarting'); });
+    const response = await app.inject('/search');
+    expect(response.statusCode).toBe(503);
+    expect(response.headers['retry-after']).toBe('5');
+    expect(response.json().message).toContain('Please retry in a few seconds');
+    await app.close();
   });
 
   it('the concurrency semaphore serializes embed() calls when maxConcurrentEmbeds=1', async () => {

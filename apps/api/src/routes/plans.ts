@@ -1,3 +1,4 @@
+import { listCommentThreads, type ThreadPageQuery } from '../services/comment-pages';
 import { FastifyPluginAsync } from 'fastify';
 import { query, querySingle } from '../db/client';
 import { Comment, CreateCommentInput, UpdateCommentInput, PaginationMetadata, CommentEntityType } from '../types';
@@ -53,7 +54,7 @@ const planRoutes: FastifyPluginAsync = async (fastify) => {
     }
 
     // Get comments for this plan
-    const comments = await query<Comment>(
+    const comments = (request.query as { comments?: string }).comments === 'false' ? [] : await query<Comment>(
       `SELECT * FROM comments
        WHERE entity_type = 'plan' AND entity_id = $1
        ORDER BY created_at ASC`,
@@ -87,6 +88,10 @@ const planRoutes: FastifyPluginAsync = async (fastify) => {
       return reply.code(404).send({ error: 'Plan not found' });
     }
 
+    if ((request.query as any).view === 'threads') {
+      return listCommentThreads('plan', id, request.query as ThreadPageQuery);
+    }
+
     const conditions = ["entity_type = 'plan'", 'entity_id = $1'];
     const params: any[] = [id];
     let idx = 2;
@@ -106,7 +111,7 @@ const planRoutes: FastifyPluginAsync = async (fastify) => {
     const totalCount = parseInt(countResult?.count || '0', 10);
 
     const comments = await query<Comment>(
-      `SELECT * FROM comments WHERE ${where} ORDER BY created_at ${orderDir} LIMIT $${idx} OFFSET $${idx + 1}`,
+      `SELECT * FROM comments WHERE ${where} ORDER BY created_at ${orderDir}, id ${orderDir} LIMIT $${idx} OFFSET $${idx + 1}`,
       [...params, limitNum, offsetNum]
     );
 
@@ -213,6 +218,7 @@ const planRoutes: FastifyPluginAsync = async (fastify) => {
       idx++;
     }
     if (hasAnchorText) {
+      sets.push('anchor_valid = true');
       sets.push(`anchor_text = $${idx}`);
       params.push(body.anchor_text);
       idx++;

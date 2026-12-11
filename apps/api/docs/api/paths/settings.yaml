@@ -7,6 +7,8 @@ Settings:
     description: |
       Returns all settings as key-value pairs with metadata (description, value_type).
       Notable layout settings:
+      - layout.lightPalette (classic, slate-blue, warm-paper, or sea-glass)
+      - layout.colorMode (system, light, or dark)
       - layout.pageWidth
       - layout.boardMaxWidth
       - layout.showPageMetaFooter

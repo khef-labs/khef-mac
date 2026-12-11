@@ -35,6 +35,7 @@ import {
 } from '../services/kapi/collections';
 import {
   createRequest,
+  duplicateRequest,
   deleteRequest,
   getRequestById,
   listRequests,
@@ -403,6 +404,12 @@ const kapiRoutes: FastifyPluginAsync = async (fastify: FastifyInstance) => {
   });
 
   const requestIdGuard = { preHandler: uuidParam('request id') };
+
+  fastify.post<{ Params: { id: string } }>('/requests/:id/duplicate', requestIdGuard, async (request, reply) => {
+    try { return reply.code(201).send({ request: await duplicateRequest(request.params.id) }); }
+    catch (err) { return handleError(err, reply); }
+  });
+
 
   fastify.get<{ Params: { id: string } }>(
     '/requests/:id',

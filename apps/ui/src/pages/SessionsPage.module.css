@@ -17,6 +17,7 @@
 
 .assistantTabs {
   display: flex;
+  flex: 1;
   gap: 2px;
   padding: 0 2px;
 }
@@ -77,6 +78,15 @@
   border-bottom-color: var(--accent, #3b82f6);
   font-weight: 500;
 }
+
+.dragGrip {
+  color: var(--muted);
+  cursor: grab;
+}
+
+.tabDragging { opacity: 0.45; }
+.tabDragOverLeft { box-shadow: inset 2px 0 var(--accent, #3b82f6); }
+.tabDragOverRight { box-shadow: inset -2px 0 var(--accent, #3b82f6); }
 
 .tabBadge {
   background: rgba(34, 197, 94, 0.15);

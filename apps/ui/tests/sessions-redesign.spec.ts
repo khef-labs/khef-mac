@@ -5,6 +5,111 @@ import { expectNoVisibleErrors, resolveApiBase } from './utils/test-helpers'
 // settles — wait on concrete selectors instead of load state.
 
 test.describe('Sessions list redesign', () => {
+  for (const assistant of ['codex-cli','claude-code']) {
+    test(`shows latest model and effort for active and recent ${assistant} sessions`, async ({page}) => {
+      const model = assistant === 'codex-cli' ? 'gpt-6.1-sol' : 'claude-opus-5-5'
+      await page.route('**/api/sse*',route=>route.abort())
+      await page.route('**/api/sessions/summary-actions',route=>route.fulfill({json:{actions:[]}}))
+      await page.route('**/api/sessions/counts',route=>route.fulfill({json:{counts:[{assistant_handle:assistant,assistant_name:assistant,total:2,active:1}]}}))
+      await page.route('**/api/active-sessions*',route=>route.fulfill({json:{sessions:[{
+            id:'settings-active',nickname:'active-settings',led_teams:[{id:'team-search',name:'Search & Discovery'},{id:'team-build',name:'Build'}],project:{id:'settings-project',name:'settings-internal',display_name:'Application Settings',handle:'settings'},
+        transcript:{current_model:model,reasoning_effort:'medium',model:'old-model',context_window_tokens:100,message_count:5},
+      }]}}))
+      await page.route(/\/api\/sessions\?/,route=>route.fulfill({json:{sessions:[{
+            id:'settings-recent',nickname:'recent-settings',led_teams:[{id:'team-editor',name:'Editorial'}],project:{id:'settings-project',name:'settings-internal',display_name:'Application Settings',handle:'settings'},
+        current_model:model,reasoning_effort:'high',model:'old-model',message_count:5,started_at:'2026-11-20T00:00:00Z',updated_at:'2026-11-20T00:00:00Z',
+      },{
+        id:'settings-unknown',nickname:'unknown-settings',current_model:null,reasoning_effort:null,model:'historical-model',
+        message_count:5,started_at:'2026-11-20T00:00:00Z',updated_at:'2026-11-20T00:00:00Z',
+      }],pagination:{total:2,limit:100,offset:0}}}))
+      await page.goto(`/sessions?assistant=${assistant}`)
+      await expect(page.getByTestId('active-session--settings-active')).toContainText(`${model} · medium`)
+        await expect(page.getByTestId('active-session--settings-active').getByText('Leads: Search & Discovery · Build', {exact:true})).toBeVisible()
+        await expect(page.getByTestId('session-card--settings-recent').getByText('Leads: Editorial', {exact:true})).toBeVisible()
+        await expect(page.getByTestId('session-card--settings-unknown')).not.toContainText('Leads:')
+        await expect(page.getByTestId('active-session--settings-active')).toContainText('Application Settings')
+        await expect(page.locator('a[href="/sessions/settings-recent"]')).toContainText('Application Settings')
+      await expect(page.getByText(`${model} · high`,{exact:true})).toBeVisible()
+      await expect(page.getByText('· · ·',{exact:true})).toBeVisible()
+      await expect(page.getByText('old-model',{exact:true})).toHaveCount(0)
+    })
+  }
+
+  test('shows saved summary status for active sessions outside the recent page', async ({ page }) => {
+    await page.route('**/api/sse*', route => route.abort())
+    await page.route('**/api/sessions/summary-actions', route => route.fulfill({ json: { actions: [] } }))
+    await page.route('**/api/sessions/counts', route => route.fulfill({ json: { counts: [
+      { assistant_handle: 'codex-cli', assistant_name: 'Codex', total: 1, active: 1 },
+    ] } }))
+    await page.route('**/api/active-sessions*', route => route.fulfill({ json: { sessions: [
+      { id: 'active-one', nickname: 'Rafa', summary_updated_at: '2026-11-16T14:36:10Z' },
+    ] } }))
+    await page.route(/\/api\/sessions\?/, route => route.fulfill({ json: { sessions: [], pagination: { total: 0, limit: 100, offset: 0 } } }))
+    await page.goto('/sessions?assistant=codex-cli')
+    await expect(page.getByTestId('active-session--active-one').getByTestId('session-row--summary-status')).toHaveText('Summarized')
+  })
+
+  test('persists tab order and uses the first tab as the default', async ({ page }) => {
+    let order = '[]'
+    await page.route('**/api/settings', async route => {
+      if (route.request().method() === 'PATCH') {
+        order = route.request().postDataJSON()['sessions.assistantTabOrder']
+      }
+      await route.fulfill({ json: { settings: { 'sessions.assistantTabOrder': order }, metadata: {} } })
+    })
+    await page.route('**/api/sse*', route => route.abort())
+    await page.route('**/api/sessions/counts', route => route.fulfill({ json: { counts: [
+      { assistant_handle: 'claude-code', assistant_name: 'Claude', total: 1, active: 0 },
+      { assistant_handle: 'codex-cli', assistant_name: 'Codex', total: 1, active: 0 },
+      { assistant_handle: 'grok', assistant_name: 'Grok', total: 0, active: 0 },
+    ] } }))
+    await page.route('**/api/active-sessions*', route => route.fulfill({ json: { sessions: [] } }))
+    await page.route(/\/api\/sessions\?/, route => route.fulfill({ json: { sessions: [], pagination: { total: 0, limit: 100, offset: 0 } } }))
+    await page.goto('/sessions')
+    await page.getByRole('tab', { name: 'Codex' }).dragTo(page.getByRole('tab', { name: 'Claude' }))
+    await expect.poll(() => order).toBe('["codex-cli","claude-code","grok"]')
+    await page.reload()
+    await expect(page.getByRole('tab', { name: 'Codex' })).toHaveAttribute('aria-selected', 'true')
+    // Dropping beyond the last tab should move the first tab to the end.
+    const source = await page.getByRole('tab', { name: 'Codex' }).boundingBox()
+    const last = await page.getByRole('tab', { name: 'Grok' }).boundingBox()
+    expect(source).not.toBeNull()
+    expect(last).not.toBeNull()
+    await page.mouse.move(source!.x + source!.width / 2, source!.y + source!.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(last!.x + last!.width + 25, last!.y + last!.height / 2, { steps: 12 })
+    await page.mouse.up()
+    await expect.poll(() => order).toBe('["claude-code","grok","codex-cli"]')
+    await page.reload()
+    await expect(page.getByRole('tab', { name: 'Claude' })).toHaveAttribute('aria-selected', 'true')
+    await page.goto('/sessions?assistant=grok')
+    await expect(page.getByRole('tab', { name: 'Grok' })).toHaveAttribute('aria-selected', 'true')
+  })
+
+  test('unmounts the previous assistant list when switching tabs', async ({ page }) => {
+    await page.route('**/api/sse*', route => route.abort())
+    await page.route('**/api/sessions/counts', route => route.fulfill({ json: {
+      counts: [
+        { assistant_handle: 'claude-code', assistant_name: 'Claude Code', total: 1, active: 1 },
+        { assistant_handle: 'codex-cli', assistant_name: 'Codex', total: 1, active: 1 },
+      ],
+    } }))
+    await page.route('**/api/active-sessions*', route => {
+      const assistant = new URL(route.request().url()).searchParams.get('assistant')
+      return route.fulfill({ json: { sessions: [{ id: assistant, nickname: assistant }] } })
+    })
+    await page.route(/\/api\/sessions\?/, route => route.fulfill({ json: {
+      sessions: [], pagination: { total: 0, limit: 100, offset: 0 },
+    } }))
+
+    await page.goto('/sessions?assistant=claude-code')
+    await expect(page.getByTestId('active-session--claude-code')).toBeVisible()
+    await page.getByRole('tab', { name: 'Codex' }).click()
+    await expect(page.getByTestId('active-session--codex-cli')).toBeVisible()
+    await expect(page.getByTestId('active-session--claude-code')).toHaveCount(0)
+    await expect(page.locator('[class*="_tabPanel_"]')).toHaveCount(1)
+  })
+
   for (const assistant of ['claude-code', 'codex-cli']) {
     test(`sorts active sessions by context descending for ${assistant}`, async ({ page }) => {
       const sessions = [

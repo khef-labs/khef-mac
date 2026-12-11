@@ -1,4 +1,4 @@
-import { useState } from 'preact/hooks'
+import { useEffect, useState } from 'preact/hooks'
 import { ChevronRight, Database, Table2, Eye, Columns3, Settings2, Pencil, Trash2, GitBranch, Braces, Zap } from 'lucide-preact'
 import clsx from 'clsx'
 import type { DbxConnection } from '../../lib/dbx-api'
@@ -31,6 +31,19 @@ export function ConnectionTree({
     | null
   >(null)
   const [confirmDelete, setConfirmDelete] = useState<DbxConnection | null>(null)
+  const [collapsedSearchNodes, setCollapsedSearchNodes] = useState<Set<string>>(new Set())
+
+  // Reveal matches for each new search, without changing the saved tree state.
+  useEffect(() => { setCollapsedSearchNodes(new Set()) }, [filter])
+
+  function toggleNode(key: string) {
+    if (!filter) { onToggleNode(key); return }
+    setCollapsedSearchNodes(previous => {
+      const next = new Set(previous)
+      next.has(key) ? next.delete(key) : next.add(key)
+      return next
+    })
+  }
 
   function renderNode(
     key: string,
@@ -39,7 +52,7 @@ export function ConnectionTree({
     children?: any[],
     hasChildren = true,
   ) {
-    const isOpen = filter ? true : openNodes.has(key)
+    const isOpen = filter ? !collapsedSearchNodes.has(key) : openNodes.has(key)
     const isActive = activeNodeKey === key
 
     const icons: Record<string, any> = {
@@ -57,7 +70,11 @@ export function ConnectionTree({
         <div
           class={clsx(styles.treeNode, isActive && styles.active)}
           style={{ paddingLeft: `${8 + depth * 16}px` }}
-          onClick={() => { setContextMenu(null); onNodeClick(key, node) }}
+          onClick={() => {
+            setContextMenu(null)
+            if (filter && hasChildren) toggleNode(key)
+            else onNodeClick(key, node)
+          }}
           onContextMenu={(e) => {
             if (node.type === 'connection' && node.connectionId) {
               e.preventDefault()
@@ -76,7 +93,18 @@ export function ConnectionTree({
         >
           <span
             class={clsx(styles.chevron, isOpen && styles.chevronOpen, !hasChildren && styles.chevronHidden)}
-            onClick={(e) => { e.stopPropagation(); onToggleNode(key) }}
+            role={hasChildren ? 'button' : undefined}
+            tabIndex={hasChildren ? 0 : undefined}
+            aria-label={hasChildren ? `${isOpen ? 'Collapse' : 'Expand'} ${node.name}` : undefined}
+            aria-expanded={hasChildren ? isOpen : undefined}
+            onClick={(e) => { e.stopPropagation(); if (hasChildren) toggleNode(key) }}
+            onKeyDown={(e) => {
+              if (hasChildren && (e.key === 'Enter' || e.key === ' ')) {
+                e.preventDefault()
+                e.stopPropagation()
+                toggleNode(key)
+              }
+            }}
           >
             <ChevronRight size={12} />
           </span>

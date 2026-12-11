@@ -103,18 +103,10 @@ done
 
 # Step 3: Sync built-in commands and skills to user-level directories
 echo "Syncing commands and skills..."
-for assistant in claude-code codex-cli; do
-  CMD_RESULT=$(curl -sf -X POST "$API_BASE/api/assistants/$assistant/commands/sync" \
-    2>/dev/null || echo '{"error":"commands sync failed"}')
-
-  echo "$CMD_RESULT" | node -e "
-    const d=require('fs').readFileSync(0,'utf8');const r=JSON.parse(d);
-    if(r.error){console.log('  $assistant: ERROR — '+r.error)}
-    else{const c=(r.results||[]).filter(x=>x.action!=='unchanged');
-    if(c.length)c.forEach(x=>console.log('  $assistant: '+x.action+' '+x.name));
-    else console.log('  $assistant: up to date')}
-  " 2>/dev/null || echo "  $assistant: error (parse failure)"
-done
+if ! npm --prefix "$(dirname "$0")/.." run commands:sync; then
+  echo 'ERROR: Commands/catalog sync failed. Resolve the reported error, then retry npm run commands:sync from the repository root.' >&2
+  exit 1
+fi
 
 echo ""
 echo "Done."

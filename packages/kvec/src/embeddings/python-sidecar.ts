@@ -39,8 +39,11 @@ const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
  */
 export class TransientEmbedError extends Error {
   readonly transient = true as const;
+  readonly statusCode = 503;
+  readonly code = 'EMBED_TEMPORARILY_UNAVAILABLE';
+  readonly headers = { 'retry-after': '5' };
   constructor(message: string, options?: { cause?: unknown }) {
-    super(message, options);
+    super(`${message}. Please retry in a few seconds.`, options);
     this.name = 'TransientEmbedError';
   }
 }

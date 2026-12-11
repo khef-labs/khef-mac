@@ -9,7 +9,8 @@ test.describe('Memory Comments', () => {
   const TEST_MEMORY_HANDLE = 'ui-test-comment-memory'
   const TEST_MEMORY_TITLE = 'UI Test Comment Memory'
   const TEST_MEMORY_CONTENT =
-    'This is the content for testing comments.\n\nIt has multiple paragraphs so we can test anchored comments on specific text selections.'
+    'This is the content for testing comments.\n\nIt has multiple paragraphs so we can test anchored comments on specific text selections.' +
+    Array.from({ length: 40 }, (_, i) => `\n\n## Section ${i}\n\nReading position ${i}.`).join('')
 
   let apiBase = ''
 
@@ -87,7 +88,7 @@ test.describe('Memory Comments', () => {
 
   test.beforeEach(async ({ page }) => {
     await page.goto(`/memories/${testMemoryId}`)
-    await page.waitForLoadState('networkidle')
+    await expect(page.getByTestId('memory-page--content-markdown')).toBeVisible()
   })
 
   test('should display comments section with empty state', async ({ page }) => {
@@ -285,6 +286,40 @@ test.describe('Memory Comments', () => {
     await expect(inlineBox).toBeHidden()
 
     await expectNoVisibleErrors(page)
+  })
+
+  test('keeps the passage in place when saving an Option+C comment', async ({ page }) => {
+    const pane = page.getByTestId('memory-page--content')
+    const passage = pane.locator('p').filter({ hasText: 'Reading position 25.' })
+    const initialTop = await passage.evaluate(el => {
+      el.scrollIntoView({ block: 'end' })
+      const range = document.createRange()
+      range.selectNodeContents(el)
+      const selection = window.getSelection()!
+      selection.removeAllRanges()
+      selection.addRange(range)
+      return el.getBoundingClientRect().top
+    })
+    expect(await pane.evaluate(el => el.scrollTop)).toBeGreaterThan(500)
+    await page.keyboard.press('Alt+c')
+    const input = page.locator('[data-inline-comment-input]')
+    await expect(input).toBeFocused()
+    const passageTop = () => passage.evaluate(el => el.getBoundingClientRect().top)
+    expect(await passageTop()).toBeCloseTo(initialTop, 0)
+    await expect(input).toBeInViewport()
+    const box = page.getByTestId('comments--inline-box')
+    const initialHeight = (await box.boundingBox())!.height
+    await input.fill('Keep my reading position\n'.repeat(12))
+    await expect.poll(async () => (await box.boundingBox())!.height).toBeGreaterThan(initialHeight)
+    await expect.poll(async () => {
+      const editor = (await box.boundingBox())!
+      const reader = (await pane.boundingBox())!
+      return editor.y + editor.height - (reader.y + reader.height)
+    }).toBeLessThanOrEqual(0)
+    await input.press('Meta+s')
+    await expect(input).toHaveCount(0)
+    await expect(pane.locator('mark[data-comment-anchor]').filter({ hasText: 'Reading position 25.' })).toBeVisible()
+    expect(await passageTop()).toBeCloseTo(initialTop, 0)
   })
 
   test('should submit comment with Cmd+Enter', async ({ page }) => {

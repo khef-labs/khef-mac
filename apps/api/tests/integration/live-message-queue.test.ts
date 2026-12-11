@@ -36,6 +36,26 @@ describe('persistent live-message delivery queue', () => {
     expect(await checkLiveMessages(recipient)).toHaveLength(1);
     expect(await inbox()).toHaveLength(0);
   });
+    it('shows a short reply in full without asking the recipient to read it again', async () => {
+      terminal.mockResolvedValue(delivered);
+      await deliverLiveMessage('sender', recipient, 'hello', { fromNickname: 'roger' });
+      expect(terminal.mock.calls[0][1]).toBe('Live message from roger (sender): hello');
+    });
+    it('keeps the read hint for a truncated long message', async () => {
+      terminal.mockResolvedValue(delivered);
+      await deliverLiveMessage('sender', recipient, 'x'.repeat(501), { fromNickname: 'roger' });
+      expect(terminal.mock.calls[0][1]).toMatch(/^Message from roger \(sender\): x+… \(use check_live_messages to read\)$/);
+    });
+    it('removes the stale read hint when a previously queued short reply is retried', async () => {
+      await deliverLiveMessage('sender', recipient, 'hello', { fromNickname: 'roger' });
+      const pending = (await inbox())[0];
+      await getRedis().lset(`${prefix}${recipient}`, 0, JSON.stringify({
+        ...pending, nudge_text: `${pending.nudge_text} (use check_live_messages to read)`,
+      }));
+      terminal.mockClear().mockResolvedValue(delivered);
+      await flushQueuedLiveMessages();
+      expect(terminal.mock.calls[0][1]).toBe('Live message from roger (sender): hello');
+    });
   it('batches messages waiting for the same recipient into one nudge', async () => {
     await deliverLiveMessage('one', recipient, 'one');
     await deliverLiveMessage('two', recipient, 'two');

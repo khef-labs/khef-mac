@@ -13,14 +13,14 @@ describe('isOrphanedSessionFile', () => {
   it('flags an orphaned duplicate session id', () => {
     expect(
       isOrphanedSessionFile(
-        '79d2f23e-4787-487b-a220-bbca1e7f9efa.orphaned-1783035340401-cc1a44f6'
+        '00000000-0000-7000-8000-4933379c9c83.orphaned-1783035340401-cc1a44f6'
       )
     ).toBe(true);
   });
 
   it('does not flag a bare UUID session id', () => {
     expect(
-      isOrphanedSessionFile('79d2f23e-4787-487b-a220-bbca1e7f9efa')
+      isOrphanedSessionFile('00000000-0000-7000-8000-4933379c9c83')
     ).toBe(false);
   });
 

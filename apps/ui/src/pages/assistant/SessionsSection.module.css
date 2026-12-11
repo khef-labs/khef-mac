@@ -513,7 +513,7 @@
 .recentRow {
   position: relative;
   display: grid;
-  grid-template-columns: 22px minmax(100px, 1fr) 120px 130px 64px 72px 72px 88px;
+  grid-template-columns: 22px minmax(100px, 1fr) 120px 130px 90px 72px 72px 88px;
   align-items: center;
   gap: 14px;
   padding: 6px var(--space-2);
@@ -573,6 +573,14 @@
   font-size: 12px;
 }
 
+.ledTeams {
+  color: var(--accent);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 
 
 .recentMsgs {
@@ -580,6 +588,12 @@
   font-size: 11px;
   color: var(--muted);
   white-space: nowrap;
+}
+
+.sinceCompaction {
+  display: block;
+  font-size: 9px;
+  color: var(--muted-2);
 }
 
 .recentTime {
@@ -801,7 +815,7 @@
 /* Column header. Shares the row grid so the numeric columns line up. */
 .recentHeaderRow {
   display: grid;
-  grid-template-columns: 22px minmax(100px, 1fr) 120px 130px 64px 72px 72px 88px;
+  grid-template-columns: 22px minmax(100px, 1fr) 120px 130px 90px 72px 72px 88px;
   align-items: center;
   gap: 14px;
   padding: 0 var(--space-2) 7px;
@@ -1039,3 +1053,6 @@
   outline: none;
   cursor: pointer;
 }
+
+.recentIdentity { display: flex; flex-direction: column; min-width: 0; gap: 2px; }
+.recentModel { color: var(--muted); font-size: 11px; font-weight: 400; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

@@ -179,6 +179,7 @@ export function formatSyncedSessionList(data: any): string {
 
     const meta: string[] = [];
     if (assistant) meta.push(assistant);
+    if (s.led_teams?.length) meta.push(formatLedTeams(s.led_teams));
     if (date) meta.push(date);
     if (messages) meta.push(messages);
     if (meta.length) lines.push(`   ${meta.join(' | ')}`);
@@ -206,6 +207,7 @@ export function formatSyncedSession(data: any): string {
   const created = formatDate(s.created_at);
 
   lines.push(`# Session: ${sessionId}`);
+  if (s.led_teams?.length) lines.push(formatLedTeams(s.led_teams));
   const meta: string[] = [];
   if (project) meta.push(`Project: ${project}`);
   if (assistant) meta.push(`Assistant: ${assistant}`);
@@ -449,4 +451,8 @@ function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes}B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
+}
+
+export function formatLedTeams(teams: Array<{ id: string; name: string }>): string {
+  return 'Leads: ' + teams.map(team => `${team.name} (${team.id})`).join(', ');
 }

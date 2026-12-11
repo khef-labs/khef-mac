@@ -1,4 +1,7 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
+import { randomUUID } from 'node:crypto';
+import sharp from 'sharp';
+import * as diagram from '../../src/services/diagram';
+import { vi, describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
 import Fastify, { FastifyInstance } from 'fastify';
 import { Client } from 'pg';
 import { mkdtemp, rm, readdir, readFile } from 'node:fs/promises';
@@ -78,7 +81,7 @@ describe('Memory Export Routes', () => {
     it('returns 400 when format is invalid', async () => {
       const res = await app.inject({
         method: 'GET',
-        url: `/api/memories/${memoryId}/export?format=pdf`,
+        url: `/api/memories/${memoryId}/export?format=unknown`,
       });
       expect(res.statusCode).toBe(400);
       expect(JSON.parse(res.payload).error).toContain('format');
@@ -99,6 +102,50 @@ describe('Memory Export Routes', () => {
         url: '/api/memories/00000000-0000-0000-0000-000000000000/export?format=markdown',
       });
       expect(res.statusCode).toBe(404);
+    });
+
+    it('downloads a PDF attachment', async () => {
+      const res = await app.inject({ url: `/api/memories/${memoryId}/export?format=pdf` });
+      expect(res.statusCode).toBe(200);
+      expect(res.headers['content-type']).toContain('application/pdf');
+      expect(res.headers['content-disposition']).toMatch(/test-export-memory.*\.pdf/);
+      expect(res.rawPayload.subarray(0, 5).toString()).toBe('%PDF-');
+    });
+
+    it('embeds uploaded images and rendered diagram fences in the PDF', async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'pdf-content-'));
+      const fileId = randomUUID();
+      const png = (width: number) => sharp({
+        create: { width, height: 17, channels: 3, background: '#c74b25' },
+      }).png();
+      const renderer = vi.spyOn(diagram, 'renderDiagramToPng');
+      try {
+        const path = join(dir, 'attachment.png');
+        const { size } = await png(31).toFile(path);
+        await client.query(
+          `INSERT INTO files (id, project_id, filename, original_filename, mime_type, size, path)
+           VALUES ($1, $2, 'attachment.png', 'attachment.png', 'image/png', $3, $4)`,
+          [fileId, projectId, size, path]
+        );
+        const languages = ['mermaid', 'd2', 'plantuml', 'graphviz'];
+        for (let index = 0; index < languages.length; index++) {
+          renderer.mockResolvedValueOnce(await png(41 + index).toBuffer());
+        }
+        const fences = languages.map(lang => ['```' + lang, 'A -> B', '```'].join('\n'));
+        const content = [`![Attachment](/api/files/${fileId})`, ...fences].join('\n\n');
+        await client.query('UPDATE memories SET content = $1 WHERE id = $2', [content, memoryId]);
+
+        const res = await app.inject({ url: `/api/memories/${memoryId}/export?format=pdf` });
+        expect(res.statusCode).toBe(200);
+        expect(renderer.mock.calls.map(([lang]) => lang)).toEqual(languages);
+        // Inspect Chromium's PDF image objects, including each fixture's distinct width.
+        const images = res.rawPayload.toString('latin1').match(/\/Subtype \/Image[^>]+/g) ?? [];
+        expect(images.map(image => Number(image.match(/\/Width (\d+)/)?.[1])).sort())
+          .toEqual([31, 41, 42, 43, 44]);
+      } finally {
+        renderer.mockRestore();
+        await rm(dir, { recursive: true, force: true });
+      }
     });
 
     describe('format=markdown', () => {
@@ -332,7 +379,7 @@ describe('Memory Export Routes', () => {
 
       const res = await app.inject({
         method: 'POST',
-        url: `/api/memories/${memoryId}/save-to-drive?format=pdf`,
+        url: `/api/memories/${memoryId}/save-to-drive?format=unknown`,
       });
       expect(res.statusCode).toBe(400);
       expect(JSON.parse(res.payload).error).toContain('Invalid format');

@@ -1,8 +1,25 @@
 import { getSettings as fetchSettings, updateSettings as patchSettings } from './api'
 import type { SettingsResponse, SettingsMetadata } from './api'
 
+export type ColorMode = 'system' | 'light' | 'dark'
+
+export const lightPalettes = {
+  classic: 'Classic',
+  'slate-blue': 'Slate blue',
+  'warm-paper': 'Warm paper',
+  'sea-glass': 'Sea glass',
+} as const
+
+export type LightPalette = keyof typeof lightPalettes
+
+function readLightPalette(value: string | undefined): LightPalette {
+  return value && Object.hasOwn(lightPalettes, value) ? value as LightPalette : 'classic'
+}
+
 export interface Settings {
   layout: {
+    lightPalette: LightPalette
+    colorMode: ColorMode
     pageWidth: number
     boardMaxWidth: number
     showPageMetaFooter: boolean
@@ -85,6 +102,7 @@ export interface Settings {
   memory: {
     watchEnabled: boolean
     itermWarnBytes: number
+    chromeRendererWarnBytes: number
   }
   sessionContext: {
     watchEnabled: boolean
@@ -130,6 +148,8 @@ export interface Settings {
 
 const DEFAULT_SETTINGS: Settings = {
   layout: {
+    lightPalette: 'classic',
+    colorMode: 'system',
     pageWidth: 900,
     boardMaxWidth: 1600,
     showPageMetaFooter: true,
@@ -233,6 +253,7 @@ const DEFAULT_SETTINGS: Settings = {
   memory: {
     watchEnabled: true,
     itermWarnBytes: 20 * 1024 * 1024 * 1024,
+    chromeRendererWarnBytes: 2 * 1024 * 1024 * 1024,
   },
   sessionContext: {
     watchEnabled: true,
@@ -312,6 +333,8 @@ function flatToNested(
 
   return {
     layout: {
+      lightPalette: readLightPalette(flat['layout.lightPalette']),
+      colorMode: flat['layout.colorMode'] === 'light' ? 'light' : flat['layout.colorMode'] === 'dark' ? 'dark' : 'system',
       pageWidth: getTypedValue('layout.pageWidth', DEFAULT_SETTINGS.layout.pageWidth),
       boardMaxWidth: getTypedValue('layout.boardMaxWidth', DEFAULT_SETTINGS.layout.boardMaxWidth),
       showPageMetaFooter: flat['layout.showPageMetaFooter'] !== undefined
@@ -463,6 +486,7 @@ function flatToNested(
         ? flat['memory.watch.enabled'] === 'true'
         : DEFAULT_SETTINGS.memory.watchEnabled,
       itermWarnBytes: getTypedValue('memory.iterm.warn_bytes', DEFAULT_SETTINGS.memory.itermWarnBytes),
+      chromeRendererWarnBytes: getTypedValue('memory.chrome.renderer.warn_bytes', DEFAULT_SETTINGS.memory.chromeRendererWarnBytes),
     },
     sessionContext: {
       watchEnabled: flat['session.context.watch.enabled'] !== undefined
@@ -537,6 +561,12 @@ function nestedToFlat(settings: Partial<Settings>): Record<string, string> {
   }
   if (settings.layout?.boardMaxWidth !== undefined) {
     flat['layout.boardMaxWidth'] = String(settings.layout.boardMaxWidth)
+  }
+  if (settings.layout?.lightPalette !== undefined) {
+    flat['layout.lightPalette'] = settings.layout.lightPalette
+  }
+  if (settings.layout?.colorMode !== undefined) {
+    flat['layout.colorMode'] = settings.layout.colorMode
   }
   if (settings.layout?.showPageMetaFooter !== undefined) {
     flat['layout.showPageMetaFooter'] = String(settings.layout.showPageMetaFooter)
@@ -652,6 +682,9 @@ function nestedToFlat(settings: Partial<Settings>): Record<string, string> {
   if (settings.memory?.itermWarnBytes !== undefined) {
     flat['memory.iterm.warn_bytes'] = String(settings.memory.itermWarnBytes)
   }
+  if (settings.memory?.chromeRendererWarnBytes !== undefined) {
+    flat['memory.chrome.renderer.warn_bytes'] = String(settings.memory.chromeRendererWarnBytes)
+  }
   if (settings.sessionContext?.watchEnabled !== undefined) {
     flat['session.context.watch.enabled'] = String(settings.sessionContext.watchEnabled)
   }
@@ -736,6 +769,9 @@ export function invalidateSettingsCache(): void {
 
 function applyCssVariables(settings: Settings): void {
   const root = document.documentElement
+  root.dataset.lightPalette = settings.layout.lightPalette
+  if (settings.layout.colorMode === 'system') root.removeAttribute('data-theme')
+  else root.dataset.theme = settings.layout.colorMode
   root.style.setProperty('--page-max-width', `${settings.layout.pageWidth}px`)
   root.style.setProperty('--board-max-width', `${settings.layout.boardMaxWidth}px`)
   const footerHeight = isPageMetaFooterVisible(settings) ? 36 : 0

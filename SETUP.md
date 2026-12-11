@@ -6,9 +6,10 @@ When the user says "run khef", follow these steps in order.
 ## Step 1: Prerequisites
 
 - Verify Docker is installed and running: `docker info`
-- Verify Node.js version matches `.nvmrc` (24.13.0): `node --version`
-  - If wrong version: try `source ~/.nvm/nvm.sh && nvm use` (reads `.nvmrc`)
-  - If nvm not available or fails: proceed if node is 24.x, warn user otherwise
+- Install and select the Node.js version pinned in `.nvmrc` (26.14.0): `nvm install && nvm use`, then verify with `node --version`. Homebrew users can run `brew upgrade node` and verify the installed version meets the minimum in `package.json`.
+  - If wrong version: try `source ~/.nvm/nvm.sh && nvm use` (reads `.nvmrc`).
+  - If nvm is unavailable, use an installation meeting the Node minimum in `package.json` (26.14.0 or newer).
+- After a Node/Homebrew upgrade, rebuild the API sandbox addon with `npm --prefix apps/api rebuild isolated-vm`. Its compiled binary can reference Homebrew library versions that were replaced (for example, `libsimdjson`); a TypeScript build alone does not rebuild it. Verify it loads with `cd apps/api && node -e "const ivm = require('isolated-vm'); const isolate = new ivm.Isolate({ memoryLimit: 32 }); console.log(isolate.createContextSync().evalSync('6 * 7')); isolate.dispose()"` (prints `42`), then restart the API.
 - Verify npm version is 11+: `npm --version`
   - If below 11: `npm install -g npm@latest` (avoids lockfile format diffs across machines)
 - Check if npm dependencies are installed: if `node_modules/` is missing or stale, run `npm install && npm run install:all`
@@ -44,36 +45,30 @@ When the user says "run khef", follow these steps in order.
 
 kvec uses pgvector (already in the PostgreSQL container) and a Python sidecar for embeddings. No external vector DB needed.
 
-- Verify Python 3.10+: `python3 --version`
-- If `python3` is missing, too old, or you're on **macOS 26 (Tahoe)**, prefer **pyenv** over `brew install python@3.13`. See "Python version steering" below before doing anything else.
-- Install Python embedding dependencies: `pip3 install -r apps/api/requirements.txt`
-  - If pip refuses with `error: externally-managed-environment` (PEP 668), you are on a Homebrew-managed Python. Create a project venv instead of using `--break-system-packages`:
-    ```
-    python3 -m venv apps/api/.venv
-    apps/api/.venv/bin/pip install -r apps/api/requirements.txt
-    ```
-    The dev script auto-detects `apps/api/.venv/bin/python` if present.
-- The embed server (`embed_server.py`) starts automatically with the API via the vector sync worker
-- To manually test the sidecar: `python3 apps/api/embed_server.py` (runs on port 9100)
-  - Health check: `curl http://localhost:9100/health`
+Khef pins Python **3.12.16** in `.python-version` and always runs its Python services from `apps/api/.venv`. System/Homebrew Python upgrades do not change this environment.
 
-### Python version steering
+1. Install `uv` if needed: `brew install uv` (or use its official installer on Linux).
+2. Run `npm run python:setup` from the repository root. The script uses the exact pinned pyenv interpreter when available, otherwise finds or installs it with uv, creates the isolated venv, and syncs the hashed dependency lock.
+3. If uv cannot download the pinned patch release yet, update your version manager or install it from source with an up-to-date pyenv: `pyenv install 3.12.16`. Re-run setup afterward. Do not substitute an arbitrary system Python.
+4. Start the normal development launcher. It prints the selected interpreter and rejects missing or mismatched environments with setup instructions.
 
-The kvec sidecar needs Python 3.10+. How you get there matters — picking the wrong path on macOS 26 (Tahoe) can waste 10+ minutes and still end with a broken Python.
+The launcher starts the embedding sidecar and puts the venv first on the API's PATH, covering Python subprocesses such as AST chunking. To run the sidecar separately, use `npm run embed:server --prefix apps/api`; health is available at `http://localhost:9100/health`. It requires `VECTOR_ENABLED=true` and the existing cached embedding model.
 
-Pick the first matching row:
+`npm run dev:api` lists and stops existing Khef API launchers, watchers, and embedding processes from this checkout, including hidden processes with no PID file. It pauses controllers to prevent respawns, gives services time to terminate, then kills verified survivors. Process identity is rechecked before each signal. The configured `PORT` (default 3201) and embedding port 9100 must be free before starting; unrelated or unverified listeners cause an error and are never killed. UI launchers and MCP clients are excluded.
 
-| Situation | Recommended path |
-|---|---|
-| `pyenv` is already installed | `pyenv install 3.12 && pyenv local "$(pyenv latest 3.12)"` (inside the repo, installs the latest 3.12.x). Cleanest — pyenv builds from source so it's immune to Homebrew bottle bugs, and the `python3` shim resolves to the pinned version with no symlink hacks. |
-| macOS 26 / Tahoe, no pyenv | **Install pyenv first**: `brew install pyenv && pyenv install 3.12 && pyenv local "$(pyenv latest 3.12)"`. Avoid `brew install python@3.13` on Tahoe — the bottle is built against a newer libexpat than macOS 26 ships, so `import pyexpat` fails with `Symbol not found: __XML_SetAllocTrackerActivationThreshold` and pip itself crashes. Python 3.12 via pyenv (built from source) sidesteps this. |
-| macOS ≤ 15, no pyenv | `brew install python@3.12` is fine. If `python3` still points to an older version after install, you have a PATH or shim issue — fix that before continuing (do not symlink `/opt/homebrew/bin/python3` by hand). |
-| Linux | Use the distro package (`apt install python3.12`) or pyenv. |
+Use `npm run dev:api -- --no-force` to report existing processes and exit without stopping them. The default replaces verified Khef processes automatically; no confirmation is required.
 
-Notes:
+The embedding sidecar reserves its port before loading the model. An occupied port exits with status 78, and the launcher stops instead of repeatedly allocating competing models. Check the listener with `lsof -nP -iTCP:9100 -sTCP:LISTEN` and stop the conflicting launcher before retrying. Launcher replacement verifies that previous processes are gone; signal shutdown ends the respawn loop and only removes its own advisory lock file.
 
-- Do not run `pip3 install --break-system-packages` against Homebrew's Python. The PEP 668 guard exists for a reason; bypassing it leaves stray packages in the brew prefix that break on the next `brew upgrade`. Use a venv instead.
-- `npm run python:setup` runs the same logic as Step 4 with graceful fallbacks; running it again after fixing Python is the easiest verification.
+Lifecycle checks use isolated fake services and temporary ports: `apps/api/.venv/bin/python3 scripts/tests/dev-api-processes.test.py`, `apps/api/.venv/bin/python3 scripts/tests/dev-all-lifecycle.test.py` and `apps/api/.venv/bin/python3 scripts/tests/embed-startup.test.py`.
+
+### Updating Python dependencies
+
+- Edit direct dependencies in `apps/api/requirements.in`.
+- Run `npm run python:lock` to regenerate the universal, exact-version, SHA-hashed `apps/api/requirements.txt` lock, then `npm run python:setup` to sync it. Lock regeneration upgrades compatible dependency versions; verify embedding inference and AST chunking afterward.
+- For a Python patch upgrade, update `.python-version`, install that interpreter, move the existing venv aside, and rerun lock/setup. Keep the old environment until verification passes.
+- Verify the environment with `apps/api/.venv/bin/python3 scripts/tests/python-launcher.test.py` and `apps/api/.venv/bin/python3 scripts/tests/python-runtime-smoke.py`. The latter loads the cached model on a temporary port and exercises HTTP embedding and AST chunking; it does not start the API.
+- Do not install packages globally or use `--break-system-packages`. Re-running setup restores the locked environment without changing system packages.
 
 ## Step 5: Build and configure MCP server
 
@@ -135,6 +130,31 @@ After running the script:
 - restart Codex so it reloads `~/.codex/config.toml`
 - restart the khef API or trigger assistant config discovery in the UI
 - verify `/mcp` in Codex shows the `khef` server
+
+### Pulling updates
+
+Run `npm run pull:sync` to pull and run the update steps selected by changed paths.
+Command templates, agents, and output styles use `npm run commands:sync`, which
+copies assistant files directly from this checkout and writes only changed
+contents. Skill-only changes use `npm run skills:sync`. Both also reconcile
+existing prompt-catalog records linked to those files, saving prior content as a
+snapshot when it changes. Identical records are left untouched, and unrelated
+local files are not imported. These steps require the configured database but
+do not need the API running or regenerate project rules, knowledge, or glossary
+files. Actual memory seed changes still use `db:seed:sync`.
+
+If multiple assistant files share a catalog entry, their content and metadata
+must agree. Divergent variants fail with their paths instead of replacing each
+other; first run `npm run commands:sync` to install both assistants, then separate
+the catalog entries if their sources are intentionally different. The single
+assistant sync API returns an actionable 409 for this conflict. Failed pull syncs
+retain their original change range per branch and retry on the next
+`npm run pull:sync` on that branch, even when
+Git is already up to date. To retry without pulling, use
+`npm run pull:sync -- --retry-from <commit-before-update>`.
+
+Preview the selected steps without pulling or running them with
+`npm run pull:sync -- --plan-from <commit-before-update>`.
 
 ## Step 6: Start and verify API server
 

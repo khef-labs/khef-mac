@@ -71,6 +71,27 @@ describe('Voice-reply session capability', () => {
     await client.query('DELETE FROM sessions WHERE file_path LIKE $1', ['%voice-cap-%']);
   });
 
+  it('returns the saved summary timestamp in every active-session lookup', async () => {
+    const id = '019de700-0000-7000-a000-00000000ca08';
+    await heartbeatSession(id, claudeTranscript(id), { pid: process.pid });
+    const { rows } = await client.query(
+      "INSERT INTO session_summary_snapshots (session_id, content) VALUES ($1, 'summary') RETURNING id", [id],
+    );
+    await client.query('INSERT INTO session_summaries (session_id, current_snapshot_id) VALUES ($1, $2)', [id, rows[0].id]);
+    try {
+      const list = (await getCachedActiveSessions({})).find(row => row.id === id);
+      const byId = await getActiveSessionBySessionId(id);
+      const byPid = await getActiveSessionByPid(process.pid);
+      for (const row of [list, byId, byPid]) {
+        expect(row?.id).toBe(id);
+        expect(formatActiveSession(row!).summary_updated_at).toEqual(expect.any(String));
+      }
+    } finally {
+      await client.query('DELETE FROM session_summaries WHERE session_id = $1', [id]);
+      await client.query('DELETE FROM session_summary_snapshots WHERE session_id = $1', [id]);
+    }
+  });
+
   // ── The pure freshness rule ────────────────────────────────────────────
 
   it('reports no capability when a session has never advertised one', () => {

@@ -281,6 +281,7 @@ export async function generateContent(
     contents?: GeminiContent[]
     maxRetries?: number
     useUrlContext?: boolean
+    signal?: AbortSignal
   }
 ): Promise<GenerateResult> {
   const maxRetries = options?.maxRetries ?? 2
@@ -349,6 +350,7 @@ export async function generateContent(
   // Retry loop for transient empty responses
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     const response = await fetch(endpoint, {
+      signal: options?.signal,
       method: 'POST',
       headers: {
         'Authorization': `Bearer ${accessToken}`,

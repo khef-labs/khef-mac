@@ -26,6 +26,7 @@
 .identity { min-width: 0; gap: var(--space-2); font-weight: 600; }
 .identity span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .controls { gap: var(--space-2); flex: none; }
+.audioControls { display: flex; align-items: center; }
 .control, .controlGroup button, .widthSelect {
   min-height: 32px;
   border: 1px solid var(--border);

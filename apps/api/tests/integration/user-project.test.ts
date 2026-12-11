@@ -153,7 +153,7 @@ describe('User Project Integration Tests', () => {
           handle: 'project-pattern',
           title: 'Project pattern',
           content: 'Using functional approach here',
-          type: 'pattern'
+          type: 'pattern', parent_type: 'knowledge'
         }
       });
       const projectMemId = JSON.parse(projectMemRes.payload).memory.id;

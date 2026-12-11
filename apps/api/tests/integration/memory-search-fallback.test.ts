@@ -59,7 +59,7 @@ describe('Memory search — zero-result fallback', () => {
 
     const add = async (handle: string, title: string, content: string, type = 'context') => {
       const res = await app.inject({
-        method: 'POST', url: `/api/projects/${projectId}/memories`, payload: { handle, title, content, type },
+        method: 'POST', url: `/api/projects/${projectId}/memories`, payload: { handle, title, content, type, ...(['context', 'pattern', 'commands'].includes(type) ? { parent_type: 'knowledge' } : {}) },
       });
       return JSON.parse(res.payload).memory.id as string;
     };
@@ -96,7 +96,7 @@ describe('Memory search — zero-result fallback', () => {
     const add = async (project: string, handle: string, title: string, content: string, type = 'context') => {
       const res = await app.inject({
         method: 'POST', url: `/api/projects/${project}/memories`,
-        payload: { handle, title, content, type },
+        payload: { handle, title, content, type, ...(['context', 'pattern', 'commands'].includes(type) ? { parent_type: 'knowledge' } : {}) },
       });
       expect(res.statusCode).toBe(201);
       return JSON.parse(res.payload).memory.id as string;
@@ -267,7 +267,7 @@ describe('Memory search — zero-result fallback', () => {
       const otherId = JSON.parse(otherRes.payload).project.id;
       await app.inject({
         method: 'POST', url: `/api/projects/${otherId}/memories`,
-        payload: { handle: 'flumox-elsewhere', title: 'Flumox elsewhere', content: 'Another flumox pipeline mention.', type: 'context' },
+        payload: { handle: 'flumox-elsewhere', title: 'Flumox elsewhere', content: 'Another flumox pipeline mention.', type: 'context', parent_type: 'knowledge' },
       });
       const scoped = handles(await search('flum-pipel', true));
       expect(scoped).toContain('flumox-pipeline-runner');
@@ -316,7 +316,7 @@ describe('Memory search — zero-result fallback', () => {
       const hiddenId = JSON.parse(hiddenRes.payload).project.id;
       await app.inject({
         method: 'POST', url: `/api/projects/${hiddenId}/memories`,
-        payload: { handle: 'flumox-hidden', title: 'Flumox hidden', content: 'A hidden flumox pipeline mention.', type: 'context' },
+        payload: { handle: 'flumox-hidden', title: 'Flumox hidden', content: 'A hidden flumox pipeline mention.', type: 'context', parent_type: 'knowledge' },
       });
       // projects.hidden is a comma-separated handle list, not JSON.
       await client.query(

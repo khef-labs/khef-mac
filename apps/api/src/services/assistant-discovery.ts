@@ -6,31 +6,15 @@ const log = logger.child({ component: 'assistant-discovery' });
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import { spawn } from 'child_process';
 import { ConfigImport, ConfigScope, ConfigFormat, ConfigType } from '../types';
+import { getCliBin, type PtyCommand } from './pty-runtime';
 
 // Map assistant handle → CLI binary name. Handles not listed here have no
 // associated CLI (e.g. 'gemini') and skip the binary presence check.
-const ASSISTANT_CLI_BINARIES: Record<string, string> = {
+const ASSISTANT_CLI_BINARIES: Record<string, PtyCommand> = {
   'claude-code': 'claude',
   'codex-cli': 'codex',
 };
-
-// Cache `which` results for the lifetime of the process so repeated assistant
-// list calls don't shell out on every request. PATH rarely changes mid-run.
-const cliAvailabilityCache = new Map<string, Promise<boolean>>();
-
-function isBinaryOnPath(binary: string): Promise<boolean> {
-  const cached = cliAvailabilityCache.get(binary);
-  if (cached) return cached;
-  const probe = new Promise<boolean>((resolve) => {
-    const child = spawn('which', [binary], { stdio: 'ignore' });
-    child.on('close', (code) => resolve(code === 0));
-    child.on('error', () => resolve(false));
-  });
-  cliAvailabilityCache.set(binary, probe);
-  return probe;
-}
 
 interface ConfigPath {
   id: string;
@@ -77,8 +61,8 @@ export function expandPath(template: string, projectPath?: string): string {
 /**
  * Check if an assistant is installed. Requires both:
  *   1. At least one imported global config (proves discovery found settings on disk).
- *   2. The associated CLI binary is on PATH (filters out stale config dirs left
- *      behind after the user uninstalled the assistant).
+ *   2. The associated CLI binary is installed, including under another NVM
+ *      version (filters out stale config dirs left after uninstall).
  *
  * Assistants with no CLI mapping in ASSISTANT_CLI_BINARIES skip the binary
  * check. Pass requireBinary=false to opt out (e.g. tests that fake configs
@@ -103,7 +87,7 @@ export async function isAssistantInstalled(
 
   const binary = ASSISTANT_CLI_BINARIES[assistantHandle];
   if (!binary) return true;
-  return isBinaryOnPath(binary);
+  return getCliBin(binary) !== null;
 }
 
 /**

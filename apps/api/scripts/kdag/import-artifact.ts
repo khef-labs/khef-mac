@@ -9,6 +9,8 @@
  * template substitution (input_source: template) has no escaping, so it
  * cannot safely carry raw HTML containing quotes/newlines as a JSON field.
  * See the import-claude-artifact plan memory for why.
+ * The optional mode is read from the owning job via KDAG_JOB_ID, so HTML
+ * continues to travel verbatim over stdin rather than through a JSON template.
  */
 
 const API_URL = process.env.KHEF_API_URL || 'http://localhost:3201';
@@ -30,6 +32,34 @@ process.stdin.on('end', async () => {
       process.exit(1);
     }
     const html = input;
+    let sourceType = 'claude-artifact';
+    let mode = 'html';
+    const jobId = process.env.KDAG_JOB_ID;
+    if (jobId) {
+      const jobRes = await fetch(`${API_URL}/api/kdag/job/${encodeURIComponent(jobId)}?include_content=true`, {
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!jobRes.ok) throw new Error(`Unable to read import options: ${jobRes.status}`);
+      const job = await jobRes.json();
+      if (!Array.isArray(job.inputs)) throw new Error('Invalid job response: inputs are missing');
+      const modeInput = job.inputs.find((entry: { input_type: string }) => entry.input_type === 'mode');
+      if (modeInput?.content !== undefined && typeof modeInput.content !== 'string') {
+        throw new Error('Import mode must be text');
+      }
+      mode = modeInput?.content?.trim() || 'html';
+      const sourceInput = job.inputs.find((entry: { input_type: string }) => entry.input_type === 'source_type');
+      if (sourceInput?.content !== undefined && typeof sourceInput.content !== 'string') {
+        throw new Error('Import source_type must be text');
+      }
+      sourceType = sourceInput?.content?.trim() || 'claude-artifact';
+    }
+    if (!['auto', 'html', 'markdown'].includes(mode)) {
+      throw new Error(`Invalid import mode: ${mode}. Use auto, html, or markdown.`);
+    }
+
+    if (!['claude-artifact', 'claude-doc'].includes(sourceType)) {
+      throw new Error(`Invalid import source_type: ${sourceType}. Use claude-artifact or claude-doc.`);
+    }
 
     const res = await fetch(`${API_URL}/api/artifacts/import`, {
       method: 'POST',
@@ -37,6 +67,8 @@ process.stdin.on('end', async () => {
       body: JSON.stringify({
         html,
         project_id: DEFAULT_PROJECT_ID,
+        mode,
+        source_type: sourceType,
       }),
     });
 

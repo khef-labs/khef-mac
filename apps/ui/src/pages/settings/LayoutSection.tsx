@@ -1,15 +1,21 @@
+import { ChevronDown } from 'lucide-preact'
 import { useState, useEffect, useCallback } from 'preact/hooks'
 import { useSettings } from './useSettings'
+import { lightPalettes, type ColorMode, type LightPalette } from '../../lib/settings'
 import styles from './SettingsShared.module.css'
 
 export function LayoutSection() {
   const { settings, loading, saving, error, success, save, getDescription, clearMessages } = useSettings()
+  const [lightPalette, setLightPalette] = useState<LightPalette>('classic')
+  const [colorMode, setColorMode] = useState<ColorMode>('system')
   const [pageWidth, setPageWidth] = useState('')
   const [boardMaxWidth, setBoardMaxWidth] = useState('')
   const [showPageMetaFooter, setShowPageMetaFooter] = useState(true)
 
   useEffect(() => {
     if (settings) {
+      setLightPalette(settings.layout.lightPalette)
+      setColorMode(settings.layout.colorMode)
       setPageWidth(String(settings.layout.pageWidth))
       setBoardMaxWidth(String(settings.layout.boardMaxWidth))
       setShowPageMetaFooter(settings.layout.showPageMetaFooter)
@@ -21,8 +27,8 @@ export function LayoutSection() {
     const bw = parseInt(boardMaxWidth, 10)
     if (isNaN(pw) || pw < 400 || pw > 2000) return
     if (isNaN(bw) || bw < 600 || bw > 3000) return
-    await save({ layout: { pageWidth: pw, boardMaxWidth: bw, showPageMetaFooter } })
-  }, [pageWidth, boardMaxWidth, showPageMetaFooter, save])
+    await save({ layout: { colorMode, lightPalette, pageWidth: pw, boardMaxWidth: bw, showPageMetaFooter } })
+  }, [colorMode, lightPalette, pageWidth, boardMaxWidth, showPageMetaFooter, save])
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -32,6 +38,8 @@ export function LayoutSection() {
       } else if (e.key === 'Escape') {
         e.preventDefault()
         if (settings) {
+          setLightPalette(settings.layout.lightPalette)
+          setColorMode(settings.layout.colorMode)
           setPageWidth(String(settings.layout.pageWidth))
           setBoardMaxWidth(String(settings.layout.boardMaxWidth))
           setShowPageMetaFooter(settings.layout.showPageMetaFooter)
@@ -44,7 +52,9 @@ export function LayoutSection() {
   }, [handleSave, settings, clearMessages])
 
   const hasChanges = settings
-    ? pageWidth !== String(settings.layout.pageWidth) ||
+    ? lightPalette !== settings.layout.lightPalette ||
+      colorMode !== settings.layout.colorMode ||
+      pageWidth !== String(settings.layout.pageWidth) ||
       boardMaxWidth !== String(settings.layout.boardMaxWidth) ||
       showPageMetaFooter !== settings.layout.showPageMetaFooter
     : false
@@ -54,6 +64,30 @@ export function LayoutSection() {
   return (
     <>
       <div class={styles.section}>
+        <div class={styles.field}>
+          <label class={styles.label} htmlFor="colorMode">Color mode</label>
+          <div class={styles.modelSelectWrap} style={{ maxWidth: 200 }}>
+            <select id="colorMode" class={styles.select} value={colorMode}
+              onChange={(event) => setColorMode(event.currentTarget.value as ColorMode)}>
+              <option value="system">Follow system</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+            <ChevronDown class={styles.modelSelectIcon} size={16} aria-hidden="true" />
+          </div>
+        </div>
+        <div class={styles.field}>
+          <label class={styles.label} htmlFor="lightPalette">Light palette</label>
+          <div class={styles.modelSelectWrap} style={{ maxWidth: 200 }}>
+            <select id="lightPalette" class={styles.select} value={lightPalette}
+              onChange={(event) => setLightPalette(event.currentTarget.value as LightPalette)}>
+              {Object.entries(lightPalettes).map(([value, label]) => (
+                <option key={value} value={value}>{label}</option>
+              ))}
+            </select>
+            <ChevronDown class={styles.modelSelectIcon} size={16} aria-hidden="true" />
+          </div>
+        </div>
         <div class={styles.field}>
           <label class={styles.label} htmlFor="pageWidth">
             Page Width (pixels)

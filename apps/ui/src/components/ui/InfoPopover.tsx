@@ -1,6 +1,6 @@
 import type { ComponentChildren } from 'preact'
 import { createPortal } from 'preact/compat'
-import { useCallback, useEffect, useRef, useState } from 'preact/hooks'
+import { useCallback, useEffect, useId, useRef, useState } from 'preact/hooks'
 import { Info } from 'lucide-preact'
 import styles from './InfoPopover.module.css'
 
@@ -31,6 +31,7 @@ const GAP_PX = 8
  * leaves the trigger.
  */
 export function InfoPopover({ label, children, align = 'end', size = 12, testId }: InfoPopoverProps) {
+  const tooltipId = useId()
   const triggerRef = useRef<HTMLButtonElement>(null)
   const [pos, setPos] = useState<{ top: number; left?: number; right?: number } | null>(null)
   // `shown` lags `pos` by one frame so the mount-then-class-flip transition plays.
@@ -41,7 +42,7 @@ export function InfoPopover({ label, children, align = 'end', size = 12, testId 
     if (!rect) return
     const top = rect.bottom + GAP_PX
     setPos(align === 'start'
-      ? { top, left: rect.left }
+      ? { top, left: Math.max(0, Math.min(rect.left, window.innerWidth - 320)) }
       : { top, right: Math.max(0, window.innerWidth - rect.right) })
   }, [align])
 
@@ -56,6 +57,22 @@ export function InfoPopover({ label, children, align = 'end', size = 12, testId 
     return () => cancelAnimationFrame(id)
   }, [pos])
 
+  useEffect(() => {
+    if (!pos) return
+    const dismiss = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') close()
+    }
+    const outside = (event: PointerEvent) => {
+      if (!triggerRef.current?.contains(event.target as Node)) close()
+    }
+    document.addEventListener('keydown', dismiss)
+    document.addEventListener('pointerdown', outside)
+    return () => {
+      document.removeEventListener('keydown', dismiss)
+      document.removeEventListener('pointerdown', outside)
+    }
+  }, [pos, close])
+
   return (
     <span class={styles.wrap} data-testid={testId} onMouseEnter={open} onMouseLeave={close}>
       <button
@@ -67,6 +84,8 @@ export function InfoPopover({ label, children, align = 'end', size = 12, testId 
         // ancestors, so only the popover shows on hover.
         title=""
         aria-expanded={pos !== null}
+        aria-describedby={pos ? tooltipId : undefined}
+        onClick={open}
         onFocus={open}
         onBlur={close}
       >
@@ -75,6 +94,7 @@ export function InfoPopover({ label, children, align = 'end', size = 12, testId 
       {pos && createPortal(
         <div
           class={`${styles.popover}${shown ? ` ${styles.open}` : ''}`}
+          id={tooltipId}
           role="tooltip"
           data-testid={testId ? `${testId}-popover` : undefined}
           style={{ top: `${pos.top}px`, left: pos.left != null ? `${pos.left}px` : undefined, right: pos.right != null ? `${pos.right}px` : undefined }}

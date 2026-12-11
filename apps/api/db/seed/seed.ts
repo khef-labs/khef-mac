@@ -49,6 +49,7 @@ async function runSqlSeeds(client: Client): Promise<void> {
     'seeds/kdag_input_types_local.sql',
     'seeds/dbx_saved_queries.sql',
     'seeds/kapi_collection_khef.sql',
+    'seeds/kapi_diagnostics.sql',
   ];
 
   for (const file of seedFiles) {

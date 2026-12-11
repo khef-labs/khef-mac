@@ -91,7 +91,9 @@ describe('GET /api/vector/search — PostgreSQL enforces eligibility', () => {
     const res = await app.inject({
       method: 'POST',
       url: `/api/projects/${project}/memories`,
-      payload: { handle, title, content: `${title} content about retrieval.`, type },
+      payload: { handle, title, content: `${title} content about retrieval.`, type,
+        ...(['context', 'pattern', 'commands'].includes(type) ? { parent_type: 'knowledge' } : {}),
+      },
     });
     expect(res.statusCode).toBe(201);
     ids[handle] = JSON.parse(res.payload).memory.id;

@@ -1,0 +1,17 @@
+.heading {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.heading.heading button {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  cursor: help;
+}

@@ -57,7 +57,7 @@ describe('Memory Metadata API', () => {
         handle: 'test-memory',
         title: 'Test Memory',
         content: '# Test\n\n```mermaid\nflowchart LR\n  A --> B\n```',
-        type: 'context'
+        type: 'context', parent_type: 'knowledge'
       }
     });
     testMemoryId = JSON.parse(memoryRes.body).memory.id;

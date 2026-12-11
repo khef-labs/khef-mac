@@ -487,7 +487,7 @@ export function useMemoryMetadataEditor({
       if (mode === 'snapshot') {
         await refreshSnapshots()
       }
-      showToast(`Synced from ${result.source?.type || 'external source'}`)
+      showToast(`Synced from ${result.source?.type || 'external source'}${result.comments_retained ? `. Kept ${result.comments_retained} previously imported comments not returned by Google.` : ''}`)
     } catch (err: any) {
       showToast(err.message || 'Sync failed')
     } finally {

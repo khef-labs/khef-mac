@@ -32,18 +32,12 @@ import { SchemaErdPanel } from './SchemaErdPanel'
 import { EditRowDialog } from './EditRowDialog'
 import styles from './DbxPage.module.css'
 
-// Minimum keeps header + ~1 row of content visible — going below this clips the
-// section's filter input and items because each panel uses its own overflow-y:
-// auto. Default lands users on a useful "showing content" view on first visit
-// instead of a header-only stub. See pattern memory:
-// pattern-page-meta-footer-and-resizable-sidebar-sections
-const SECTION_HEIGHT_MIN = 96
-const SECTION_HEIGHT_DEFAULT = 140
-
-function loadSectionHeight(value: number | undefined): number {
-  if (!value || value <= SECTION_HEIGHT_MIN) return SECTION_HEIGHT_DEFAULT
-  return value
-}
+const SIDEBAR_TABS = [
+  { id: 'connections', label: 'Connections' },
+  { id: 'queries', label: 'Saved queries' },
+  { id: 'scripts', label: 'Scripts' },
+] as const
+type SidebarTab = typeof SIDEBAR_TABS[number]['id']
 
 /**
  * Coerce stored param defaults (TEXT in dbx.saved_query_params.default_value)
@@ -91,6 +85,15 @@ export function DbxPage() {
   const [, setLocation] = useLocation()
   const { showToast } = useToast()
   const stored = useRef(loadStore().dbx)
+  const [sidebarTab, setSidebarTab] = useState<SidebarTab>(() =>
+    SIDEBAR_TABS.some(tab => tab.id === stored.current.sidebarTab) ? stored.current.sidebarTab : 'connections'
+  )
+
+  function selectSidebarTab(tab: SidebarTab) {
+    setSidebarTab(tab)
+    setSidebarContext(null)
+    saveStore({ dbx: { ...loadStore().dbx, sidebarTab: tab } })
+  }
 
   // Tree state
   const [connections, setConnections] = useState<DbxConnection[]>([])
@@ -187,25 +190,7 @@ export function DbxPage() {
 
   const getSelectedTextRef = useRef<(() => string | null) | null>(null)
   const foldActionsRef = useRef<{ foldAll: () => void; unfoldAll: () => void } | null>(null)
-  const sidebarRef = useRef<HTMLDivElement>(null)
-  const [scriptsHeight, setScriptsHeight] = useState(() => loadSectionHeight(loadStore().dbx.scriptsHeight))
-  const [savedQueriesHeight, setSavedQueriesHeight] = useState(() => loadSectionHeight(loadStore().dbx.savedQueriesHeight))
   const [sidebarWidth, setSidebarWidth] = useState(() => loadStore().dbx.sidebarWidth)
-
-  useEffect(() => {
-    const store = loadStore().dbx
-    const nextScriptsHeight = loadSectionHeight(store.scriptsHeight)
-    const nextSavedQueriesHeight = loadSectionHeight(store.savedQueriesHeight)
-    if (store.scriptsHeight !== nextScriptsHeight || store.savedQueriesHeight !== nextSavedQueriesHeight) {
-      saveStore({
-        dbx: {
-          ...store,
-          scriptsHeight: nextScriptsHeight,
-          savedQueriesHeight: nextSavedQueriesHeight,
-        },
-      })
-    }
-  }, [])
 
   // Consume `/dbx?open=<saved-query-id>` once on mount: opens the query
   // in a fresh SQL tab and strips the param from the URL so a refresh doesn't
@@ -361,41 +346,6 @@ export function DbxPage() {
       alert(`Failed to restore snapshot: ${err?.message || err}`)
     }
   }
-
-  // ─── Sidebar divider drag ───
-
-  function makeSectionResizer(
-    storeKey: 'scriptsHeight' | 'savedQueriesHeight',
-    setter: (h: number | ((prev: number) => number)) => void,
-    currentHeight: number,
-  ) {
-    return (e: MouseEvent) => {
-      e.preventDefault()
-      const startY = e.clientY
-      const sidebar = sidebarRef.current
-      if (!sidebar) return
-      const sidebarRect = sidebar.getBoundingClientRect()
-      const startHeight = currentHeight
-
-      function onMouseMove(ev: MouseEvent) {
-        const delta = startY - ev.clientY
-        setter(Math.max(SECTION_HEIGHT_MIN, Math.min(sidebarRect.height - 100, startHeight + delta)))
-      }
-      function onMouseUp() {
-        document.removeEventListener('mousemove', onMouseMove)
-        document.removeEventListener('mouseup', onMouseUp)
-        setter((h: number) => {
-          saveStore({ dbx: { ...loadStore().dbx, [storeKey]: h } })
-          return h
-        })
-      }
-      document.addEventListener('mousemove', onMouseMove)
-      document.addEventListener('mouseup', onMouseUp)
-    }
-  }
-
-  const onScriptsDividerMouseDown = makeSectionResizer('scriptsHeight', setScriptsHeight, scriptsHeight)
-  const onSavedQueriesDividerMouseDown = makeSectionResizer('savedQueriesHeight', setSavedQueriesHeight, savedQueriesHeight)
 
   // ─── Results resize drag ───
 
@@ -1025,123 +975,147 @@ export function DbxPage() {
 
   return (
     <div class={styles.wrapper}>
+      <header class={styles.pageHeader}>
+        <h1 class={styles.pageTitle}>DBX</h1>
+      </header>
       {/* Sidebar */}
       <div
         class={styles.sidebar}
-        ref={sidebarRef}
-        style={{
-          '--sidebar-width': `${sidebarWidth}px`,
-          // 7-row grid: header / filter / tree(1fr) / drag1 / saved-queries /
-          // drag2 / scripts. Each section gets its own pixel track and divider
-          // above it so they resize independently. Adding a child without
-          // adding a row produces a misaligned divider (looks like a small
-          // floating blue rectangle on the sidebar's left edge).
-          gridTemplateRows: `auto auto minmax(0, 1fr) auto minmax(${SECTION_HEIGHT_MIN}px, ${savedQueriesHeight}px) auto minmax(${SECTION_HEIGHT_MIN}px, ${scriptsHeight}px)`,
-        } as any}
+        style={{ '--sidebar-width': `${sidebarWidth}px` } as any}
       >
-        <div class={styles.sidebarHeader}>
-          <span class={styles.sidebarTitle}>Connections</span>
-          <button class={styles.btnAdd} onClick={() => setShowConnDialog(true)}><Plus size={12} /> New</button>
+        <div class={styles.sidebarTabs} role="tablist" aria-label="Database explorer sidebar">
+          {SIDEBAR_TABS.map((tab, index) => (
+            <button
+              key={tab.id}
+              id={`dbx-sidebar-tab-${tab.id}`}
+              role="tab"
+              type="button"
+              aria-selected={sidebarTab === tab.id}
+              aria-controls={`dbx-sidebar-panel-${tab.id}`}
+              tabIndex={sidebarTab === tab.id ? 0 : -1}
+              class={clsx(styles.sidebarTab, sidebarTab === tab.id && styles.sidebarTabActive)}
+              onClick={() => selectSidebarTab(tab.id)}
+              onKeyDown={event => {
+                let next = index
+                if (event.key === 'ArrowRight') next = (index + 1) % SIDEBAR_TABS.length
+                else if (event.key === 'ArrowLeft') next = (index + SIDEBAR_TABS.length - 1) % SIDEBAR_TABS.length
+                else if (event.key === 'Home') next = 0
+                else if (event.key === 'End') next = SIDEBAR_TABS.length - 1
+                else return
+                event.preventDefault()
+                selectSidebarTab(SIDEBAR_TABS[next].id)
+                document.getElementById(`dbx-sidebar-tab-${SIDEBAR_TABS[next].id}`)?.focus()
+              }}
+            >{tab.label}</button>
+          ))}
         </div>
-        <div class={styles.treeFilter}>
-          <Search size={12} />
-          <input
-            type="text"
-            class={styles.treeFilterInput}
-            placeholder="Filter objects..."
-            value={treeFilter}
-            onInput={e => setTreeFilter((e.target as HTMLInputElement).value)}
-          />
-          {treeFilter && <button class={styles.treeFilterClear} onClick={() => setTreeFilter('')}><X size={10} /></button>}
-        </div>
-
-        <div class={styles.treeSection}>
-          <ConnectionTree
-            connections={connections}
-            treeData={treeData}
-            openNodes={openNodes}
-            activeNodeKey={activeNodeKey}
-            filter={treeFilter}
-            onNodeClick={onNodeClick}
-            onNodeDoubleClick={onTableDoubleClick}
-            onToggleNode={toggleNode}
-            onEditConnection={(conn) => { setEditingConnection(conn); setShowConnDialog(true) }}
-            onConnectionDeleted={loadConnections}
-            onGenerateSchemaErd={openSchemaErd}
-          />
-        </div>
-
-        <div class={styles.sidebarDivider} onMouseDown={onSavedQueriesDividerMouseDown} />
-
-        <SavedQueriesPanel
-          sessionId={UI_SESSION_ID}
-          reloadKey={savedQueriesReloadKey}
-          onFoldersChanged={() => setSavedQueriesReloadKey(k => k + 1)}
-          activeConnectionId={sidebarActiveConnectionId}
-          connections={connections}
-          onOpen={openSavedQueryInTab}
-          onManageAll={() => setLocation('/dbx/saved-queries')}
-          onContextMenu={(q, x, y) => setSidebarContext({
-            x, y, kind: 'saved-query', id: q.id, name: q.name, handle: q.handle,
-            connection_id: q.connection_id, folder_id: q.folder_id,
-          })}
-        />
-
-        <div class={styles.sidebarDivider} onMouseDown={onScriptsDividerMouseDown} />
-
-        <div class={styles.scriptsSection} data-scripts>
+        {/* Keep panels mounted so filters, expansion and scroll survive switches. */}
+        <div class={styles.sidebarPanel} role="tabpanel" id="dbx-sidebar-panel-connections" aria-labelledby="dbx-sidebar-tab-connections" hidden={sidebarTab !== 'connections'}>
           <div class={styles.sidebarHeader}>
-            <span class={styles.sidebarTitle}>Scripts</span>
-            <button class={styles.btnAdd} onClick={() => setShowNewScriptDialog(true)} title="New script"><Plus size={12} /> New</button>
+            <span class={styles.sidebarTitle}>Connections</span>
+            <button class={styles.btnAdd} onClick={() => setShowConnDialog(true)}><Plus size={12} /> New</button>
           </div>
-          {scripts.length > 0 && (
-            <div class={styles.scriptFilterBar}>
-              <Search size={11} />
-              <input
-                class={styles.scriptFilterInput}
-                value={scriptFilter}
-                onInput={e => setScriptFilter((e.target as HTMLInputElement).value)}
-                placeholder="Filter scripts..."
-              />
-              {scriptFilter && <button class={styles.treeFilterClear} onClick={() => setScriptFilter('')}><X size={10} /></button>}
+          <div class={styles.treeFilter}>
+            <Search size={12} />
+            <input
+              type="text"
+              class={styles.treeFilterInput}
+              placeholder="Filter objects..."
+              value={treeFilter}
+              onInput={e => setTreeFilter((e.target as HTMLInputElement).value)}
+            />
+            {treeFilter && <button class={styles.treeFilterClear} onClick={() => setTreeFilter('')}><X size={10} /></button>}
+          </div>
+
+          <div class={styles.treeSection}>
+            <ConnectionTree
+              connections={connections}
+              treeData={treeData}
+              openNodes={openNodes}
+              activeNodeKey={activeNodeKey}
+              filter={treeFilter}
+              onNodeClick={onNodeClick}
+              onNodeDoubleClick={onTableDoubleClick}
+              onToggleNode={toggleNode}
+              onEditConnection={(conn) => { setEditingConnection(conn); setShowConnDialog(true) }}
+              onConnectionDeleted={loadConnections}
+              onGenerateSchemaErd={openSchemaErd}
+            />
+          </div>
+
+        </div>
+
+        <div class={styles.sidebarPanel} role="tabpanel" id="dbx-sidebar-panel-queries" aria-labelledby="dbx-sidebar-tab-queries" hidden={sidebarTab !== 'queries'}>
+          <SavedQueriesPanel
+            sessionId={UI_SESSION_ID}
+            reloadKey={savedQueriesReloadKey}
+            onFoldersChanged={() => setSavedQueriesReloadKey(k => k + 1)}
+            activeConnectionId={sidebarActiveConnectionId}
+            connections={connections}
+            onOpen={openSavedQueryInTab}
+            onManageAll={() => setLocation('/dbx/saved-queries')}
+            onContextMenu={(q, x, y) => setSidebarContext({
+              x, y, kind: 'saved-query', id: q.id, name: q.name, handle: q.handle,
+              connection_id: q.connection_id, folder_id: q.folder_id,
+            })}
+          />
+        </div>
+
+        <div class={styles.sidebarPanel} role="tabpanel" id="dbx-sidebar-panel-scripts" aria-labelledby="dbx-sidebar-tab-scripts" hidden={sidebarTab !== 'scripts'}>
+          <div class={styles.scriptsSection} data-scripts>
+            <div class={styles.sidebarHeader}>
+              <span class={styles.sidebarTitle}>Scripts</span>
+              <button class={styles.btnAdd} onClick={() => setShowNewScriptDialog(true)} title="New script"><Plus size={12} /> New</button>
             </div>
-          )}
-          <div class={styles.scriptsList}>
-            {scriptGroups.length === 0 && (
-              <div class={styles.scriptEmpty}>{scripts.length > 0 ? 'No matching scripts' : 'No saved scripts'}</div>
-            )}
-            {scriptGroups.map(group => (
-              <div key={group.key} class={styles.connectionGroup}>
-                <div class={`${styles.connectionGroupLabel} ${group.active ? styles.connectionGroupActive : ''}`}>
-                  <span class={styles.connectionGroupName}>{group.label}</span>
-                  <span class={styles.connectionGroupCount}>{group.items.length}</span>
-                </div>
-                {group.items.map(s => (
-                  <div
-                    key={s.id}
-                    data-testid={`dbx-script-row--${s.id}`}
-                    class={styles.scriptItem}
-                    onClick={() => openScriptInTab(s)}
-                    onContextMenu={(e) => {
-                      e.preventDefault()
-                      setSidebarContext({
-                        x: (e as MouseEvent).clientX,
-                        y: (e as MouseEvent).clientY,
-                        kind: 'script',
-                        id: s.id,
-                        name: s.name,
-                      })
-                    }}
-                  >
-                    <FileText size={12} />
-                    <span class={styles.scriptItemLabel}>{s.name}</span>
-                    <button class={styles.scriptDelete} onClick={(e) => { e.stopPropagation(); setDeletingScript(s) }} title="Delete script">
-                      <X size={11} />
-                    </button>
-                  </div>
-                ))}
+            {scripts.length > 0 && (
+              <div class={styles.scriptFilterBar}>
+                <Search size={11} />
+                <input
+                  class={styles.scriptFilterInput}
+                  value={scriptFilter}
+                  onInput={e => setScriptFilter((e.target as HTMLInputElement).value)}
+                  placeholder="Filter scripts..."
+                />
+                {scriptFilter && <button class={styles.treeFilterClear} onClick={() => setScriptFilter('')}><X size={10} /></button>}
               </div>
-            ))}
+            )}
+            <div class={styles.scriptsList}>
+              {scriptGroups.length === 0 && (
+                <div class={styles.scriptEmpty}>{scripts.length > 0 ? 'No matching scripts' : 'No saved scripts'}</div>
+              )}
+              {scriptGroups.map(group => (
+                <div key={group.key} class={styles.connectionGroup}>
+                  <div class={`${styles.connectionGroupLabel} ${group.active ? styles.connectionGroupActive : ''}`}>
+                    <span class={styles.connectionGroupName}>{group.label}</span>
+                    <span class={styles.connectionGroupCount}>{group.items.length}</span>
+                  </div>
+                  {group.items.map(s => (
+                    <div
+                      key={s.id}
+                      data-testid={`dbx-script-row--${s.id}`}
+                      class={styles.scriptItem}
+                      onClick={() => openScriptInTab(s)}
+                      onContextMenu={(e) => {
+                        e.preventDefault()
+                        setSidebarContext({
+                          x: (e as MouseEvent).clientX,
+                          y: (e as MouseEvent).clientY,
+                          kind: 'script',
+                          id: s.id,
+                          name: s.name,
+                        })
+                      }}
+                    >
+                      <FileText size={12} />
+                      <span class={styles.scriptItemLabel}>{s.name}</span>
+                      <button class={styles.scriptDelete} onClick={(e) => { e.stopPropagation(); setDeletingScript(s) }} title="Delete script">
+                        <X size={11} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              ))}
+            </div>
           </div>
         </div>
       </div>

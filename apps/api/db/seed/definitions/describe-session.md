@@ -7,7 +7,7 @@ inputs:
   - type: session_id
     required: true
     description: Session id to describe (the JSONL filename; not always UUID-shaped)
-    example: "dd092605-2ef3-41d4-82bd-77a6db5169e0"
+    example: "00000000-0000-7000-8000-a7a0faf23af7"
   - type: prompt
     required: false
     description: Custom synthesis prompt (overrides default summarize-session prompt)

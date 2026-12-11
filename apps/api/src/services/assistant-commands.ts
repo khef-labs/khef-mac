@@ -61,7 +61,7 @@ interface AssistantPaths {
 // so a value compares equal to itself when a file is edited. Only string
 // values are returned. Falls back to a simple line parser when the YAML is
 // invalid, so a malformed file still lists with its name.
-function parseFrontmatter(content: string): ParsedFrontmatter {
+export function parseFrontmatter(content: string): ParsedFrontmatter {
   const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/);
   if (!match) {
     return { frontmatter: {}, body: content.trim() };
@@ -811,7 +811,7 @@ export interface SyncResult {
   action: 'created' | 'updated' | 'unchanged';
 }
 
-const CODEX_BUILT_IN_SKILLS = new Set(['assume-identity', 'get-session-summary', 'khef-canvas-slides']);
+const CODEX_BUILT_IN_SKILLS = new Set(['assume-identity', 'diagram', 'get-session-summary', 'khef-canvas-slides']);
 
 export function syncBuiltInSkills(assistantHandle: string): SyncResult[] {
   if (assistantHandle !== 'claude-code' && assistantHandle !== 'codex-cli') {
@@ -875,6 +875,24 @@ export function syncBuiltInSkills(assistantHandle: string): SyncResult[] {
       } else if (fs.readFileSync(targetScript, 'utf8') !== scriptContent) {
         fs.writeFileSync(targetScript, scriptContent, 'utf8');
         if (action === 'unchanged') action = 'updated';
+      }
+    }
+
+    // Skills may link to supporting references. Install them with the entrypoint
+    // so those links work in both assistant skill directories.
+    const sourceReferencesDir = path.join(sourceDir, 'references');
+    if (fs.existsSync(sourceReferencesDir)) {
+      const targetReferencesDir = path.join(targetSkillDir, 'references');
+      ensureDir(targetReferencesDir);
+      for (const reference of fs.readdirSync(sourceReferencesDir, { withFileTypes: true })) {
+        if (!reference.isFile()) continue;
+        const sourceReference = path.join(sourceReferencesDir, reference.name);
+        const targetReference = path.join(targetReferencesDir, reference.name);
+        const content = fs.readFileSync(sourceReference);
+        if (!fs.existsSync(targetReference) || !fs.readFileSync(targetReference).equals(content)) {
+          fs.writeFileSync(targetReference, content);
+          if (action === 'unchanged') action = 'updated';
+        }
       }
     }
 

@@ -1,19 +1,10 @@
 import { useState, useEffect } from 'preact/hooks'
 import { X, Layers, Check, Loader2 } from 'lucide-preact'
-import { getAllCollections, getMemoryCollections, addToCollection, removeFromCollection } from '../../lib/api'
+import { getAllCollections, getMemoryCollections, addToCollection, removeFromCollection, collectionHomeRef, type GlobalCollection } from '../../lib/api'
 import { useToast } from '../ui'
 import styles from './AddToCollectionModal.module.css'
 
-interface CollectionItem {
-  id: string
-  handle: string
-  name: string
-  description: string | null
-  project_id: string
-  project_handle: string
-  project_name: string
-  memory_count: number
-}
+type CollectionItem = GlobalCollection
 
 interface AddToCollectionModalProps {
   memoryId: string
@@ -65,7 +56,7 @@ export function AddToCollectionModal({
     const isMember = memberOf.has(col.id)
     try {
       if (isMember) {
-        await removeFromCollection(col.project_id, col.id, memoryId)
+        await removeFromCollection(collectionHomeRef(col), col.id, memoryId)
         setMemberOf((prev) => {
           const next = new Set(prev)
           next.delete(col.id)
@@ -74,7 +65,7 @@ export function AddToCollectionModal({
         showToast('Removed from collection')
         onRemoved?.(col.id)
       } else {
-        await addToCollection(col.project_id, col.id, memoryId)
+        await addToCollection(collectionHomeRef(col), col.id, memoryId)
         setMemberOf((prev) => new Set([...prev, col.id]))
         showToast('Added to collection')
         onAdded?.(col.id)
@@ -104,10 +95,10 @@ export function AddToCollectionModal({
 
   // Group collections by project, current project first
   const grouped = collections.reduce<Map<string, { projectName: string; projectHandle: string; items: CollectionItem[] }>>((acc, col) => {
-    if (!acc.has(col.project_id)) {
-      acc.set(col.project_id, { projectName: col.project_name, projectHandle: col.project_handle, items: [] })
+    if (!acc.has(collectionHomeRef(col))) {
+      acc.set(collectionHomeRef(col), { projectName: col.home?.name || col.project_name, projectHandle: col.team_id ? 'team' : col.project_handle, items: [] })
     }
-    acc.get(col.project_id)!.items.push(col)
+    acc.get(collectionHomeRef(col))!.items.push(col)
     return acc
   }, new Map())
 

@@ -1,3 +1,4 @@
+import { listCommentThreads, type ThreadPageQuery } from '../services/comment-pages';
 import { FastifyPluginAsync } from 'fastify';
 import { query, querySingle } from '../db/client';
 import { Comment, CreateCommentInput, UpdateCommentInput, PaginationMetadata, CommentEntityType } from '../types';
@@ -30,6 +31,10 @@ const commentRoutes: FastifyPluginAsync = async (fastify) => {
       return reply.code(404).send({ error: 'Memory not found' });
     }
 
+    if ((request.query as any).view === 'threads') {
+      return listCommentThreads('memory', memoryId, request.query as ThreadPageQuery);
+    }
+
     const conditions = ["entity_type = 'memory'", 'entity_id = $1'];
     const params: any[] = [memoryId];
     let idx = 2;
@@ -49,7 +54,7 @@ const commentRoutes: FastifyPluginAsync = async (fastify) => {
     const totalCount = parseInt(countResult?.count || '0', 10);
 
     const comments = await query<Comment>(
-      `SELECT * FROM comments WHERE ${where} ORDER BY created_at ${orderDir} LIMIT $${idx} OFFSET $${idx + 1}`,
+      `SELECT * FROM comments WHERE ${where} ORDER BY created_at ${orderDir}, id ${orderDir} LIMIT $${idx} OFFSET $${idx + 1}`,
       [...params, limitNum, offsetNum]
     );
 
@@ -189,6 +194,7 @@ const commentRoutes: FastifyPluginAsync = async (fastify) => {
       idx++;
     }
     if (hasAnchorText) {
+      sets.push('anchor_valid = true');
       sets.push(`anchor_text = $${idx}`);
       // anchor_text is VARCHAR(500); cap a non-null excerpt to the column width
       // so the UPDATE cannot trip Postgres 22001 (value too long).

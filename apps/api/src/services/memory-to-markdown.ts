@@ -9,6 +9,8 @@ export interface MemoryExportData {
   title: string;
   content: string;
   type: string;
+  parent_type?: string;
+  external_source_type?: string;
   status: string;
   project_name: string;
   project_handle: string;

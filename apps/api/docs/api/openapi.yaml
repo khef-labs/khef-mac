@@ -82,6 +82,34 @@ tags:
   - name: artifacts
     description: Claude Artifact classification and import
 paths:
+  /api/search:
+    $ref: './paths/team-space.yaml#/Search'
+  /api/collections:
+    $ref: './paths/team-space.yaml#/Collections'
+  /api/collections/{collectionId}:
+    $ref: './paths/team-space.yaml#/CollectionById'
+  /api/session-teams/{teamId}/space:
+    $ref: './paths/team-space.yaml#/Space'
+  /api/session-teams/{teamId}/space/collections:
+    $ref: './paths/team-space.yaml#/Create'
+  /api/session-teams/{teamId}/space/links:
+    $ref: './paths/team-space.yaml#/Links'
+  /api/session-teams/{teamId}/space/links/{collectionId}:
+    $ref: './paths/team-space.yaml#/LinkById'
+  /api/session-teams/{teamId}/collections:
+    $ref: './paths/team-space.yaml#/OwnedCollections'
+  /api/session-teams/{teamId}/collections/{collectionId}:
+    $ref: './paths/team-space.yaml#/OwnedCollectionById'
+  /api/local-apps/list:
+    $ref: './paths/local-apps.yaml#/List'
+  /api/local-apps/register:
+    $ref: './paths/local-apps.yaml#/Register'
+  /api/local-apps/{id}/{action}:
+    $ref: './paths/local-apps.yaml#/Control'
+  /api/local-apps/{id}/message:
+    $ref: './paths/local-apps.yaml#/Message'
+  /api/local-apps/tokens.css:
+    $ref: './paths/local-apps.yaml#/Tokens'
   /api/kapi/folders/{id}/sections:
     $ref: paths/kapi.yaml#/FolderSections
   /api/kapi/sections/{id}:
@@ -532,6 +560,14 @@ paths:
     $ref: paths/dbx.yaml#/DbxErdSave
   /api/artifacts/import:
     $ref: paths/artifacts.yaml#/ArtifactsImport
+  /api/plans/{id}:
+    $ref: paths/comment-history.yaml#/PlansById
+  /api/plans/{id}/comments:
+    $ref: paths/comment-history.yaml#/PlansByIdComments
+
+  /api/kapi/requests/{id}/duplicate:
+    $ref: paths/kapi.yaml#/DuplicateRequest
+
 components:
   parameters:
     ProjectId:

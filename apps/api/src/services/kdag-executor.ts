@@ -21,6 +21,7 @@ import { notifyKdagJobCompletion } from './kdag-completion-notify';
 import { reconcileSessionDocsInBackground } from './summary-embeddings';
 import { getSessionIdentityScopeForSession } from './session-identities';
 import { validateSessionSummaryOutput } from './session-summary-output';
+import { getCodexBin } from './pty-runtime';
 
 /**
  * Store a job run failure in Redis for quick agent retrieval.
@@ -87,7 +88,54 @@ const MAP_REDUCE_THRESHOLD = 100_000;
 const STEP_TIMEOUT_MS = 2 * 60 * 1000;
 
 /** Active job execution tracking (worker pool). */
-const activeJobs = new Map<string, { runId: string; child: import('child_process').ChildProcess | null }>();
+const activeJobs = new Map<string, { runId: string; child: import('child_process').ChildProcess | null; abortController?: AbortController; cancelRequested?: boolean }>();
+
+export function reserveActiveJob(jobId: string, runId: string): () => void {
+  activeJobs.set(jobId, { runId, child: null, cancelRequested: activeJobs.get(jobId)?.cancelRequested });
+  return () => activeJobs.delete(jobId);
+}
+
+export function registerJobChild(jobId: string, child: import('child_process').ChildProcess): void {
+  const entry = activeJobs.get(jobId);
+  if (!entry) return;
+  entry.child = child;
+  if (entry.cancelRequested) terminateJobChild(child);
+}
+
+function terminateJobChild(child: import('child_process').ChildProcess): void {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  // Cancellation is explicit. Kill the isolated group immediately so a
+  // descendant cannot survive its leader and no later timer can hit a reused
+  // numeric process-group ID.
+  if (child.pid) {
+    try {
+      process.kill(-child.pid, 'SIGKILL');
+      return;
+    } catch { /* Child may not own a process group. */ }
+  }
+  child.kill('SIGKILL');
+}
+
+function registerJobAbort(runId: string, controller: AbortController): void {
+  for (const entry of activeJobs.values()) {
+    if (entry.runId !== runId) continue;
+    entry.abortController = controller;
+    if (entry.cancelRequested) controller.abort();
+    break;
+  }
+}
+
+async function assertJobRunActive(runId: string): Promise<void> {
+  const state = await querySingle<{ status: string; canceled: boolean }>(
+    `SELECT jr.status, EXISTS (
+       SELECT 1 FROM kdag.job_queue jq WHERE jq.run_id = jr.id AND jq.cancel_requested
+     ) AS canceled FROM kdag.job_runs jr WHERE jr.id = $1`,
+    [runId]
+  );
+  if (!state || state.status !== 'running' || state.canceled) {
+    throw new Error('Job canceled or no longer running');
+  }
+}
 
 /** Max concurrent jobs — loaded from settings on init, reloadable. */
 let maxConcurrency = 3;
@@ -299,6 +347,12 @@ export function resolveToolSurface(
   };
 }
 
+export function isRetrySafeClaudeInvocation(claude: ClaudeStepOptions, userAllowedTools: string[]): boolean {
+  if (claude.context !== 'minimal') return false;
+  const surface = resolveToolSurface(claude.context, userAllowedTools, claude.tools, claude.mcpServers);
+  return surface.tools.length === 0 && surface.mcpServers.length === 0;
+}
+
 /**
  * Compose the `claude -p` argv for a step. Exported so the flag contract is
  * unit-testable without spawning anything.
@@ -401,6 +455,7 @@ export function runClaude(args: {
     log.info({ cliArgs: cliArgs.map(a => a.length > 200 ? `${a.slice(0, 200)}…` : a), context, promptLen: args.promptText.length }, 'Spawning claude -p (prompt via stdin)');
 
     const child = spawn('claude', cliArgs, {
+      detached: true,
       stdio: ['pipe', 'pipe', 'pipe'],
       // In `user` mode the user's interactive hooks run; KHEF_KDAG lets them
       // tell this background pipeline call apart from a real conversation.
@@ -512,7 +567,8 @@ export function runCodex(args: {
 
     log.info({ model: args.model, promptLen: args.promptText.length }, 'Spawning codex exec (prompt via stdin)');
 
-    const child = spawn('codex', cliArgs, {
+    const child = spawn(getCodexBin() ?? 'codex', cliArgs, {
+      detached: true,
       stdio: ['pipe', 'pipe', 'pipe'],
       // Match the Claude runner's marker so current and future managed hooks
       // can recognize that this is pipeline work, not an interactive session.
@@ -595,6 +651,7 @@ async function runGemini(args: {
   useThinking?: boolean;
   thinkingBudget?: number;
   maxRetries?: number;
+  signal?: AbortSignal;
 }): Promise<{ text: string; grounding?: { searchQueries: string[]; sources: Array<{ uri: string; title: string }> }; urlContext?: { fetched: Array<{ url: string; status: string }> }; thinking?: { text: string; tokenCount: number }; tokens?: { input: number; output: number; thoughts: number } }> {
   log.info({ model: args.model, promptLen: args.promptText.length, useGoogleSearch: args.useGoogleSearch, useUrlContext: args.useUrlContext, useThinking: args.useThinking }, 'Calling Gemini');
   try {
@@ -605,6 +662,7 @@ async function runGemini(args: {
       useThinking: args.useThinking,
       thinkingBudget: args.thinkingBudget,
       maxRetries: args.maxRetries,
+      signal: args.signal,
     });
     return {
       text: result.response,
@@ -806,7 +864,7 @@ export async function recordKdagPromptUsage(jobRunId: string, usage: ClaudeModel
   );
 }
 
-async function runPrompt(args: {
+export async function runPrompt(args: {
   jobRunId: string;
   promptText: string;
   backend: 'claude' | 'codex' | 'gemini';
@@ -821,8 +879,21 @@ async function runPrompt(args: {
   claude?: ClaudeStepOptions;
   onChild?: (child: import('child_process').ChildProcess) => void;
 }): Promise<PromptResult> {
+  // The previous invocation must not authorize replay of a later step. This
+  // checkpoint is durable before any new backend or tool-enabled child starts.
+  await query('UPDATE kdag.job_runs SET inflight_retry_safe = false WHERE id = $1', [args.jobRunId]);
+  await assertJobRunActive(args.jobRunId);
   if (args.backend === 'gemini') {
-    const geminiResult = await runGemini({ promptText: args.promptText, model: args.model, useGoogleSearch: args.useGoogleSearch, useUrlContext: args.useUrlContext, useThinking: args.useThinking, thinkingBudget: args.thinkingBudget, maxRetries: args.maxRetries });
+    const controller = new AbortController();
+    registerJobAbort(args.jobRunId, controller);
+    let geminiResult: Awaited<ReturnType<typeof runGemini>>;
+    try {
+      geminiResult = await runGemini({ promptText: args.promptText, model: args.model, useGoogleSearch: args.useGoogleSearch, useUrlContext: args.useUrlContext, useThinking: args.useThinking, thinkingBudget: args.thinkingBudget, maxRetries: args.maxRetries, signal: controller.signal });
+    } finally {
+      for (const entry of activeJobs.values()) {
+        if (entry.runId === args.jobRunId && entry.abortController === controller) entry.abortController = undefined;
+      }
+    }
     const text = geminiResult.text.trim();
     if (!text) {
       // generateContent should already throw for empty responses, but guard anyway
@@ -833,6 +904,7 @@ async function runPrompt(args: {
     if (geminiResult.urlContext) metadata.url_context = geminiResult.urlContext;
     if (geminiResult.thinking) metadata.thinking = geminiResult.thinking;
     if (geminiResult.tokens) metadata.tokens = geminiResult.tokens;
+    await assertJobRunActive(args.jobRunId);
     return { text, ...(Object.keys(metadata).length > 0 && { metadata }) };
   }
   if (args.backend === 'codex') {
@@ -851,15 +923,20 @@ async function runPrompt(args: {
     }
     // codex exec does not expose the served model; record that the CLI's own
     // default was used so default-model runs are not blank in step metadata.
+    await assertJobRunActive(args.jobRunId);
     return args.model ? { text } : { text, metadata: { model: 'cli-default' } };
   }
   // Default: Claude
   const claude: ClaudeStepOptions = { ...args.claude };
   if (!claude.context) claude.context = await getKdagClaudeContext();
   const userAllowedTools = claude.context === 'minimal' ? DEFAULT_ALLOWED_TOOLS : await getKdagAllowedTools();
+  const safeToRetry = isRetrySafeClaudeInvocation(claude, userAllowedTools);
+  await query('UPDATE kdag.job_runs SET inflight_retry_safe = $2 WHERE id = $1', [args.jobRunId, safeToRetry]);
   // JSON output so the result envelope reports the SERVED model (modelUsage),
   // which is recorded in step metadata even when no --model override is given.
-  const result = await runClaude({
+  let result: Awaited<ReturnType<typeof runClaude>>;
+  try {
+    result = await runClaude({
     promptText: args.promptText,
     model: args.model,
     outputFormat: 'json',
@@ -867,7 +944,10 @@ async function runPrompt(args: {
     allowedTools: userAllowedTools,
     claude,
     onChild: args.onChild,
-  });
+    });
+  } finally {
+    await query('UPDATE kdag.job_runs SET inflight_retry_safe = false WHERE id = $1', [args.jobRunId]);
+  }
   const parsed = parseClaudeJsonOutput(result.stdout);
   if (parsed?.usage?.length) {
     try {
@@ -907,6 +987,7 @@ async function runPrompt(args: {
     command: cmdParts.join(' '),
   };
   if (parsed?.model) metadata.model = parsed.model;
+  await assertJobRunActive(args.jobRunId);
   return { text, metadata };
 }
 
@@ -972,6 +1053,7 @@ export function runCode(args: {
     log.info({ command, scriptPath: args.scriptPath, jobId: args.jobId, inputLen: args.input.length, cwd: args.cwd }, `Spawning ${command} for code step`);
 
     const child = spawn(command, runtime.args, {
+      detached: true,
       cwd: args.cwd ? expandTilde(args.cwd) : undefined,
       stdio: ['pipe', 'pipe', 'pipe'],
       env: { ...process.env, KDAG_JOB_ID: args.jobId },
@@ -1140,29 +1222,29 @@ export async function executeJob(jobId: string, opts?: { model?: string; cliFlag
     [jobId]
   );
 
-  // Create a new run or reuse a queued one
+  // Immediate submissions pre-create pending runs; pool-backed submissions use queued.
   let runId: string;
   if (opts?.existingRunId) {
-    await query(
-      "UPDATE kdag.job_runs SET status = 'running', started_at = NOW(), model = COALESCE($2, model), cli_flags = COALESCE($3, cli_flags) WHERE id = $1",
-      [opts.existingRunId, opts?.model || null, opts?.cliFlags ? JSON.stringify(opts.cliFlags) : null]
+    const started = await query(
+      "UPDATE kdag.job_runs SET status = 'running', started_at = NOW(), model = COALESCE($2, model), cli_flags = COALESCE($3, cli_flags), step_timeout_ms = COALESCE($4, step_timeout_ms), batch_delay_ms = COALESCE($5, batch_delay_ms) WHERE id = $1 AND status IN ('pending', 'queued') AND NOT EXISTS (SELECT 1 FROM kdag.job_queue WHERE run_id = $1 AND cancel_requested) RETURNING id",
+      [opts.existingRunId, opts?.model || null, opts?.cliFlags ? JSON.stringify(opts.cliFlags) : null, opts?.stepTimeoutMs ?? null, opts?.batchDelayMs ?? null]
     );
+    if (started.length === 0) throw new Error('Job canceled before execution started');
     runId = opts.existingRunId;
   } else {
     const run = await querySingle<{ id: string }>(
-      `INSERT INTO kdag.job_runs (job_id, status, model, cli_flags, started_at)
-       VALUES ($1, 'running', $2, $3, NOW())
+      `INSERT INTO kdag.job_runs (job_id, status, model, cli_flags, started_at, step_timeout_ms, batch_delay_ms)
+       VALUES ($1, 'running', $2, $3, NOW(), $4, $5)
        RETURNING id`,
-      [jobId, opts?.model || null, opts?.cliFlags ? JSON.stringify(opts.cliFlags) : null]
+      [jobId, opts?.model || null, opts?.cliFlags ? JSON.stringify(opts.cliFlags) : null, opts?.stepTimeoutMs ?? null, opts?.batchDelayMs ?? null]
     );
     runId = run!.id;
   }
 
   // Register in worker pool
-  activeJobs.set(jobId, { runId, child: null });
+  reserveActiveJob(jobId, runId);
   const onChild = (child: import('child_process').ChildProcess) => {
-    const entry = activeJobs.get(jobId);
-    if (entry) entry.child = child;
+    registerJobChild(jobId, child);
   };
   const startTime = Date.now();
 
@@ -1205,10 +1287,17 @@ export async function executeJob(jobId: string, opts?: { model?: string; cliFlag
     );
 
     // Mark run completed
-    await query(
-      'UPDATE kdag.job_runs SET status = $1, exit_code = 0, duration_ms = $2, completed_at = NOW() WHERE id = $3',
+    const completed = await query(
+      `UPDATE kdag.job_runs SET status = $1, exit_code = 0, duration_ms = $2, completed_at = NOW()
+       WHERE id = $3 AND status = 'running'
+         AND NOT EXISTS (SELECT 1 FROM kdag.job_queue WHERE run_id = $3 AND cancel_requested)
+       RETURNING id`,
       ['completed', durationMs, runId]
     );
+    if (completed.length === 0) {
+      await query('DELETE FROM kdag.job_outputs WHERE job_run_id = $1', [runId]);
+      throw new Error('Job canceled before completion');
+    }
 
     // For session_summary jobs, upsert session summary
     const transcriptInput = inputs.find(i => i.input_type_key === 'transcript');
@@ -1513,6 +1602,7 @@ async function executeDefinitionJob(
   }
 
   for (const defStep of defSteps) {
+    await assertJobRunActive(runId);
     // Skip already-completed steps (retry resume)
     if (stepOutputs.has(defStep.key)) {
       lastOutput = stepOutputs.get(defStep.key)!;
@@ -2141,30 +2231,7 @@ async function executeLegacyRetry(
 async function executeMapReduce(runId: string, promptText: string, chunkPromptText: string, inputContext: string, backend: 'claude' | 'codex' | 'gemini', model?: string, resuming?: boolean, timeoutMs?: number, _batchDelayMs?: number, onChild?: (child: import('child_process').ChildProcess) => void): Promise<string> {
   const batches = splitIntoBatches(inputContext);
 
-  if (!resuming) {
-    // Create step rows for a fresh run
-    const client = await getClient();
-    try {
-      await client.query('BEGIN');
-      for (let i = 0; i < batches.length; i++) {
-        const batchInput = `${chunkPromptText}\n\n---\n\n${batches[i]}`;
-        await client.query(
-          'INSERT INTO kdag.job_steps (job_run_id, step_index, step_type, input_chars, input_text) VALUES ($1, $2, $3, $4, $5)',
-          [runId, i, 'batch_summary', batches[i].length, batchInput]
-        );
-      }
-      await client.query(
-        'INSERT INTO kdag.job_steps (job_run_id, step_index, step_type) VALUES ($1, $2, $3)',
-        [runId, batches.length, 'synthesis']
-      );
-      await client.query('COMMIT');
-    } catch (err) {
-      await client.query('ROLLBACK');
-      throw err;
-    } finally {
-      client.release();
-    }
-  }
+  await ensureLegacyMapReduceSteps(runId, batches, chunkPromptText);
 
   // Load existing step statuses (for resume: skip completed steps)
   const existingSteps = resuming
@@ -2268,6 +2335,37 @@ async function executeMapReduce(runId: string, promptText: string, chunkPromptTe
   return finalOutput;
 }
 
+/** Ensure a legacy run has every batch row, including after an interrupted insert. */
+export async function ensureLegacyMapReduceSteps(runId: string, batches: string[], chunkPromptText: string): Promise<void> {
+  // A process can stop before the initial step transaction commits. Ensure
+  // every missing row exists when resuming, while preserving completed rows.
+  const client = await getClient();
+  try {
+    await client.query('BEGIN');
+    for (let i = 0; i < batches.length; i++) {
+      const batchInput = `${chunkPromptText}\n\n---\n\n${batches[i]}`;
+      await client.query(
+        `INSERT INTO kdag.job_steps (job_run_id, step_index, step_type, input_chars, input_text)
+         SELECT $1, $2, $3, $4, $5
+          WHERE NOT EXISTS (SELECT 1 FROM kdag.job_steps WHERE job_run_id = $1 AND step_index = $2)`,
+        [runId, i, 'batch_summary', batches[i].length, batchInput]
+      );
+    }
+    await client.query(
+      `INSERT INTO kdag.job_steps (job_run_id, step_index, step_type)
+       SELECT $1, $2, $3
+        WHERE NOT EXISTS (SELECT 1 FROM kdag.job_steps WHERE job_run_id = $1 AND step_index = $2)`,
+      [runId, batches.length, 'synthesis']
+    );
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 /**
  * Retry a failed job run from where it left off.
  *
@@ -2277,8 +2375,8 @@ async function executeMapReduce(runId: string, promptText: string, chunkPromptTe
  */
 export async function retryJobRun(jobId: string, runId: string, opts?: { model?: string; stepTimeoutMs?: number; batchDelayMs?: number }): Promise<string> {
   // Validate run exists and is failed
-  const runRow = await querySingle<{ id: string; status: string }>(
-    'SELECT id, status FROM kdag.job_runs WHERE id = $1 AND job_id = $2',
+  const runRow = await querySingle<{ id: string; status: string; step_timeout_ms: number | null; batch_delay_ms: number | null }>(
+    'SELECT id, status, step_timeout_ms, batch_delay_ms FROM kdag.job_runs WHERE id = $1 AND job_id = $2',
     [runId, jobId]
   );
   if (!runRow) {
@@ -2287,6 +2385,11 @@ export async function retryJobRun(jobId: string, runId: string, opts?: { model?:
   if (runRow.status !== 'failed') {
     throw new Error(`Run ${runId} is ${runRow.status}, not failed`);
   }
+  opts = {
+    ...opts,
+    stepTimeoutMs: opts?.stepTimeoutMs ?? runRow.step_timeout_ms ?? undefined,
+    batchDelayMs: opts?.batchDelayMs ?? runRow.batch_delay_ms ?? undefined,
+  };
 
   // Load job
   const job = await querySingle<JobRow>(
@@ -2312,20 +2415,34 @@ export async function retryJobRun(jobId: string, runId: string, opts?: { model?:
   );
 
   // Reset run and step statuses
-  await query(
-    "UPDATE kdag.job_runs SET status = 'running', error = NULL, exit_code = NULL, completed_at = NULL, started_at = NOW() WHERE id = $1",
-    [runId]
-  );
+  const startClient = await getClient();
+  try {
+    await startClient.query('BEGIN');
+    const started = await startClient.query(
+      `UPDATE kdag.job_runs SET status = 'running', error = NULL, exit_code = NULL,
+       completed_at = NULL, started_at = NOW(), step_timeout_ms = $2, batch_delay_ms = $3
+       WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM kdag.job_queue WHERE run_id = $1 AND cancel_requested)
+       RETURNING id`,
+      [runId, opts.stepTimeoutMs ?? null, opts.batchDelayMs ?? null]
+    );
+    if (started.rowCount === 0) throw new Error('Job canceled before retry started');
+    await startClient.query('UPDATE kdag.job_queue SET manual_retry_claimed = false WHERE run_id = $1', [runId]);
+    await startClient.query('COMMIT');
+  } catch (err) {
+    await startClient.query('ROLLBACK');
+    throw err;
+  } finally {
+    startClient.release();
+  }
   await query(
     "UPDATE kdag.job_steps SET status = 'pending', output_text = NULL, duration_ms = NULL WHERE job_run_id = $1 AND status IN ('failed', 'canceled')",
     [runId]
   );
 
   // Register in worker pool
-  activeJobs.set(jobId, { runId, child: null });
+  reserveActiveJob(jobId, runId);
   const onChild = (child: import('child_process').ChildProcess) => {
-    const entry = activeJobs.get(jobId);
-    if (entry) entry.child = child;
+    registerJobChild(jobId, child);
   };
   const startTime = Date.now();
 
@@ -2371,10 +2488,17 @@ export async function retryJobRun(jobId: string, runId: string, opts?: { model?:
       [runId, textFormat!.id, finalOutput]
     );
 
-    await query(
-      'UPDATE kdag.job_runs SET status = $1, exit_code = 0, duration_ms = $2, completed_at = NOW() WHERE id = $3',
+    const completed = await query(
+      `UPDATE kdag.job_runs SET status = $1, exit_code = 0, duration_ms = $2, completed_at = NOW()
+       WHERE id = $3 AND status = 'running'
+         AND NOT EXISTS (SELECT 1 FROM kdag.job_queue WHERE run_id = $3 AND cancel_requested)
+       RETURNING id`,
       ['completed', durationMs, runId]
     );
+    if (completed.length === 0) {
+      await query('DELETE FROM kdag.job_outputs WHERE job_run_id = $1', [runId]);
+      throw new Error('Job canceled before completion');
+    }
 
     const transcriptInput = inputs.find(i => i.input_type_key === 'transcript');
     if (job.job_type_key === 'session_summary' && transcriptInput?.ref_type === 'session' && transcriptInput.ref_id) {
@@ -2499,20 +2623,21 @@ export async function rerunJobFromStep(
     [jobId]
   );
 
-  // Create a new run or reuse a queued one
+  // Accept both pre-created immediate runs and queued reruns, preserving cancellation fencing.
   let runId: string;
   if (opts?.existingRunId) {
-    await query(
-      "UPDATE kdag.job_runs SET status = 'running', started_at = NOW(), model = COALESCE($2, model) WHERE id = $1",
-      [opts.existingRunId, opts?.model || null]
+    const started = await query(
+      "UPDATE kdag.job_runs SET status = 'running', started_at = NOW(), model = COALESCE($2, model), step_timeout_ms = COALESCE($3, step_timeout_ms), batch_delay_ms = COALESCE($4, batch_delay_ms) WHERE id = $1 AND status IN ('pending', 'queued') AND NOT EXISTS (SELECT 1 FROM kdag.job_queue WHERE run_id = $1 AND cancel_requested) RETURNING id",
+      [opts.existingRunId, opts?.model || null, opts?.stepTimeoutMs ?? null, opts?.batchDelayMs ?? null]
     );
+    if (started.length === 0) throw new Error('Job canceled before rerun started');
     runId = opts.existingRunId;
   } else {
     const run = await querySingle<{ id: string }>(
-      `INSERT INTO kdag.job_runs (job_id, status, model, started_at)
-       VALUES ($1, 'running', $2, NOW())
+      `INSERT INTO kdag.job_runs (job_id, status, model, started_at, step_timeout_ms, batch_delay_ms)
+       VALUES ($1, 'running', $2, NOW(), $3, $4)
        RETURNING id`,
-      [jobId, opts?.model || null]
+      [jobId, opts?.model || null, opts?.stepTimeoutMs ?? null, opts?.batchDelayMs ?? null]
     );
     runId = run!.id;
   }
@@ -2540,10 +2665,9 @@ export async function rerunJobFromStep(
   }
 
   // Register in worker pool
-  activeJobs.set(jobId, { runId, child: null });
+  reserveActiveJob(jobId, runId);
   const onChild = (child: import('child_process').ChildProcess) => {
-    const entry = activeJobs.get(jobId);
-    if (entry) entry.child = child;
+    registerJobChild(jobId, child);
   };
   const startTime = Date.now();
 
@@ -2574,10 +2698,17 @@ export async function rerunJobFromStep(
       [runId, textFormat!.id, finalOutput]
     );
 
-    await query(
-      'UPDATE kdag.job_runs SET status = $1, exit_code = 0, duration_ms = $2, completed_at = NOW() WHERE id = $3',
+    const completed = await query(
+      `UPDATE kdag.job_runs SET status = $1, exit_code = 0, duration_ms = $2, completed_at = NOW()
+       WHERE id = $3 AND status = 'running'
+         AND NOT EXISTS (SELECT 1 FROM kdag.job_queue WHERE run_id = $3 AND cancel_requested)
+       RETURNING id`,
       ['completed', durationMs, runId]
     );
+    if (completed.length === 0) {
+      await query('DELETE FROM kdag.job_outputs WHERE job_run_id = $1', [runId]);
+      throw new Error('Job canceled before completion');
+    }
 
     const transcriptInput = inputs.find(i => i.input_type_key === 'transcript');
     if (job.job_type_key === 'session_summary' && transcriptInput?.ref_type === 'session' && transcriptInput.ref_id) {
@@ -2948,25 +3079,18 @@ export function getRunningJobIds(): string[] {
 /** Kill a specific job's subprocess. The executor's catch block handles cleanup. */
 export function cancelJobProcess(jobId: string): boolean {
   const entry = activeJobs.get(jobId);
-  if (!entry?.child || entry.child.killed) return false;
-  entry.child.kill('SIGTERM');
-  const child = entry.child;
-  setTimeout(() => {
-    if (child && !child.killed) child.kill('SIGKILL');
-  }, 5000);
+  if (!entry) return false;
+  entry.cancelRequested = true;
+  entry.abortController?.abort();
+  if (!entry.child) return true;
+  terminateJobChild(entry.child);
   return true;
 }
 
 /** Kill all running subprocesses (for graceful shutdown). */
 export function killAllProcesses(): void {
   for (const [, entry] of activeJobs) {
-    if (entry.child && !entry.child.killed) {
-      entry.child.kill('SIGTERM');
-      const child = entry.child;
-      setTimeout(() => {
-        if (child && !child.killed) child.kill('SIGKILL');
-      }, 5000);
-    }
+    if (entry.child) terminateJobChild(entry.child);
   }
 }
 
@@ -2983,7 +3107,9 @@ export async function getQueueState(): Promise<{
             ROW_NUMBER() OVER (ORDER BY jq.created_at)::text AS position
      FROM kdag.job_queue jq
      JOIN kdag.job_runs jr ON jr.id = jq.run_id
-     WHERE jr.status = 'queued'
+     WHERE jq.claimed_at IS NULL AND NOT jq.cancel_requested AND (jr.status = 'queued' OR
+       (jq.is_retry AND jr.status = 'failed' AND
+         (jr.error = 'Server restarted during execution' OR jq.manual_retry_claimed)))
      ORDER BY jq.created_at`,
     []
   );
@@ -2994,70 +3120,234 @@ export async function getQueueState(): Promise<{
   };
 }
 
-/** Fill available pool slots from the queue (called from finally blocks and on concurrency change). */
-async function processQueue(): Promise<void> {
-  while (activeJobs.size < maxConcurrency) {
-    const next = await querySingle<{
-      id: string; job_id: string; run_id: string;
-      step_timeout_ms: number | null; batch_delay_ms: number | null; is_retry: boolean;
-      from_step: string | null; from_batch: number | null;
-      model: string | null; cli_flags: Record<string, unknown> | null;
-    }>(
-      `SELECT jq.id, jq.job_id, jq.run_id, jq.step_timeout_ms, jq.batch_delay_ms, jq.is_retry, jq.from_step, jq.from_batch,
-              jr.model, jr.cli_flags
-       FROM kdag.job_queue jq
-       JOIN kdag.job_runs jr ON jr.id = jq.run_id
-       WHERE jr.status = 'queued'
-       ORDER BY jq.created_at
-       LIMIT 1`,
-      []
+interface QueuedJob {
+  id: string; job_id: string; run_id: string;
+  step_timeout_ms: number | null; batch_delay_ms: number | null; is_retry: boolean;
+  from_step: string | null; from_batch: number | null;
+  model: string | null; cli_flags: Record<string, unknown> | null;
+}
+
+// A database failure must not turn a claim into permanent ownership. Keep
+// unfinished claim housekeeping until the database accepts it, then pump again.
+type QueueAction = { kind: 'release' } | { kind: 'finish'; error?: string };
+const pendingQueueActions = new Map<string, QueueAction>();
+
+/** Serialize cancellation with claim cleanup, and commit the run state with it. */
+export async function disposeQueueClaim(id: string, action: QueueAction): Promise<void> {
+  const client = await getClient();
+  try {
+    await client.query('BEGIN');
+    const result = await client.query<{ run_id: string; cancel_requested: boolean }>(
+      'SELECT run_id, cancel_requested FROM kdag.job_queue WHERE id = $1 FOR UPDATE', [id]
     );
-    if (!next) break;
-
-    // Remove from queue
-    await query('DELETE FROM kdag.job_queue WHERE id = $1', [next.id]);
-
-    const opts = {
-      model: next.model || undefined,
-      cliFlags: next.cli_flags || undefined,
-      stepTimeoutMs: next.step_timeout_ms || undefined,
-      batchDelayMs: next.batch_delay_ms || undefined,
-    };
-
-    if (next.is_retry) {
-      // Find the failed run to retry from
-      const failedRun = await querySingle<{ id: string }>(
-        "SELECT id FROM kdag.job_runs WHERE job_id = $1 AND status = 'failed' ORDER BY created_at DESC LIMIT 1",
-        [next.job_id]
-      );
-      // Delete the queued placeholder run (retryJobRun resets the failed run directly)
-      await query('DELETE FROM kdag.job_runs WHERE id = $1', [next.run_id]);
-      if (!failedRun) {
-        log.warn({ jobId: next.job_id }, 'Queued retry but no failed run found, skipping');
-        continue;
+    const claim = result.rows[0];
+    if (claim) {
+      const error = claim.cancel_requested ? 'Canceled by user' : action.kind === 'finish' ? action.error : undefined;
+      if (error !== undefined) {
+        await client.query(
+          `UPDATE kdag.job_runs SET status = 'failed', error = $2, completed_at = NOW()
+           WHERE id = $1 AND (status IN ('queued', 'running') OR ($3 AND status = 'failed'))`,
+          [claim.run_id, error, claim.cancel_requested]
+        );
       }
-      log.info({ jobId: next.job_id, failedRunId: failedRun.id }, 'Processing queued retry');
-      retryJobRun(next.job_id, failedRun.id, opts).catch(err => {
-        log.error({ jobId: next.job_id, err: err.message }, 'Queued retry error');
-      });
-    } else if (next.from_step) {
-      log.info({ jobId: next.job_id, runId: next.run_id, fromStep: next.from_step }, 'Processing queued rerun');
-      rerunJobFromStep(next.job_id, next.from_step, { ...opts, existingRunId: next.run_id, fromBatch: next.from_batch ?? undefined }).catch(err => {
-        log.error({ jobId: next.job_id, err: err.message }, 'Queued rerun error');
-      });
-    } else {
-      log.info({ jobId: next.job_id, runId: next.run_id }, 'Processing queued job');
-      executeJob(next.job_id, { ...opts, existingRunId: next.run_id }).catch(err => {
-        log.error({ jobId: next.job_id, err: err.message }, 'Queued job execution error');
-      });
+      if (action.kind === 'finish' || claim.cancel_requested) {
+        await client.query('DELETE FROM kdag.job_queue WHERE id = $1', [id]);
+      } else {
+        await client.query('UPDATE kdag.job_queue SET claimed_at = NULL WHERE id = $1', [id]);
+      }
+    }
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+let queueRetryTimer: ReturnType<typeof setTimeout> | undefined;
+function scheduleQueueRetry(): void {
+  if (queueRetryTimer) return;
+  queueRetryTimer = setTimeout(() => {
+    queueRetryTimer = undefined;
+    processQueue().catch(err => log.error({ err: err.message }, 'Error retrying job queue'));
+  }, 5000);
+  queueRetryTimer.unref();
+}
+
+function settleClaimedJob(next: QueuedJob, run: Promise<string>): void {
+  let retrySetup = false;
+  let failure: string | undefined;
+  run.catch(async err => {
+    failure = err instanceof Error ? err.message : String(err);
+    log.error({ jobId: next.job_id, err: err.message }, 'Queued job execution error');
+    if (next.is_retry) {
+      const state = await querySingle<{ status: string; error: string | null }>(
+        'SELECT status, error FROM kdag.job_runs WHERE id = $1', [next.run_id]
+      );
+      if (state?.status === 'failed' && state.error === 'Server restarted during execution') {
+        retrySetup = true;
+        pendingQueueActions.set(next.id, { kind: 'release' });
+        scheduleQueueRetry();
+      }
+    }
+  }).finally(async () => {
+    activeJobs.delete(next.job_id);
+    if (!retrySetup) {
+      pendingQueueActions.set(next.id, { kind: 'finish', error: failure });
+      // Housekeeping runs inside the pump's retry boundary. A failed DELETE
+      // must not suppress the wakeup for every other queued job.
+      processQueue().catch(err => log.error({ err: err.message }, 'Error processing queue after job completion'));
+    }
+  }).catch(err => log.error({ jobId: next.job_id, err: err.message }, 'Queued job cleanup error'));
+}
+
+/** Claim one queue row atomically across concurrent queue processors. */
+export async function claimNextQueuedJob(): Promise<QueuedJob | null> {
+  return querySingle<QueuedJob>(
+    `UPDATE kdag.job_queue jq SET claimed_at = NOW()
+       FROM (
+         SELECT candidate.id, jr.model, jr.cli_flags
+           FROM kdag.job_queue candidate
+           JOIN kdag.job_runs jr ON jr.id = candidate.run_id
+          WHERE candidate.claimed_at IS NULL AND NOT candidate.cancel_requested
+            AND (jr.status = 'queued' OR
+              (candidate.is_retry AND jr.status = 'failed' AND
+                (jr.error = 'Server restarted during execution' OR candidate.manual_retry_claimed)))
+          ORDER BY candidate.created_at
+          LIMIT 1
+          FOR UPDATE OF candidate SKIP LOCKED
+       ) claimed
+       WHERE jq.id = claimed.id
+       RETURNING jq.id, jq.job_id, jq.run_id, jq.step_timeout_ms, jq.batch_delay_ms,
+                 jq.is_retry, jq.from_step, jq.from_batch, claimed.model, claimed.cli_flags`,
+    []
+  );
+}
+
+/** Replace a manual retry placeholder with the run it will actually execute. */
+export async function handoffQueuedRetry(queueId: string, placeholderRunId: string, failedRunId: string): Promise<void> {
+  const client = await getClient();
+  try {
+    await client.query('BEGIN');
+    const changed = await client.query(
+      'UPDATE kdag.job_queue SET run_id = $2, manual_retry_claimed = true WHERE id = $1 AND NOT cancel_requested RETURNING id',
+      [queueId, failedRunId]
+    );
+    if (changed.rowCount === 0) throw new Error('Job canceled before retry started');
+    await client.query('DELETE FROM kdag.job_runs WHERE id = $1', [placeholderRunId]);
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/** Fill available pool slots from the queue (called from finally blocks and on concurrency change). */
+let queueProcessing = false;
+let queueRerunRequested = false;
+async function processQueue(): Promise<void> {
+  if (queueProcessing) {
+    queueRerunRequested = true;
+    return;
+  }
+  queueProcessing = true;
+  try {
+    for (const [id, action] of pendingQueueActions) {
+      await disposeQueueClaim(id, action);
+      pendingQueueActions.delete(id);
+    }
+    while (activeJobs.size < maxConcurrency) {
+      const next = await claimNextQueuedJob();
+      if (!next) break;
+
+      // Reserve capacity before any awaited job setup; executors replace this
+      // entry when they register their child process.
+      reserveActiveJob(next.job_id, next.run_id);
+
+      const opts = {
+        model: next.model || undefined,
+        cliFlags: next.cli_flags || undefined,
+        stepTimeoutMs: next.step_timeout_ms || undefined,
+        batchDelayMs: next.batch_delay_ms || undefined,
+      };
+
+      try {
+        const cancelState = await querySingle<{ cancel_requested: boolean }>(
+          'SELECT cancel_requested FROM kdag.job_queue WHERE id = $1', [next.id]
+        );
+        if (!cancelState || cancelState.cancel_requested || activeJobs.get(next.job_id)?.cancelRequested) {
+          pendingQueueActions.set(next.id, { kind: 'finish', error: 'Canceled by user' });
+          await disposeQueueClaim(next.id, pendingQueueActions.get(next.id)!);
+          pendingQueueActions.delete(next.id);
+          activeJobs.delete(next.job_id);
+          continue;
+        }
+        if (next.is_retry) {
+          // Restart recovery queues the failed run itself. Manual retries use
+          // a queued placeholder until the claim is handed to the failed run.
+          const queuedRun = await querySingle<{ status: string }>(
+            'SELECT status FROM kdag.job_runs WHERE id = $1', [next.run_id]
+          );
+          const failedRun = queuedRun?.status === 'failed'
+            ? { id: next.run_id }
+            : await querySingle<{ id: string }>(
+                "SELECT id FROM kdag.job_runs WHERE job_id = $1 AND status = 'failed' ORDER BY created_at DESC LIMIT 1",
+                [next.job_id]
+              );
+          if (!failedRun) {
+            pendingQueueActions.set(next.id, { kind: 'finish', error: 'Queued retry has no failed run to retry' });
+            await disposeQueueClaim(next.id, pendingQueueActions.get(next.id)!);
+            pendingQueueActions.delete(next.id);
+            activeJobs.delete(next.job_id);
+            log.warn({ jobId: next.job_id }, 'Queued retry but no failed run found, skipping');
+            continue;
+          }
+          if (queuedRun?.status === 'queued') {
+            // Persist the actual retry target before it starts. On restart
+            // there must be only one queue row for the failed run.
+            await handoffQueuedRetry(next.id, next.run_id, failedRun.id);
+            next.run_id = failedRun.id;
+          }
+          log.info({ jobId: next.job_id, failedRunId: failedRun.id }, 'Processing queued retry');
+          reserveActiveJob(next.job_id, failedRun.id);
+          settleClaimedJob(next, retryJobRun(next.job_id, failedRun.id, opts));
+        } else if (next.from_step) {
+          log.info({ jobId: next.job_id, runId: next.run_id, fromStep: next.from_step }, 'Processing queued rerun');
+          settleClaimedJob(next, rerunJobFromStep(next.job_id, next.from_step, { ...opts, existingRunId: next.run_id, fromBatch: next.from_batch ?? undefined }));
+        } else {
+          log.info({ jobId: next.job_id, runId: next.run_id }, 'Processing queued job');
+          settleClaimedJob(next, executeJob(next.job_id, { ...opts, existingRunId: next.run_id }));
+        }
+      } catch (err) {
+        activeJobs.delete(next.job_id);
+        if (!pendingQueueActions.has(next.id)) pendingQueueActions.set(next.id, { kind: 'release' });
+        log.error({ jobId: next.job_id, runId: next.run_id, err: err instanceof Error ? err.message : String(err) }, 'Queue setup failed; claim will be released and retried');
+        throw err;
+      }
+    }
+    if (pendingQueueActions.size === 0 && queueRetryTimer) {
+      clearTimeout(queueRetryTimer);
+      queueRetryTimer = undefined;
+    }
+  } catch (err) {
+    scheduleQueueRetry();
+    throw err;
+  } finally {
+    queueProcessing = false;
+    if (queueRerunRequested) {
+      queueRerunRequested = false;
+      processQueue().catch(err => log.error({ err: err.message }, 'Error processing queued wakeup'));
     }
   }
 }
 
 /**
  * Initialize the job queue on server startup.
- * Recovers from crashes by marking orphaned running runs as failed
- * and processing any remaining queued jobs.
+ * Recovers interrupted runs by queuing a retry of the same run, preserving
+ * completed steps, then processes the persistent queue.
  */
 export async function initJobQueue(): Promise<void> {
   // Load concurrency setting
@@ -3067,20 +3357,7 @@ export async function initJobQueue(): Promise<void> {
   maxConcurrency = Math.max(1, parseInt(concurrencyRow?.value ?? '3', 10));
   log.info({ maxConcurrency }, 'Job pool initialized');
 
-  // Mark orphaned running runs as failed (server crashed mid-execution)
-  const orphaned = await query(
-    "UPDATE kdag.job_runs SET status = 'failed', error = 'Server restarted during execution', completed_at = NOW() WHERE status = 'running' RETURNING id",
-    []
-  );
-  if (orphaned.length > 0) {
-    log.info({ count: orphaned.length }, 'Marked orphaned running runs as failed');
-  }
-
-  // Clean up stale queue entries whose runs are no longer queued
-  await query(
-    "DELETE FROM kdag.job_queue jq USING kdag.job_runs jr WHERE jq.run_id = jr.id AND jr.status != 'queued'",
-    []
-  );
+  await recoverInterruptedJobRuns();
 
   // Process any remaining queued jobs (fills up to maxConcurrency slots)
   const queued = await querySingle<{ count: string }>(
@@ -3093,6 +3370,58 @@ export async function initJobQueue(): Promise<void> {
       log.error({ err: err.message }, 'Error processing recovered queue');
     });
   }
+}
+
+/** Requeue runs interrupted by a prior process without discarding step progress. */
+export async function recoverInterruptedJobRuns(): Promise<void> {
+  // If startup itself stops between these statements, the next startup will
+  // still enqueue the interrupted run.
+  await query(
+    `UPDATE kdag.job_runs jr
+        SET status = 'failed', error = 'Canceled by user', completed_at = NOW()
+      WHERE jr.status IN ('queued', 'failed')
+        AND EXISTS (SELECT 1 FROM kdag.job_queue jq WHERE jq.run_id = jr.id AND jq.cancel_requested)`,
+    []
+  );
+  const orphaned = await query(
+    `UPDATE kdag.job_runs jr
+        SET status = 'failed',
+            error = CASE WHEN EXISTS (
+              SELECT 1 FROM kdag.job_queue jq
+               WHERE jq.run_id = jr.id AND jq.cancel_requested
+            ) THEN 'Canceled by user'
+              WHEN inflight_retry_safe
+              THEN 'Server restarted during execution'
+              ELSE 'Server restarted during an unverified or side-effecting step; review before retry'
+            END,
+            completed_at = NOW()
+      WHERE status = 'running' RETURNING id`,
+    []
+  );
+  if (orphaned.length > 0) {
+    log.info({ count: orphaned.length }, 'Recovering interrupted job runs');
+  }
+
+  // A claimed row survives process death, including death before its run
+  // changed from queued to running. Release claims on startup.
+  await query('UPDATE kdag.job_queue SET claimed_at = NULL WHERE claimed_at IS NOT NULL', []);
+
+  // Clean up stale queue entries whose runs are no longer recoverable.
+  await query(
+    "DELETE FROM kdag.job_queue jq USING kdag.job_runs jr WHERE jq.run_id = jr.id AND (jq.cancel_requested OR (jr.status != 'queued' AND NOT (jq.is_retry AND jr.status = 'failed' AND (jr.error = 'Server restarted during execution' OR jq.manual_retry_claimed))))",
+    []
+  );
+
+  await query(
+    `INSERT INTO kdag.job_queue (job_id, run_id, is_retry)
+     SELECT jr.job_id, jr.id, true
+       FROM kdag.job_runs jr
+      WHERE jr.status = 'failed'
+        AND jr.error = 'Server restarted during execution'
+        AND NOT EXISTS (SELECT 1 FROM kdag.job_queue jq WHERE jq.run_id = jr.id)`,
+    []
+  );
+
 }
 
 /** Reload concurrency setting from the database. Call after updating the setting. */
@@ -3178,6 +3507,7 @@ let backendsCache: KdagBackend[] | null = null;
 let backendsInFlight: Promise<KdagBackend[]> | null = null;
 
 async function isCliAvailable(command: string): Promise<boolean> {
+  if (command === 'codex') return getCodexBin() !== null;
   try {
     await spawnAsync('which', [command]);
     return true;
@@ -3193,7 +3523,7 @@ async function isCliAvailable(command: string): Promise<boolean> {
  */
 function probeCodexModel(model: string): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
-    const child = spawn('codex', ['exec', '-m', model, '-C', '/tmp', '--skip-git-repo-check', ''], {
+    const child = spawn(getCodexBin() ?? 'codex', ['exec', '-m', model, '-C', '/tmp', '--skip-git-repo-check', ''], {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: { ...process.env },
     });

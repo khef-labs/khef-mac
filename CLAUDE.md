@@ -14,6 +14,12 @@ npm run dev:ui    # UI on port 5174
 First-time setup: `npm run setup`
 To pull and run only needed updates: `npm run pull:sync`. Use `npm run refresh` for a full reinstall, migration, and reseed.
 
+Comment histories: memory and plan UI use bounded thread/reply pages with lazy
+loading; API/MCP row pagination remains available. Google import and resync follow
+all remote pages and preserve mapped local comment IDs. See
+`docs/comment-history.md` for cursor semantics, legacy migration review and sync
+failure behavior.
+
 ## Architecture
 
 - **Framework**: Fastify (TypeScript)
@@ -99,17 +105,21 @@ Handle `user` exists for general memories not tied to a specific project. Create
 
 ## MCP Server
 
-The MCP server (`apps/api/mcp-server/`) provides 230+ tools for memory management and pipeline orchestration. Use `/mcp` to see the full tool list.
+The MCP server (`apps/api/mcp-server/`) provides 247 tools for memory management and pipeline orchestration. Use `/mcp` to see the full tool list.
 
 **Key workflow tools:**
+- `list_local_apps` / `control_local_app` / `register_local_app` / `update_local_app` - Inspect, start, stop, restart, register, and replace machine-local app definitions. The API must run on loopback and the MCP server must share its local apps directory and private agent token.
 - `initialize_session` - Start session, loads project context
-- `unified_search` - **Search memories, source code, commits, sessions, and docs in one call**. Use this for broad discovery.
-- `search_memories` - Keyword, semantic, or hybrid search with filters (`mode=keyword|semantic|hybrid`; hybrid fuses both and recovers memories worded differently from the query). Use for targeted memory queries with type/tag/status filters
+- `unified_search` - **Search memories, collections, source code, commits, sessions, and docs in one call**. Use this for broad discovery. `team_id` restricts retrieval to Team Space; team modes are keyword/hybrid/semantic and collection results have independent pagination.
+- `search_memories` - Keyword, semantic, or hybrid search with filters (`mode=keyword|semantic|hybrid`; default keyword). Weak lexical results can add bounded, anchored technical-concept candidates offline. Hybrid degradation reports requested/executed modes and the known embedding/index failure stage; semantic-only failure remains 503. See `docs/memory-search.md` for ranking, bounds, and recency ties. Use for targeted memory queries with type/tag/status filters
 - `create_memory` / `update_memory` / `get_memory_by_id` - Memory CRUD
-- `create_memory_from_file` / `update_memory_from_file` - File-based memory create/update (read content from disk)
+- `upload_file` - Upload a local image, screenshot, photo or attachment into Khef project storage; returns a hosted URL and ready-to-paste Markdown. Use this for binary uploads; `create_memory_from_file` reads text.
+- `create_memory_from_file` / `update_memory_from_file` - File-based memory create/update (read text from disk; use `upload_file` for images and attachments)
 - `update_memory_status` - Change memory status
 - `create_relation` / `get_memory_graph` - Knowledge graph
 - `get_project_knowledge` - Load operational knowledge
+- `list_collections` / `create_collection` / `get_collection` / `add_to_collection` - Collections have a project or team home: choose `project_id` or `team_id`, never both. UUID operations may omit both to resolve the home. Cross-project members retain their original project.
+- `get_team_space` / `search_team_space` / `link_team_collection` / `unlink_team_collection` - Browse/search owned and linked collections with visible memories, homes and paths; unlink removes only a direct association. Ownership breaks six-decimal relevance ties; global memory ranking stays unchanged. See `docs/team-space.md`.
 - `set_project_commands` / `set_project_context` / `set_project_pattern` - Update knowledge
 - `find_long_knowledge_memories` - List knowledge memories over a size threshold (the condense candidates), flagged seed-backed / brief-exists / auto-imported
 - `search_sessions` - Search past session transcripts (use for targeted session queries with session_id filter). `target: "summaries"` searches session summary snapshots instead — best for "which session worked on X"; `target: "compactions"` searches /compact continuation records (keyword/semantic modes only)
@@ -122,6 +132,7 @@ The MCP server (`apps/api/mcp-server/`) provides 230+ tools for memory managemen
 - `view_source_code_file` - Read a file by kvec-indexed `repo`+`path`, or by absolute `abs_path` (must resolve inside $HOME; `~` expanded). Optional start/end line slice and git ref (uses `git show` without touching the working tree)
 - `search_docs` / `get_doc_content` - Semantic search and paginated content retrieval for indexed documents (markdown, PDF, text)
 - `query_khef` / `query_kvec` / `query_kdag` - Direct read-only SQL
+- `get_job_definition` - Fetch a Kdag definition by key or UUID; pass either in the `key` argument
 - `export_kdag_job` - Export all job inputs/outputs to disk
 - `export_job_definition` - Export a definition + its prompts and code scripts as seed-compatible files
 - `get_session_summary` - Return the latest archived summary snapshot for a session (the top entry on the session Summaries page's Summaries tab). Defaults to the calling session when no args are passed; accepts `nickname`, `id`, or `session_uuid`. Passing a snapshot UUID as `id` returns that exact snapshot. Primary source for the `/get-session-summary` skill — use this for the detailed catchup form.

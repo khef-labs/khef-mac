@@ -15,6 +15,7 @@ interface ImportArtifactBody {
   html: string
   project_id: string
   source_url?: string
+  source_type?: 'claude-artifact' | 'claude-doc'
   handle?: string
   title?: string
   tags?: string[]
@@ -64,10 +65,11 @@ const artifactRoutes: FastifyPluginAsync = async (fastify) => {
       html,
       project_id,
       source_url,
+      source_type = 'claude-artifact',
       handle: inputHandle,
       title: inputTitle,
       tags = [],
-      mode = 'auto',
+      mode = 'html',
     } = request.body
 
     if (!html || typeof html !== 'string' || !html.trim()) {
@@ -83,6 +85,9 @@ const artifactRoutes: FastifyPluginAsync = async (fastify) => {
     }
     if (!VALID_MODES.includes(mode)) {
       return reply.code(400).send({ error: `Invalid mode: ${mode}. Must be one of: ${VALID_MODES.join(', ')}` })
+    }
+    if (!['claude-artifact', 'claude-doc'].includes(source_type)) {
+      return reply.code(400).send({ error: 'source_type must be claude-artifact or claude-doc' })
     }
     if (source_url !== undefined && typeof source_url !== 'string') {
       return reply.code(400).send({ error: 'source_url must be a string' })
@@ -220,7 +225,7 @@ const artifactRoutes: FastifyPluginAsync = async (fastify) => {
       }
 
       const metadataFields = [
-        { field: 'external-source-type', value: 'claude-artifact' },
+        { field: 'external-source-type', value: source_type },
         ...(source_url ? [{ field: 'external-source-url', value: source_url }] : []),
         { field: 'external-source-last-synced-at', value: new Date().toISOString() },
       ]

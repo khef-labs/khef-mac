@@ -86,7 +86,7 @@ describe('Memory search route parity', () => {
       const res = await app.inject({
         method: 'POST',
         url: `/api/projects/${pid}/memories`,
-        payload: { handle, title, content, type },
+        payload: { handle, title, content, type, ...(['context', 'pattern', 'commands'].includes(type) ? { parent_type: 'knowledge' } : {}) },
       });
       return JSON.parse(res.payload).memory.id as string;
     };

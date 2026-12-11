@@ -27,6 +27,21 @@
   position: relative;
 }
 
+.error {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  width: min(22rem, 85vw);
+  padding: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--fg);
+  font-size: var(--text-sm);
+  white-space: normal;
+  z-index: 101;
+}
+
 .options {
   position: absolute;
   top: 100%;
@@ -88,12 +103,12 @@
 .primary {
   background-color: var(--accent);
   border-color: var(--accent);
-  color: white;
+  color: var(--accent-fg);
 
   &:hover:not(:disabled) {
-    background-color: var(--accent-hover);
-    border-color: var(--accent-hover);
-    color: white;
+    background-color: color-mix(in srgb, var(--accent) 85%, var(--fg));
+    border-color: var(--accent);
+    color: var(--accent-fg);
   }
 }
 .inline {

@@ -17,7 +17,7 @@ import * as sessionsService from '../../src/services/sessions';
 const SAMPLE_SUMMARY_ENTRY = JSON.stringify({
   type: 'summary',
   summary: 'Test Session Summary',
-  leafUuid: 'e444d70f-9f90-4a36-b88c-591cfd2ef84f',
+  leafUuid: '00000000-0000-7000-8000-a64850a6b884',
 });
 
 const SAMPLE_USER_ENTRY = JSON.stringify({
@@ -25,22 +25,22 @@ const SAMPLE_USER_ENTRY = JSON.stringify({
   isSidechain: false,
   type: 'user',
   message: { role: 'user', content: 'Hello, world!' },
-  uuid: '4229ef68-4394-487b-bd4a-0fde2a4c3985',
+  uuid: '00000000-0000-7000-8000-bc8ac8c5cf47',
   timestamp: '2026-01-18T17:12:35.996Z',
-  sessionId: '05ad4346-2f6c-4582-bf3f-f6a81d008be2',
+  sessionId: '00000000-0000-7000-8000-432d3722de6b',
 });
 
 const SAMPLE_ASSISTANT_ENTRY = JSON.stringify({
-  parentUuid: '4229ef68-4394-487b-bd4a-0fde2a4c3985',
+  parentUuid: '00000000-0000-7000-8000-bc8ac8c5cf47',
   type: 'assistant',
   message: { role: 'assistant', content: [{ type: 'text', text: 'Hi there!' }] },
-  uuid: '3ecf8f1c-862f-4712-ad01-51934ec5ff6d',
+  uuid: '00000000-0000-7000-8000-d9080555486a',
   timestamp: '2026-01-18T17:12:39.038Z',
-  sessionId: '05ad4346-2f6c-4582-bf3f-f6a81d008be2',
+  sessionId: '00000000-0000-7000-8000-432d3722de6b',
 });
 
-const SESSION_UUID_1 = '05ad4346-2f6c-4582-bf3f-f6a81d008be2';
-const SESSION_UUID_2 = 'a1b2c3d4-e5f6-7890-abcd-ef1234567890';
+const SESSION_UUID_1 = '00000000-0000-7000-8000-432d3722de6b';
+const SESSION_UUID_2 = '00000000-0000-7000-8000-a447ee1578a8';
 const AGENT_SESSION = 'agent-abc123';
 
 // ── Helpers ─────────────────────────────────────────────────────────
@@ -250,7 +250,7 @@ describe('Session File Management Integration Tests', () => {
       expect(session1.has_companion).toBe(true);
       expect(session1.companion_size).toBeGreaterThan(0);
       expect(session1.summary).toBe('Test Session Summary');
-      expect(session1.leaf_uuid).toBe('e444d70f-9f90-4a36-b88c-591cfd2ef84f');
+      expect(session1.leaf_uuid).toBe('00000000-0000-7000-8000-a64850a6b884');
 
       // Session without companion
       const session2 = body.sessions.find((s: any) => s.id === SESSION_UUID_2);

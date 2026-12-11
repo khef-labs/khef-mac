@@ -7,7 +7,7 @@
 #
 # Examples:
 #   ./scripts/send-to-session.sh ridge "check the deploy status"
-#   ./scripts/send-to-session.sh f458cefd-49e2-436f-896a-a2c301cafb00 "ping"
+#   ./scripts/send-to-session.sh 00000000-0000-7000-8000-7dfbfb870390 "ping"
 
 set -euo pipefail
 

@@ -9,6 +9,7 @@ import { spawn } from 'child_process';
 import { workerLogger } from '../lib/logger';
 import { generateContent, type ResponsePart, type UrlContextFetched } from './gemini';
 import { checkBackendAvailability } from './kdag-executor';
+import { getCodexBin } from './pty-runtime';
 
 const log = workerLogger.child({ component: 'assistant-chat' });
 
@@ -307,7 +308,7 @@ function runCodex(args: {
 
     log.info({ model: args.model, promptLen: args.promptText.length }, 'Chat: spawning codex exec');
 
-    const child = spawn('codex', cliArgs, {
+    const child = spawn(getCodexBin() ?? 'codex', cliArgs, {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: { ...process.env },
     });

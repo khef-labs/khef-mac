@@ -4,7 +4,7 @@ import type { UseSpeechSynthesisReturn } from '../../hooks/useSpeechSynthesis'
 import styles from './SpeechControls.module.css'
 
 interface SpeechControlsProps {
-  tts: Pick<UseSpeechSynthesisReturn, 'isSupported' | 'isSpeaking' | 'isPaused' | 'pause' | 'resume' | 'stop'>
+  tts: Pick<UseSpeechSynthesisReturn, 'isSupported' | 'isSpeaking' | 'isPaused' | 'pause' | 'resume' | 'stop'> & Partial<Pick<UseSpeechSynthesisReturn, 'isPreparing' | 'error'>>
   onRead: () => void
   inline?: boolean
   buttonClass?: string
@@ -19,13 +19,14 @@ export function SpeechControls({ tts, onRead, inline = false, buttonClass, activ
   const play = () => tts.isPaused ? tts.resume() : onRead()
 
   return (
-    <div class={clsx(styles.container, inline && styles.inline)} onClick={(event) => event.stopPropagation()}>
+      <div class={clsx(styles.container, inline && styles.inline)} tabIndex={tts.isPreparing ? 0 : undefined} aria-busy={tts.isPreparing || undefined} onClick={(event) => event.stopPropagation()}>
       <button
         type="button"
         class={clsx(styles.button, buttonClass, tts.isSpeaking && [styles.active, activeButtonClass])}
         onClick={() => playing ? tts.pause() : play()}
         title={label}
         aria-label={label}
+          disabled={tts.isPreparing}
       >
         {playing ? <Pause size={14} /> : <Volume2 size={14} />}
       </button>
@@ -37,11 +38,11 @@ export function SpeechControls({ tts, onRead, inline = false, buttonClass, activ
         <div class={styles.options}>
           <div class={styles.controls}>
             <button type="button" class={clsx(styles.controlButton, !tts.isSpeaking && styles.primary)}
-              onClick={play} disabled={playing} title="Play" aria-label="Play">
+                onClick={play} disabled={playing || tts.isPreparing} title="Play" aria-label="Play">
               <Play size={14} />
             </button>
             <button type="button" class={styles.controlButton} onClick={tts.pause}
-              disabled={!tts.isSpeaking || tts.isPaused} title="Pause" aria-label="Pause">
+                disabled={!tts.isSpeaking || tts.isPaused || tts.isPreparing} title="Pause" aria-label="Pause">
               <Pause size={14} />
             </button>
             <button type="button" class={styles.controlButton} onClick={tts.stop}
@@ -51,6 +52,7 @@ export function SpeechControls({ tts, onRead, inline = false, buttonClass, activ
           </div>
         </div>
       )}
+        {tts.error && <span class={styles.error} role="alert">{tts.error}</span>}
     </div>
   )
 }

@@ -1,0 +1,35 @@
+.results {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+.owner {
+  padding: 1rem;
+  margin: 0.75rem 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.owner h3 {
+  margin: 0 0 0.35rem;
+  overflow-wrap: anywhere;
+}
+.metadata {
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+.owner ul {
+  padding-left: 1.25rem;
+}
+.owner li {
+  margin-top: 0.75rem;
+}
+.excerpt {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 0.3rem 0;
+}
+.pages {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+}

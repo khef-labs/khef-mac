@@ -1,6 +1,6 @@
 import { Link, useLocation } from 'wouter-preact'
 import { useEffect, useMemo, useState } from 'preact/hooks'
-import { Search, FolderKanban, Bot, ChartBarBig, Settings, Sparkles, MessageSquare, Database, Zap, FileCode, HardDrive, ScrollText, Users, Send, Image as ImageIcon, Bell, PanelLeftClose, PanelLeftOpen } from 'lucide-preact'
+import { Search, FolderKanban, Bot, ChartBarBig, Settings, Sparkles, MessageSquare, Database, Zap, FileCode, HardDrive, ScrollText, Users, Send, Image as ImageIcon, Bell, PanelLeftClose, PanelLeftOpen, PanelsTopLeft, AppWindow } from 'lucide-preact'
 import clsx from 'clsx'
 import type { ComponentChildren } from 'preact'
 import { useFetch } from '../../hooks'
@@ -238,6 +238,12 @@ function AppShellInner({ children }: Props) {
           >
             <Send size={18} />
             <span class={styles.navLabel}>Kapi</span>
+          </Link>
+          <Link href="/tabs" class={clsx(styles.navLink, location === '/tabs' && styles.navLinkActive)} data-testid="nav--tabs" title="Tabs" aria-label="Tabs">
+            <PanelsTopLeft size={18} /><span class={styles.navLabel}>Tabs</span>
+          </Link>
+          <Link href="/apps" class={clsx(styles.navLink, location.startsWith('/apps') && styles.navLinkActive)} data-testid="nav--apps" title="Apps" aria-label="Apps">
+            <AppWindow size={18} /><span class={styles.navLabel}>Apps</span>
           </Link>
           <Link
             href="/editor"

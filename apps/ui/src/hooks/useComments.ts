@@ -1,13 +1,12 @@
+import { useCommentPages } from './useCommentPages'
 import { useState, useEffect, useCallback, useRef, useMemo } from 'preact/hooks'
 import type { RefObject } from 'preact'
 import type { Comment, CreateCommentInput } from '../types'
 import {
-  getComments,
   createComment,
   updateComment,
   deleteComment,
   deleteResolvedComments,
-  getPlanComments,
   createPlanComment,
   updatePlanComment,
   deletePlanComment,
@@ -70,7 +69,6 @@ export function useComments(opts: UseCommentsOptions | UseLegacyCommentsOptions)
     rawContent: _rawContent,
     contentRef,
     renderedContent,
-    initialComments,
   } = opts
 
   // Extract entity-specific identifiers
@@ -80,9 +78,8 @@ export function useComments(opts: UseCommentsOptions | UseLegacyCommentsOptions)
 
   // rawContent available for future use but not currently needed
   void _rawContent
-  const [comments, setComments] = useState<Comment[]>(initialComments || [])
-  const [isLoading, setIsLoading] = useState(false)
-  const seededRef = useRef(false)
+  const pages = useCommentPages(isPlan ? 'plan' : 'memory', isPlan ? planId : memoryId)
+  const { comments, isLoading, fetchComments } = pages
   const [commentInput, setCommentInput] = useState('')
   const [pendingAnchor, setPendingAnchor] = useState<PendingAnchor | null>(null)
   const [editingCommentId, setEditingCommentId] = useState<string | null>(null)
@@ -125,7 +122,7 @@ export function useComments(opts: UseCommentsOptions | UseLegacyCommentsOptions)
       .filter((t) => t.status === 'active')
       .map((t) => ({
         ...t,
-        replies: t.replies.filter((r) => r.status !== 'orphaned'),
+        replies: t.replies,
       }))
   }, [threads])
 
@@ -138,6 +135,37 @@ export function useComments(opts: UseCommentsOptions | UseLegacyCommentsOptions)
   const orphanedThreads = useMemo((): CommentThread[] => {
     return threads.filter((t) => t.status === 'orphaned')
   }, [threads])
+
+  const [hashTarget, setHashTarget] = useState(() => window.location.hash)
+  const targetNavigation = useRef({ key: '', scrolled: false })
+  useEffect(() => {
+    const changed = () => setHashTarget(window.location.hash)
+    changed()
+    window.addEventListener('hashchange', changed)
+    return () => window.removeEventListener('hashchange', changed)
+  }, [isPlan, memoryId, planId])
+
+  useEffect(() => {
+    const targetId = hashTarget.match(/^#comment-([0-9a-f-]+)$/i)?.[1]
+    if (!targetId) { targetNavigation.current = { key: '', scrolled: false }; return }
+    const navigationKey = `${isPlan ? 'plan' : 'memory'}:${isPlan ? planId : memoryId}:${targetId}`
+    if (targetNavigation.current.key !== navigationKey) targetNavigation.current = { key: navigationKey, scrolled: false }
+    if (targetNavigation.current.scrolled) return
+    const target = comments.find(row => row.id === targetId)
+    if (!target) return
+    const parent = comments.find(row => row.id === (target.parent_comment_id || target.id))
+    if (parent?.status === 'resolved') setShowResolved(true)
+    if (parent?.status === 'orphaned') setShowOrphaned(true)
+    setCollapsedThreads(previous => { const next = new Set(previous); next.delete(parent?.id || target.id); return next })
+    const timer = window.setTimeout(() => {
+      const element = document.querySelector<HTMLElement>(`[data-comment-id="${CSS.escape(target.id)}"]:not(mark)`)
+      if (element) {
+        element.scrollIntoView({ block: 'center' })
+        targetNavigation.current = { key: navigationKey, scrolled: true }
+      }
+    }, 100)
+    return () => window.clearTimeout(timer)
+  }, [comments, hashTarget, isPlan, memoryId, planId])
 
   const toggleThread = useCallback((commentId: string) => {
     setCollapsedThreads((prev) => {
@@ -159,50 +187,6 @@ export function useComments(opts: UseCommentsOptions | UseLegacyCommentsOptions)
   // ---- reply state ----
   const [replyingToId, setReplyingToId] = useState<string | null>(null)
   const [replyInput, setReplyInput] = useState('')
-
-  // Reset seeded flag when entity ID changes so stale comments aren't retained
-  useEffect(() => {
-    seededRef.current = false
-  }, [memoryId, planId])
-
-  // ---- fetch ----
-  const fetchComments = useCallback(async () => {
-    if (isPlan) {
-      if (!planId) return
-    } else {
-      if (!memoryId) return
-    }
-    setIsLoading(true)
-    try {
-      const res = isPlan
-        ? await getPlanComments(planId, { order: 'asc' })
-        : await getComments(memoryId, { order: 'asc' })
-      if (mountedRef.current) {
-        setComments(res.comments || [])
-      }
-    } catch {
-      // silently ignore fetch errors — section stays empty
-    } finally {
-      if (mountedRef.current) setIsLoading(false)
-    }
-  }, [isPlan, memoryId, planId])
-
-  // Seed comments from memory fetch (avoids separate GET)
-  useEffect(() => {
-    if (initialComments && initialComments.length > 0) {
-      setComments(initialComments)
-      seededRef.current = true
-    }
-  }, [initialComments])
-
-  // Load on mount / memoryId change (skip if seeded from memory)
-  useEffect(() => {
-    if (seededRef.current) {
-      seededRef.current = false
-      return
-    }
-    fetchComments()
-  }, [fetchComments])
 
   // ---- submit ----
   const submitComment = useCallback(async () => {
@@ -226,15 +210,11 @@ export function useComments(opts: UseCommentsOptions | UseLegacyCommentsOptions)
         data.anchor_prefix = pendingAnchor.anchor_prefix
         data.anchor_suffix = pendingAnchor.anchor_suffix
       }
-      if (isPlan) {
-        await createPlanComment(planId, data)
-      } else {
-        await createComment(memoryId, data)
-      }
+      const created = isPlan ? await createPlanComment(planId, data) : await createComment(memoryId, data)
       if (mountedRef.current) {
         setCommentInput('')
         setPendingAnchor(null)
-        await fetchComments()
+        await fetchComments(created.id)
       }
     } catch (err: any) {
       if (mountedRef.current) setError(err.message || 'Failed to add comment')
@@ -261,11 +241,7 @@ export function useComments(opts: UseCommentsOptions | UseLegacyCommentsOptions)
           content,
           parent_comment_id: parentCommentId,
         }
-        if (isPlan) {
-          await createPlanComment(planId, data)
-        } else {
-          await createComment(memoryId, data)
-        }
+        const created = isPlan ? await createPlanComment(planId, data) : await createComment(memoryId, data)
         if (mountedRef.current) {
           setReplyInput('')
           setReplyingToId(null)
@@ -275,7 +251,7 @@ export function useComments(opts: UseCommentsOptions | UseLegacyCommentsOptions)
             next.delete(parentCommentId)
             return next
           })
-          await fetchComments()
+          await fetchComments(created.id)
         }
       } catch (err: any) {
         if (mountedRef.current) setError(err.message || 'Failed to add reply')
@@ -482,7 +458,7 @@ export function useComments(opts: UseCommentsOptions | UseLegacyCommentsOptions)
   // ---- scroll to anchor ----
   const scrollToAnchor = useCallback(
     (comment: Comment) => {
-      if (!comment.anchor_text || !contentRef.current) return
+      if (!comment.anchor_text || comment.anchor_valid === false || !contentRef.current) return
       const range = locateAnchorInDOM(
         contentRef.current,
         comment.anchor_text,
@@ -538,7 +514,7 @@ export function useComments(opts: UseCommentsOptions | UseLegacyCommentsOptions)
 
       // Add highlights for each active anchored comment
       for (const comment of activeComments) {
-        if (!comment.anchor_text) continue
+        if (!comment.anchor_text || comment.anchor_valid === false) continue
         const range = locateAnchorInDOM(
           container,
           comment.anchor_text,
@@ -595,7 +571,7 @@ export function useComments(opts: UseCommentsOptions | UseLegacyCommentsOptions)
         scrollParent.scrollTo({ top: targetTop, behavior: 'smooth' })
       }
 
-      const directTarget = document.querySelector<HTMLElement>(`[data-comment-id="${CSS.escape(commentId)}"]`)
+      const directTarget = document.querySelector<HTMLElement>(`[data-comment-id="${CSS.escape(commentId)}"]:not(mark)`)
       if (directTarget) {
         scrollPageToElement(directTarget)
         directTarget.classList.add('commentScrollTarget')
@@ -638,6 +614,7 @@ export function useComments(opts: UseCommentsOptions | UseLegacyCommentsOptions)
   }, [contentRef, comments])
 
   return {
+    ...pages,
     comments,
     openComments,
     resolvedComments,

@@ -3,7 +3,7 @@ import { KhefClient } from '../../mcp-server/src/clients/khef-client';
 import { formatReadSession } from '../../mcp-server/src/formatters/sessions';
 import { handleTool } from '../../mcp-server/src/tools/sessions';
 
-const SESSION_ID = '01a0c425-948e-75e1-be5f-1304d464db7b';
+const SESSION_ID = '00000000-0000-7000-8000-c76a346d547e';
 const LONG_ASSISTANT_TURN = `Here is the latest turn. ${'detail '.repeat(100)}Complete ending.`;
 
 class FakeClient extends KhefClient {

@@ -276,7 +276,7 @@ describe('Live message viewer endpoints', () => {
     expect(await getRedis().llen(inboxKey(SESS_B))).toBe(1);
   });
 
-  it('persists the original terminal nudge text for faithful redelivery', async () => {
+  it('persists a short message without a redundant read hint', async () => {
     await registerSession(client, SESS_A, 'alpha');
 
     const result = await deliverLiveMessage(SENDER, SESS_A, 'hello from nickname', {
@@ -287,7 +287,28 @@ describe('Live message viewer endpoints', () => {
     const raw = await getRedis().lrange(inboxKey(SESS_A), 0, -1);
     const stored = raw.map((s) => JSON.parse(s)).find((m: any) => m.id === result.message.id);
     expect(stored.from_label).toBe(`catie (${SENDER})`);
-    expect(stored.nudge_text).toBe(`Live message from catie (${SENDER}): hello from nickname (use check_live_messages to read)`);
+    expect(stored.nudge_text).toBe(`Live message from catie (${SENDER}): hello from nickname`);
+  });
+
+  it('shows short Khef UI messages in full and reserves the read hint for truncated messages', async () => {
+    await registerSession(client, SESS_A, 'alpha');
+
+    const short = await app.inject({
+      method: 'POST',
+      url: `/api/live-messages/${SESS_A}`,
+      payload: { from_session_id: 'khef-ui', content: "what's the dev channel" },
+    });
+    expect(short.statusCode).toBe(201);
+    expect(JSON.parse(short.payload).messages[0].nudge_text).toBe("what's the dev channel");
+
+    await clearRedis();
+    const long = await app.inject({
+      method: 'POST',
+      url: `/api/live-messages/${SESS_A}`,
+      payload: { from_session_id: 'khef-ui', content: 'x'.repeat(501) },
+    });
+    expect(long.statusCode).toBe(201);
+    expect(JSON.parse(long.payload).messages[0].nudge_text).toMatch(/^Message from khef-ui: x+… \(use check_live_messages to read\)$/);
   });
 
   it('DELETE dismiss removes a queued message without requiring sender ownership spoofing', async () => {

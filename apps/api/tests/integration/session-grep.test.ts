@@ -12,7 +12,7 @@ import sessionSearchRoutes from '../../src/routes/session-search';
 
 // ── Fixture builders ────────────────────────────────────────────────
 
-const JIRA_ACCOUNT_ID = '712020:abcd1234-ef56-7890-fedc-ba9876543210';
+const JIRA_ACCOUNT_ID = '712020:00000000-0000-7000-8000-0ba17b845b67';
 
 function userLine(content: string, ts = '2026-01-15T10:00:00Z', uuid = 'u-1') {
   return JSON.stringify({
@@ -66,8 +66,8 @@ let app: FastifyInstance;
 let client: Client;
 let tmpDir: string;
 let sessionFilePath: string;
-const SESSION_UUID = 'aaaa1111-bbbb-2222-cccc-333344445555';
-const SECOND_SESSION_UUID = 'bbbb1111-cccc-2222-dddd-333344445555';
+const SESSION_UUID = '00000000-0000-7000-8000-c97a7fa129c6';
+const SECOND_SESSION_UUID = '00000000-0000-7000-8000-19dc3d159bff';
 
 beforeAll(async () => {
   app = Fastify();
@@ -349,7 +349,7 @@ describe('named identity session search scoping', () => {
       '2026-01-02T10:00:00Z'
     );
     await insertSearchSession(
-      'cccc1111-dddd-2222-eeee-333344445555',
+      '00000000-0000-7000-8000-850e81a74bb3',
       'other',
       'unrelated session also discussed migration design',
       '2026-01-03T10:00:00Z'
@@ -442,7 +442,7 @@ describe('named identity session search scoping', () => {
       '2026-01-02T10:00:00Z'
     );
     await insertSearchSession(
-      'cccc1111-dddd-2222-eeee-333344445555',
+      '00000000-0000-7000-8000-850e81a74bb3',
       'griptest-sidecar',
       'legacy prefix match that is not a member',
       '2026-01-03T10:00:00Z'

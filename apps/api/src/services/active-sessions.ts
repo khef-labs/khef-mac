@@ -1,3 +1,4 @@
+import { LED_TEAMS_SQL, type LedTeam } from './session-teams';
 /**
  * Active session detection service.
  *
@@ -30,6 +31,7 @@ import type { PoolClient } from 'pg';
 import { query, querySingle, getClient } from '../db/client';
 import pool from '../db/client';
 import { logger } from '../lib/logger';
+import { MESSAGES_SINCE_COMPACTION_SQL } from './session-metrics';
 import { uniqueNickname, type LengthConstraints } from './nickname-generator';
 import { listDaemonPtyPids } from './pty-daemon';
 import {
@@ -194,6 +196,7 @@ export interface ActiveSessionRow {
   project_id: string | null;
   project_handle: string | null;
   project_name: string | null;
+  project_display_name: string | null;
   file_path: string;
   project_dir: string | null;
   pid: number | null;
@@ -206,16 +209,21 @@ export interface ActiveSessionRow {
   name: string | null;
   summary: string | null;
   message_count: number | null;
+  messages_since_compaction: number | null;
   started_at: Date | null;
   ended_at: Date | null;
   model: string | null;
+  current_model: string | null;
+  reasoning_effort: string | null;
   context_window_tokens: string | null;
   nickname: string | null;
+  led_teams: LedTeam[];
   terminal_session_id: string | null;
   // Voice-reply capability as last advertised by this session's hooks. Both
   // are needed: the version alone does not establish that it is still live.
   voice_reply_version?: number | null;
   voice_reply_seen_at?: Date | null;
+  summary_updated_at?: Date | null;
   // Runtime augmentation by getCachedActiveSessionsWithLiveness — true when
   // the row's pid matches a process currently owned by the local PTY daemon
   // (i.e. an in-browser session, not an external iTerm/Codex instance).
@@ -647,6 +655,7 @@ export async function getCachedActiveSessions(filters?: {
       s.project_id,
       p.handle as project_handle,
       p.name as project_name,
+      p.display_name as project_display_name,
       s.file_path,
       s.project_dir,
       s.pid,
@@ -658,17 +667,23 @@ export async function getCachedActiveSessions(filters?: {
       s.name,
       s.summary,
       s.message_count,
+      ${MESSAGES_SINCE_COMPACTION_SQL} AS messages_since_compaction,
       s.started_at,
       s.ended_at,
       s.model,
+      s.current_model,
+      s.reasoning_effort,
       s.context_window_tokens,
       s.nickname,
+      ${LED_TEAMS_SQL} AS led_teams,
       s.terminal_session_id,
       s.voice_reply_version,
-      s.voice_reply_seen_at
+      s.voice_reply_seen_at,
+      ss.updated_at AS summary_updated_at
     FROM sessions s
     JOIN assistants a ON a.id = s.assistant_id
     LEFT JOIN projects p ON p.id = s.project_id
+    LEFT JOIN session_summaries ss ON ss.session_id = s.id
     ${whereClause}
     ORDER BY s.last_seen_at DESC`,
     params
@@ -738,6 +753,7 @@ export async function getActiveSessionBySessionId(sessionId: string): Promise<Ac
       s.project_id,
       p.handle as project_handle,
       p.name as project_name,
+      p.display_name as project_display_name,
       s.file_path,
       s.project_dir,
       s.pid,
@@ -749,17 +765,23 @@ export async function getActiveSessionBySessionId(sessionId: string): Promise<Ac
       s.name,
       s.summary,
       s.message_count,
+      ${MESSAGES_SINCE_COMPACTION_SQL} AS messages_since_compaction,
       s.started_at,
       s.ended_at,
       s.model,
+      s.current_model,
+      s.reasoning_effort,
       s.context_window_tokens,
       s.nickname,
+      ${LED_TEAMS_SQL} AS led_teams,
       s.terminal_session_id,
       s.voice_reply_version,
-      s.voice_reply_seen_at
+      s.voice_reply_seen_at,
+      ss.updated_at AS summary_updated_at
     FROM sessions s
     JOIN assistants a ON a.id = s.assistant_id
     LEFT JOIN projects p ON p.id = s.project_id
+    LEFT JOIN session_summaries ss ON ss.session_id = s.id
     WHERE s.id = $1`,
     [sessionId]
   );
@@ -787,6 +809,7 @@ export async function getActiveSessionByPid(pid: number): Promise<ActiveSessionR
       s.project_id,
       p.handle as project_handle,
       p.name as project_name,
+      p.display_name as project_display_name,
       s.file_path,
       s.project_dir,
       s.pid,
@@ -798,17 +821,23 @@ export async function getActiveSessionByPid(pid: number): Promise<ActiveSessionR
       s.name,
       s.summary,
       s.message_count,
+      ${MESSAGES_SINCE_COMPACTION_SQL} AS messages_since_compaction,
       s.started_at,
       s.ended_at,
       s.model,
+      s.current_model,
+      s.reasoning_effort,
       s.context_window_tokens,
       s.nickname,
+      ${LED_TEAMS_SQL} AS led_teams,
       s.terminal_session_id,
       s.voice_reply_version,
-      s.voice_reply_seen_at
+      s.voice_reply_seen_at,
+      ss.updated_at AS summary_updated_at
     FROM sessions s
     JOIN assistants a ON a.id = s.assistant_id
     LEFT JOIN projects p ON p.id = s.project_id
+    LEFT JOIN session_summaries ss ON ss.session_id = s.id
     WHERE s.pid = $1 AND s.status = 'active'
     ORDER BY s.last_seen_at DESC
     LIMIT 1`,
@@ -1440,6 +1469,7 @@ export function formatActiveSession(row: ActiveSessionRow) {
   return {
     id: row.id,
     nickname: row.nickname,
+    led_teams: row.led_teams,
     assistant: {
       id: row.assistant_id,
       handle: row.assistant_handle,
@@ -1449,6 +1479,7 @@ export function formatActiveSession(row: ActiveSessionRow) {
       id: row.project_id,
       handle: row.project_handle,
       name: row.project_name,
+      display_name: row.project_display_name,
     } : null,
     file_path: row.file_path,
     project_dir: row.project_dir,
@@ -1467,14 +1498,18 @@ export function formatActiveSession(row: ActiveSessionRow) {
     first_seen_at: row.first_seen_at?.toISOString() ?? null,
     created_at: row.created_at?.toISOString() ?? null,
     updated_at: row.updated_at?.toISOString() ?? null,
+    summary_updated_at: row.summary_updated_at?.toISOString() ?? null,
     transcript: row.message_count != null ? {
       synced_session_id: row.id,
       name: row.name,
       summary: row.summary,
       message_count: row.message_count,
+      messages_since_compaction: row.messages_since_compaction,
       started_at: row.started_at?.toISOString() ?? null,
       ended_at: row.ended_at?.toISOString() ?? null,
       model: row.model ?? null,
+      current_model: row.current_model ?? null,
+      reasoning_effort: row.reasoning_effort ?? null,
       context_window_tokens: row.context_window_tokens ? parseInt(row.context_window_tokens, 10) : null,
     } : null,
   };

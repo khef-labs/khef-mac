@@ -82,6 +82,7 @@ export function NotificationsSection() {
 
   const [watchEnabled, setWatchEnabled] = useState(true)
   const [itermWarnGb, setItermWarnGb] = useState('20')
+  const [chromeRendererWarnGb, setChromeRendererWarnGb] = useState('2')
   const [sessionContextEnabled, setSessionContextEnabled] = useState(true)
   const [tierDrafts, setTierDrafts] = useState<TierDraft[]>([])
   const [bellEnabled, setBellEnabled] = useState(true)
@@ -98,6 +99,7 @@ export function NotificationsSection() {
     if (settings) {
       setWatchEnabled(settings.memory.watchEnabled)
       setItermWarnGb(bytesToGB(settings.memory.itermWarnBytes))
+      setChromeRendererWarnGb(bytesToGB(settings.memory.chromeRendererWarnBytes))
       setSessionContextEnabled(settings.sessionContext.watchEnabled)
       setTierDrafts(tiersToDraft(settings.sessionContext.tiers))
       setBellEnabled(settings.notifications.triggered.bell)
@@ -122,12 +124,14 @@ export function NotificationsSection() {
 
   const handleSave = useCallback(async () => {
     const gb = parseFloat(itermWarnGb)
-    if (!Number.isFinite(gb) || gb <= 0) return
+    const chromeGb = parseFloat(chromeRendererWarnGb)
+    if (!Number.isFinite(gb) || gb <= 0 || !Number.isFinite(chromeGb) || chromeGb <= 0) return
     const nextTiers = draftToTiers(tierDrafts)
     await save({
       memory: {
         watchEnabled,
         itermWarnBytes: gbToBytes(gb),
+        chromeRendererWarnBytes: gbToBytes(chromeGb),
       },
       sessionContext: {
         watchEnabled: sessionContextEnabled,
@@ -139,7 +143,7 @@ export function NotificationsSection() {
         desktop: { osBanner: osBannerEnabled },
       },
     })
-  }, [watchEnabled, itermWarnGb, sessionContextEnabled, tierDrafts, bellEnabled, liveMessageEnabled, osBannerEnabled, save])
+  }, [watchEnabled, itermWarnGb, chromeRendererWarnGb, sessionContextEnabled, tierDrafts, bellEnabled, liveMessageEnabled, osBannerEnabled, save])
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -151,6 +155,7 @@ export function NotificationsSection() {
         if (settings) {
           setWatchEnabled(settings.memory.watchEnabled)
           setItermWarnGb(bytesToGB(settings.memory.itermWarnBytes))
+          setChromeRendererWarnGb(bytesToGB(settings.memory.chromeRendererWarnBytes))
           setSessionContextEnabled(settings.sessionContext.watchEnabled)
           setTierDrafts(tiersToDraft(settings.sessionContext.tiers))
           setBellEnabled(settings.notifications.triggered.bell)
@@ -171,6 +176,7 @@ export function NotificationsSection() {
   const hasChanges = settings
     ? watchEnabled !== settings.memory.watchEnabled ||
       gbToBytes(parseFloat(itermWarnGb) || 0) !== settings.memory.itermWarnBytes ||
+      gbToBytes(parseFloat(chromeRendererWarnGb) || 0) !== settings.memory.chromeRendererWarnBytes ||
       sessionContextEnabled !== settings.sessionContext.watchEnabled ||
       tiersDirty ||
       bellEnabled !== settings.notifications.triggered.bell ||
@@ -239,8 +245,27 @@ export function NotificationsSection() {
             </div>
             <p class={styles.fieldHelp}>
               A banner appears when iTerm's total resident memory (across all tabs) crosses this value. Long Claude
-              Code sessions can leak scrollback into many GB — default is 20 GB. Dismissing keeps the banner hidden
-              until RSS grows 25% past the dismiss point.
+              Code sessions can accumulate scrollback into many GB — default is 20 GB.
+            </p>
+          </div>
+          <div class={styles.field}>
+            <label class={styles.fieldLabel} htmlFor="chromeRendererWarnGb">Chrome renderer warning threshold</label>
+            <div class={styles.inlineField}>
+              <input
+                id="chromeRendererWarnGb"
+                class={styles.input}
+                type="number"
+                min="0.5"
+                step="0.5"
+                value={chromeRendererWarnGb}
+                onInput={(e) => setChromeRendererWarnGb((e.target as HTMLInputElement).value)}
+                disabled={!watchEnabled}
+              />
+              <span class={styles.unit}>GB</span>
+            </div>
+            <p class={styles.fieldHelp}>
+              A banner appears when any Chrome renderer process crosses this value (default 2 GB). The alert includes
+              its PID so you can find the tab or frame in Chrome Task Manager. Chrome can share a renderer across tabs.
             </p>
           </div>
         </div>

@@ -4,7 +4,7 @@ import { expectNoVisibleErrors } from './utils/test-helpers'
 // Fake chat ID — never actually persisted. The API call is intercepted by
 // page.route below and resolved with a hand-rolled response so we don't need
 // to seed real DB rows or invoke an LLM during the test.
-const FAKE_CODEX_CHAT_ID = '019cb8c5-7bfb-7ce2-ab38-757def704436'
+const FAKE_CODEX_CHAT_ID = '00000000-0000-7000-8000-5be070fe50d0'
 
 test.describe('ChatPage backend pill switching', () => {
   test.beforeEach(async ({ page }) => {

@@ -1,3 +1,5 @@
+import { tryAcquireGoogleSync } from '../services/google-sync-capacity';
+import { reconcileGoogleComments } from '../services/google-comments';
 import { FastifyPluginAsync } from 'fastify';
 import { createHash } from 'crypto';
 import { getClient, query } from '../db/client';
@@ -5,14 +7,12 @@ import { Memory, Comment, MemorySearchParams, SearchMode, CompactMemory, TagRef 
 import { resolveProject } from './projects';
 import { generateExcerpt } from '../utils/excerpt';
 import { SYNC_FLAGS_SELECT } from '../utils/sync-eligibility';
+import { fallbackOrderSql, relevanceDateTieSql, stripRecencyIntent, WEAK_STRICT_LIMIT } from '../utils/memory-search-concepts';
 import { isUuid, isPartialUuid, resolvePartialMemoryId } from '../utils/uuid';
 import {
   checkGoogleStatus,
   fetchGoogleDoc,
   fetchDocComments,
-  findAnchorContext,
-  capAnchorText,
-  GoogleComment,
   parseGoogleDocId,
   localizeDocImages,
   deleteMemoryFiles,
@@ -286,7 +286,7 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
     // If search query is provided, use full-text search
     if (q && q.trim()) {
       // Rewrite literal `NOT word` to `-word` so websearch_to_tsquery honors it.
-      const searchText = normalizeWebsearchQuery(q);
+      const searchText = normalizeWebsearchQuery(stripRecencyIntent(q));
       // Build search conditions for CTE
       const searchConditions: string[] = [];
       let paramIndex = 1;
@@ -529,7 +529,7 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
                  m.status_updated_at, m.created_at, m.updated_at, mt.name, mt_parent.name, mt_parent.id, mts.status_value,
                  p.handle, p.display_name
         ${sortKey === 'relevance'
-          ? `ORDER BY identifier_tier DESC, search_rank DESC, m.updated_at DESC, m.id ASC`
+          ? `ORDER BY identifier_tier DESC, search_rank DESC, ${relevanceDateTieSql(String(q ?? ''))}`
           : sortKey === 'updated_at'
             ? `ORDER BY m.updated_at ${orderKey.toUpperCase()}, m.id ASC`
             : sortKey === 'created_at'
@@ -702,7 +702,7 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
               ? `ORDER BY m.title ${orderKey.toUpperCase()}, m.id ASC`
               : sortKey === 'slide_order'
                 ? `ORDER BY ${slideOrderExpr} ${orderKey.toUpperCase()} NULLS LAST, m.created_at ASC, m.id ASC`
-              : `ORDER BY m.updated_at DESC, m.id ASC`}
+              : `ORDER BY ${relevanceDateTieSql(String(q ?? ''))}`}
         LIMIT $${params.length + 1} OFFSET $${params.length + 2}
       `;
       params.push(limitNum, offsetNum);
@@ -712,6 +712,7 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
 
     let results: LexicalRow[] = [];
     let totalCount = 0;
+    let lexicalCandidateLimit: number | undefined;
 
     /**
      * Execute the lexical pass: strict query, zero-result recount, and fallback.
@@ -741,7 +742,7 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
       //
       // Reusing the snapshot captured for the fallback removes the second
       // reconstruction entirely: by construction it carries every strict filter.
-      const searchText = normalizeWebsearchQuery(q);
+      const searchText = normalizeWebsearchQuery(stripRecencyIntent(q));
       const countParams: any[] = fallbackFilterParams.slice();
       let countWhereBase = fallbackFilterClause ?? '';
       // tag / handle / name live outside the strict CTE, so fold them in here
@@ -818,6 +819,13 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
         }));
       }
       if ((totalCount === 0 || expandSparse) && mode !== 'tags' && fallbackFilterClause !== null) {
+        let strictRows = results;
+        if (expandSparse && totalCount > 0 && (lexicalOffset > 0 || results.length < totalCount) && lexicalPageParamIndex >= 0) {
+          const allStrictParams = params.slice();
+          allStrictParams[lexicalPageParamIndex] = WEAK_STRICT_LIMIT;
+          allStrictParams[lexicalPageParamIndex + 1] = 0;
+          strictRows = await query<LexicalRow>(sql, allStrictParams);
+        }
         const plan = buildFallbackPlan({
           q: String(q),
           mode,
@@ -825,13 +833,16 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
           filterParams: fallbackFilterParams,
           outerFilters: { tag, handle: filterHandle, name: filterName, externalUrl: externalUrlFilter },
           includeStrict: expandSparse,
+            strictIds: expandSparse ? strictRows.map(row => row.id) : undefined,
+            sort: sortKey, order: orderKey, slideOrderExpr,
         });
         if (plan.tokens.length > 0) {
+          lexicalCandidateLimit = plan.conceptCandidateLimit;
           const fbParams: any[] = plan.params.slice();
           const fbCtes = plan.ctes;
           const titleBonusFbExpr = plan.titleBonusExpr;
           let strictTierExpr = '0';
-          if (expandSparse) {
+          if (expandSparse && !plan.conceptCandidateLimit) {
             let strictId = results[0]?.id;
             if (!strictId && lexicalPageParamIndex >= 0) {
               const firstPageParams = params.slice();
@@ -877,7 +888,7 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
             GROUP BY m.id, m.project_id, m.handle, m.title, m.content, m.memory_type_id, m.status_id,
                      m.status_updated_at, m.created_at, m.updated_at, mt.name, mt_parent.name, mt_parent.id, mts.status_value,
                      p.handle, p.display_name
-            ORDER BY strict_match_tier DESC, identifier_tier DESC, search_rank DESC, m.updated_at DESC, m.id ASC
+            ${fallbackOrderSql(String(q), sortKey, orderKey, slideOrderExpr)}
             LIMIT $${fbParams.length + 1} OFFSET $${fbParams.length + 2}
           `;
           // When fusing, the fallback is a lexical CANDIDATE source, not a page:
@@ -1050,10 +1061,11 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
               // exhaustion is known exactly rather than inferred from whether
               // the page happened to come up short — which reported inexact
               // whenever exactly `wantDepth` rows existed.
-              exhausted: totalCount > 0 ? totalCount <= wantDepth : ranked.length < wantDepth,
+              exhausted: lexicalCandidateLimit && totalCount >= lexicalCandidateLimit
+                  ? false : totalCount > 0 ? totalCount <= wantDepth : ranked.length < wantDepth,
             };
           },
-          semanticSource: await getMemoriesCollection(),
+          loadSemanticSource: getMemoriesCollection,
         });
       } catch (err) {
         if (err instanceof SemanticModeUnavailableError) {
@@ -1066,6 +1078,7 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
               executed_mode: retrievalMode,
               degraded: true,
               reason: err.reason,
+              failure_stage: err.stage,
             },
           });
         }
@@ -1112,11 +1125,16 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
       fusedScoreById = new Map(fusion.results.map((r) => [r.memoryId, r.score]));
     }
 
+    if (lexicalCandidateLimit) {
+      searchMeta ??= { requested_mode: retrievalMode, executed_mode: 'keyword', degraded: false };
+      searchMeta.lexical_candidate_limit = lexicalCandidateLimit;
+    }
     const isCompact = compact === 'true';
 
     if (isCompact) {
       // Fetch tags for all memories in one query
       const memoryIds = results.map(r => r.id);
+
       const tagsMap = new Map<string, TagRef[]>();
 
       if (memoryIds.length > 0) {
@@ -1171,6 +1189,7 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
         ...(searchMeta ? { search_meta: searchMeta } : {}),
         pagination: {
           total_count: totalCount,
+          ...(lexicalCandidateLimit && totalCount >= lexicalCandidateLimit ? { total_count_is_exact: false } : {}),
           // Keyword mode keeps its exact count. Fused modes count the
           // deduplicated union inside the candidate window, which equals the
           // corpus only when both sources were exhausted.
@@ -1229,6 +1248,7 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
       ...(searchMeta ? { search_meta: searchMeta } : {}),
       pagination: {
         total_count: totalCount,
+          ...(lexicalCandidateLimit && totalCount >= lexicalCandidateLimit ? { total_count_is_exact: false } : {}),
         // Keyed on fusion, not on search_meta: an exact-identifier request
         // carries search_meta but keeps the keyword count contract.
         ...(fusedScoreById ? { total_count_is_exact: fusedCountIsExact } : {}),
@@ -1345,7 +1365,11 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.post('/:memoryId/sync-external', async (request, reply) => {
     const { memoryId } = request.params as { memoryId: string };
     const { mode } = request.query as { mode?: 'update' | 'snapshot' };
-    const { includeComments = true } = request.body as { includeComments?: boolean } || {};
+    const { includeComments = true, legacy_matches = {}, prefer_remote_status = false } = request.body as { includeComments?: boolean; legacy_matches?: Record<string, string>; prefer_remote_status?: boolean } || {};
+    if (!legacy_matches || typeof legacy_matches !== 'object' || Array.isArray(legacy_matches) || Object.values(legacy_matches).some(value => typeof value !== 'string' || (value !== 'new' && !isUuid(value)))) {
+      return reply.code(400).send({ error: 'legacy_matches must map remote keys to local comment UUIDs or new' });
+    }
+    if (typeof prefer_remote_status !== 'boolean') return reply.code(400).send({ error: 'prefer_remote_status must be a boolean' });
     const syncMode = mode || 'update';
 
     if (!isUuid(memoryId)) {
@@ -1419,20 +1443,21 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
       });
     }
 
+    const releaseCapacity = tryAcquireGoogleSync();
+    if (!releaseCapacity) return reply.code(429).send({ error: 'Other document syncs are running; retry shortly' });
     try {
-      // Fetch fresh content
-      const doc = await fetchGoogleDoc(sourceId);
-
-      // Fetch comments if requested (will sync as anchored comments, not appended markdown)
-      let googleComments: GoogleComment[] = [];
-      if (includeComments) {
-        googleComments = await fetchDocComments(sourceId);
-      }
-
       const client = await getClient();
-      const contentHash = computeContentHash(doc.content);
+      let locked = false;
       try {
+        // Hold ownership through fetch, commit and image localization. A later
+        // sync cannot apply a scan taken before the current sync finished.
+        const ownership = await client.query<{ acquired: boolean }>('SELECT pg_try_advisory_lock(hashtextextended($1,0)) AS acquired', ['google-sync:' + memoryId]);
+        if (!ownership.rows[0].acquired) return reply.code(409).send({ error: 'A sync for this memory is already running; retry after it finishes' });
+        locked = true;
         await client.query('BEGIN');
+        const doc = await fetchGoogleDoc(sourceId);
+        const googleComments = includeComments ? await fetchDocComments(sourceId) : [];
+        const contentHash = computeContentHash(doc.content);
 
         let newSnapshotNum = await getCurrentSnapshot(memoryId, client);
 
@@ -1524,80 +1549,11 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
           );
         }
 
-        // Sync comments if requested: only delete Google-imported comments, preserve local ones
-        let commentsSynced = 0;
-        if (includeComments && googleComments.length > 0) {
-          // Delete only Google-imported comments (author contains date pattern like "Name (Jan 1, 2026)")
-          // Local comments have author = 'user', 'claude-code', etc.
-          await client.query(
-            `DELETE FROM comments
-             WHERE entity_type = 'memory' AND entity_id = $1
-             AND author ~ '\\([A-Z][a-z]{2} [0-9]{1,2}, [0-9]{4}\\)$'`,
-            [memoryId]
-          );
-
-          // Create anchored comments from Google Doc comments
-          for (const gComment of googleComments) {
-            // Find anchor context if the comment has quoted text
-            let anchorText: string | null = null;
-            let anchorPrefix: string | null = null;
-            let anchorSuffix: string | null = null;
-
-            if (gComment.quotedText) {
-              const context = findAnchorContext(doc.content, gComment.quotedText);
-              if (context.found) {
-                // Cap the quoted passage to the anchor_text column width so the
-                // INSERT never trips Postgres 22001 (value too long for
-                // character varying(500)).
-                anchorText = capAnchorText(gComment.quotedText);
-                anchorPrefix = context.anchorPrefix;
-                anchorSuffix = context.anchorSuffix;
-              }
-            }
-
-            // Format author with date (truncate to 50 chars for DB constraint)
-            const formatAuthor = (name: string, date?: string) => {
-              const formatted = date
-                ? `${name} (${new Date(date).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })})`
-                : name;
-              return formatted.slice(0, 50);
-            };
-
-            const authorWithDate = formatAuthor(gComment.author, gComment.createdTime);
-
-            // Create the parent comment
-            const parentResult = await client.query(
-              `INSERT INTO comments (entity_type, entity_id, content, anchor_text, anchor_prefix, anchor_suffix, author, status)
-               VALUES ('memory', $1, $2, $3, $4, $5, $6, $7)
-               RETURNING id`,
-              [
-                memoryId,
-                gComment.content,
-                anchorText,
-                anchorPrefix,
-                anchorSuffix,
-                authorWithDate,
-                gComment.resolved ? 'resolved' : 'active',
-              ]
-            );
-            commentsSynced++;
-
-            // Create threaded replies as child comments
-            const parentCommentId = parentResult.rows[0].id;
-            for (const reply of gComment.replies) {
-              const replyAuthor = formatAuthor(reply.author, reply.createdTime);
-              await client.query(
-                `INSERT INTO comments (entity_type, entity_id, content, author, parent_comment_id)
-                 VALUES ('memory', $1, $2, $3, $4)`,
-                [memoryId, reply.content, replyAuthor, parentCommentId]
-              );
-              commentsSynced++;
-            }
-          }
-        }
+        const commentSync = includeComments
+          ? await reconcileGoogleComments(client, memoryId, sourceId, doc.content, googleComments, legacy_matches, prefer_remote_status)
+          : { synced: 0, retained: 0 };
 
         await client.query('COMMIT');
-        client.release();
 
         // After commit: localize base64 images from Google Doc export.
         // Delete old memory-associated files first, then extract new ones.
@@ -1639,7 +1595,8 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
           mode: syncMode,
           snapshot: newSnapshotNum,
           last_synced_at: syncedAt,
-          comments_synced: commentsSynced,
+          comments_synced: commentSync.synced,
+          comments_retained: commentSync.retained,
           images_localized: imagesLocalized,
           source: {
             type: sourceType,
@@ -1651,7 +1608,12 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
         await client.query('ROLLBACK').catch(() => {});
         throw err;
       } finally {
-        try { client.release(); } catch { /* already released after commit */ }
+        let releaseWithError = false;
+        if (locked) {
+          try { await client.query('SELECT pg_advisory_unlock(hashtextextended($1,0))', ['google-sync:' + memoryId]); }
+          catch { releaseWithError = true; }
+        }
+        client.release(releaseWithError);
       }
     } catch (err: any) {
       if (err.message?.includes('Failed to fetch') || err.message?.includes('Failed to export')) {
@@ -1661,6 +1623,8 @@ const memoryRoutes: FastifyPluginAsync = async (fastify) => {
         });
       }
       throw err;
+    } finally {
+      releaseCapacity();
     }
   });
 };

@@ -1,0 +1,262 @@
+# Team-owned CRUD also supports the existing collection membership, reorder and
+# board operations. See docs/team-space.md for the home and inheritance contract.
+TeamId:
+  name: teamId
+  in: path
+  required: true
+  schema: { type: string, format: uuid }
+CollectionId:
+  name: collectionId
+  in: path
+  required: true
+  schema: { type: string, format: uuid }
+Limit:
+  name: limit
+  in: query
+  schema: { type: integer, minimum: 1, maximum: 100, default: 100 }
+Offset:
+  name: offset
+  in: query
+  schema: { type: integer, minimum: 0, default: 0 }
+Collection:
+  type: object
+  properties:
+    id: { type: string, format: uuid }
+    handle: { type: string }
+    name: { type: string }
+    project_id: { type: string, format: uuid, nullable: true }
+    team_id: { type: string, format: uuid, nullable: true }
+    parent_id: { type: string, format: uuid, nullable: true }
+    url: { type: string, description: Canonical UI path; project URLs remain unchanged. }
+    relationship: { type: string, enum: [owned, linked, inherited] }
+    memory_count: { type: integer }
+    home:
+      type: object
+      properties:
+        kind: { type: string, enum: [project, team] }
+        id: { type: string, format: uuid }
+        name: { type: string }
+        url: { type: string }
+Pagination:
+  type: object
+  properties:
+    total_count: { type: integer }
+    limit: { type: integer }
+    offset: { type: integer }
+    has_more: { type: boolean }
+ListResponse:
+  description: Visible collections with their single home and association metadata.
+  content:
+    application/json:
+      schema:
+        type: object
+        properties:
+          collections:
+            type: array
+            items: { $ref: '#/Collection' }
+          pagination: { $ref: '#/Pagination' }
+DetailResponse:
+  description: Collection with its home, associated teams and ordered visible members.
+  content:
+    application/json:
+      schema:
+        type: object
+        properties:
+          collection: { $ref: '#/Collection' }
+CreateBody:
+  required: true
+  content:
+    application/json:
+      schema:
+        type: object
+        required: [name, handle]
+        properties:
+          name: { type: string, minLength: 1, maxLength: 120 }
+          handle: { type: string }
+          project_id:
+            type: string
+            format: uuid
+            description: Optional project home; omitted means this team owns the collection.
+Space:
+  parameters:
+    - $ref: '#/TeamId'
+  get:
+    summary: List team-owned, directly linked and inherited collections
+    parameters:
+      - { name: q, in: query, schema: { type: string } }
+      - $ref: '#/Limit'
+      - $ref: '#/Offset'
+    responses:
+      '200': { $ref: '#/ListResponse' }
+      '404': { description: Team not found }
+Create:
+  parameters:
+    - $ref: '#/TeamId'
+  post:
+    summary: Create a collection and atomically link an optional project home
+    requestBody: { $ref: '#/CreateBody' }
+    responses:
+      '201': { $ref: '#/DetailResponse' }
+      '400': { description: Invalid name, handle or project ID }
+      '404': { description: Team or visible project not found }
+      '409': { description: Duplicate scoped handle or home removed concurrently }
+Links:
+  parameters:
+    - $ref: '#/TeamId'
+  post:
+    summary: Link an existing visible collection without changing its home
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [collection_id]
+            properties:
+              collection_id: { type: string, format: uuid }
+    responses:
+      '201': { description: Collection linked }
+      '404': { description: Team or visible collection not found }
+      '409': { description: Already linked or owned by this team }
+LinkById:
+  parameters:
+    - $ref: '#/TeamId'
+    - $ref: '#/CollectionId'
+  delete:
+    summary: Unlink a direct association; preserve collection and memories
+    responses:
+      '204': { description: Direct link removed }
+      '404': { description: No direct link; inherited children follow the parent link }
+      '409': { description: The owning team cannot unlink its collection }
+Collections:
+  get:
+    summary: Search visible collections globally with exact handle/name precedence
+    parameters:
+      - { name: q, in: query, schema: { type: string } }
+      - { name: project, in: query, schema: { type: string } }
+      - { name: exclude_team, in: query, schema: { type: string, format: uuid } }
+      - $ref: '#/Limit'
+      - $ref: '#/Offset'
+    responses:
+      '200': { $ref: '#/ListResponse' }
+CollectionById:
+  parameters:
+    - $ref: '#/CollectionId'
+  get:
+    summary: Resolve collection metadata and home by UUID
+    responses:
+      '200': { $ref: '#/DetailResponse' }
+      '404': { description: Visible collection not found }
+OwnedCollections:
+  parameters:
+    - $ref: '#/TeamId'
+  get:
+    summary: List collections owned by this team using the existing collection CRUD contract
+    parameters:
+      - { name: parent_id, in: query, schema: { type: string }, description: Parent UUID or null for roots. }
+      - $ref: '#/Limit'
+      - $ref: '#/Offset'
+    responses:
+      '200': { $ref: '#/ListResponse' }
+  post:
+    summary: Create a team-owned collection with optional same-home parent
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [name, handle]
+            properties:
+              name: { type: string }
+              handle: { type: string }
+              description: { type: string }
+              parent_id: { type: string, format: uuid }
+              view_mode: { type: string, enum: [list, grid, board] }
+    responses:
+      '201': { $ref: '#/DetailResponse' }
+      '409': { description: Duplicate handle in the owning home }
+OwnedCollectionById:
+  parameters:
+    - $ref: '#/TeamId'
+    - $ref: '#/CollectionId'
+  get:
+    summary: Read a team-owned collection with visible members and associated teams
+    responses:
+      '200': { $ref: '#/DetailResponse' }
+      '404': { description: Collection not found in this home }
+  patch:
+    summary: Update name, description, view mode, board config or same-home parent
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              name: { type: string }
+              description: { type: string, nullable: true }
+              view_mode: { type: string, enum: [list, grid, board] }
+              board_config: { type: object }
+              parent_id: { type: string, format: uuid, nullable: true }
+    responses:
+      '200': { $ref: '#/DetailResponse' }
+      '400': { description: Invalid parent or hierarchy }
+      '409': { description: Duplicate handle in this home }
+  delete:
+    summary: Delete the collection grouping and children without deleting memories
+    responses:
+      '204': { description: Collection deleted }
+Search:
+  get:
+    summary: Search globally or restrict memories and collections to Team Space
+    description: |
+      Team scope includes owned/linked collections and visible members only.
+      Hidden and project restrictions apply before ranking, counts and paths.
+      Strong relevance wins; six-decimal relevance ties prefer team ownership.
+      Full HTTP(S) URLs use the stored mention index. Global memory relevance is unchanged.
+    parameters:
+      - { name: q, in: query, required: true, schema: { type: string, minLength: 2 } }
+      - { name: team_id, in: query, schema: { type: string, format: uuid } }
+      - { name: project, in: query, schema: { type: string } }
+      - { name: project_ids, in: query, schema: { type: string }, description: Comma-separated project UUID restrictions. }
+      - { name: mode, in: query, schema: { type: string, enum: [keyword, hybrid, semantic], default: keyword }, description: Team search retrieval mode. }
+      - { name: backends, in: query, schema: { type: string }, description: Comma-separated memories/collections/source/commits/sessions/docs. Team scope supports memories and collections. }
+      - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 10 } }
+      - $ref: '#/Offset'
+    responses:
+      '200':
+        description: Ranked deduplicated results and independent collection/memory pagination.
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                collections:
+                  type: array
+                  items: { $ref: '#/Collection' }
+                memories:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      id: { type: string, format: uuid }
+                      project_id: { type: string, format: uuid }
+                      title: { type: string }
+                      path: { type: string }
+                      collection: { type: object, description: Selected eligible collection ID, name and URL. }
+                meta:
+                  type: object
+                  properties:
+                    team_id: { type: string, format: uuid, description: Scope confirmation; clients reject missing or mismatched scope. }
+                    collection_pagination: { $ref: '#/Pagination' }
+                    memory_pagination:
+                      allOf:
+                        - $ref: '#/Pagination'
+                        - type: object
+                          properties:
+                            total_count_is_exact: { type: boolean, description: False when the candidate window or URL indexing is incomplete. }
+                    memory_search_meta: { type: object, description: Requested/executed mode and degraded retrieval reason/stage. }
+      '400': { description: Invalid scope, mode, backend or pagination }
+      '404': { description: Team not found }
+      '503': { description: Semantic-only retrieval unavailable; hybrid retains lexical results and reports degradation. }

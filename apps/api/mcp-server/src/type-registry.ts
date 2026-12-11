@@ -36,6 +36,7 @@ const BUILTIN_TYPES = [
 ];
 
 let typeNames: string[] = [...BUILTIN_TYPES];
+let nestedTypes: Array<{ type: string; parent_type: string }> = [];
 let client: KhefClient | null = null;
 let server: Server | null = null;
 
@@ -43,11 +44,14 @@ async function fetchTypeNames(): Promise<string[]> {
   if (!client) return BUILTIN_TYPES;
   try {
     const result = await client.listMemoryTypes();
-    const types: string[] = (result.memory_types ?? []).map(
-      (t: { type: string }) => t.type
+    const entries: Array<{ type: string; parent_type?: string }> = result.memory_types ?? [];
+    nestedTypes = entries.filter(
+      (t): t is { type: string; parent_type: string } => Boolean(t.parent_type)
     );
+    const types = [...new Set(entries.map(t => t.type))];
     return types.length > 0 ? types.sort() : BUILTIN_TYPES;
   } catch {
+    nestedTypes = [];
     console.error("[khef MCP] Failed to fetch memory types, using fallback");
     return BUILTIN_TYPES;
   }
@@ -77,4 +81,12 @@ export async function refresh(): Promise<void> {
 /** Current type names for use in tool schema enum arrays. */
 export function getTypeNames(): string[] {
   return typeNames;
+}
+
+/** Preserve hierarchy alongside the flat enum shown in tool schemas. */
+export function getTypeSelectionDescription(): string {
+  const rule = "Without parent_type, type selects a standalone type only (404 if absent). Nested types require an explicit parent_type. Use list_memory_types to inspect the catalog.";
+  if (nestedTypes.length === 0) return rule;
+  const hierarchy = nestedTypes.map(t => `${t.parent_type} > ${t.type}`).sort().join(", ");
+  return `${rule} Nested selections: ${hierarchy}.`;
 }

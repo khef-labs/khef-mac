@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test'
 
-const PROJECT_ID = '019bfb22-c7f9-7fa8-8383-9da68a0620aa'
+const PROJECT_ID = '00000000-0000-7000-8000-d8e010a2a2c0'
 
 function json(body: unknown) {
   return { status: 200, contentType: 'application/json', body: JSON.stringify(body) }
@@ -27,9 +27,9 @@ function session(id: string, nickname: string, contextTokens: number) {
 }
 
 test('context usage turns orange at 700k and red at 900k across session views', async ({ page }) => {
-  const normal = session('78abc035-dcb1-420d-89cd-7617b469e1a1', 'normal', 699_999)
-  const warning = session('78abc035-dcb1-420d-89cd-7617b469e1a2', 'warning', 700_000)
-  const critical = session('78abc035-dcb1-420d-89cd-7617b469e1a3', 'critical', 900_000)
+  const normal = session('00000000-0000-7000-8000-697b7801ee7e', 'normal', 699_999)
+  const warning = session('00000000-0000-7000-8000-f199fa033b7b', 'warning', 700_000)
+  const critical = session('00000000-0000-7000-8000-dfb33e7ebb7f', 'critical', 900_000)
 
   await page.route('**/api/sse*', route => route.abort())
   await page.route('**/api/sessions/counts', route => route.fulfill(json({

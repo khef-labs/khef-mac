@@ -1,10 +1,16 @@
-import { useState, useCallback, useEffect, useRef } from 'preact/hooks'
+import { useState, useCallback, useEffect, useLayoutEffect, useRef, useImperativeHandle } from 'preact/hooks'
+import type { RefObject } from 'preact'
 import { Maximize, Minimize } from 'lucide-preact'
 import clsx from 'clsx'
 import styles from './CanvasViewer.module.css'
+import { extractSpeechText } from '../../lib/speech-text'
+import { prepareClaudeDoc } from './claude-doc'
+
+export interface CanvasSpeechReader { readText: () => Promise<string> }
 
 interface CanvasViewerProps {
   content: string
+  sourceType?: string
   className?: string
   presentation?: boolean
   presentationActive?: boolean
@@ -13,6 +19,7 @@ interface CanvasViewerProps {
   onPageNavigate?: (direction: 'next' | 'prev') => void
   onPresentationNavigate?: (direction: 'next' | 'prev' | 'close') => void
   onPresentationReady?: () => void
+  speechReaderRef?: RefObject<CanvasSpeechReader | null>
 }
 
 const HEIGHT_REPORTER = `<script>
@@ -129,12 +136,59 @@ function injectPresentationBridge(html: string, nonce: string, startRevealed: bo
   return idx === -1 ? html + bridge : html.slice(0, idx) + bridge + html.slice(idx)
 }
 
-export function CanvasViewer({ content, className, presentation = false, presentationActive = false, startRevealed = false, stepCommand, onPageNavigate, onPresentationNavigate, onPresentationReady }: CanvasViewerProps) {
+function injectSpeechBridge(html: string, nonce: string): string {
+  const bridge = `<script>(function(){
+    var read = (${extractSpeechText.toString()});
+    window.addEventListener('message', function(event) {
+      if (event.source !== parent || event.data?.type !== 'khef-canvas-read' || event.data.nonce !== ${JSON.stringify(nonce)}) return;
+      var text = read(document.body, true);
+      parent.postMessage({type:'khef-canvas-speech',nonce:${JSON.stringify(nonce)},id:event.data.id,text:text}, '*');
+    });
+  })();</script>`
+  const index = html.toLowerCase().lastIndexOf('</body>')
+  return index === -1 ? html + bridge : html.slice(0, index) + bridge + html.slice(index)
+}
+
+export function CanvasViewer({ content, sourceType, className, presentation = false, presentationActive = false, startRevealed = false, stepCommand, onPageNavigate, onPresentationNavigate, onPresentationReady, speechReaderRef }: CanvasViewerProps) {
   const [fullscreen, setFullscreen] = useState(false)
   const [contentHeight, setContentHeight] = useState<number | null>(null)
   const [presentationReady, setPresentationReady] = useState(false)
   const iframeRef = useRef<HTMLIFrameElement>(null)
   const bridgeNonce = useRef(crypto.randomUUID())
+  const unusedSpeechReader = useRef<CanvasSpeechReader | null>(null)
+  const speechReady = useRef(false)
+  const speechId = useRef(0)
+  const pendingSpeech = useRef(new Map<number, { resolve: (text: string) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>())
+  const sendTheme = useCallback(() => {
+    if (sourceType !== 'claude-doc') return
+    const value = document.documentElement.getAttribute('data-theme')
+    iframeRef.current?.contentWindow?.postMessage({
+      type: 'khef-canvas-theme', nonce: bridgeNonce.current,
+      theme: value === 'light' || value === 'dark' ? value : null,
+    }, '*')
+  }, [sourceType])
+  useEffect(() => {
+    if (sourceType !== 'claude-doc') return
+    const observer = new MutationObserver(sendTheme)
+    observer.observe(document.documentElement, {attributes: true, attributeFilter: ['data-theme']})
+    sendTheme()
+    return () => observer.disconnect()
+  }, [sourceType, sendTheme])
+  useImperativeHandle(speechReaderRef ?? unusedSpeechReader, () => ({
+    readText: () => new Promise<string>((resolve, reject) => {
+      if (!speechReady.current || !iframeRef.current?.contentWindow) {
+        reject(new Error('The canvas is still loading. Try reading again in a moment.'))
+        return
+      }
+      const id = ++speechId.current
+      const timer = setTimeout(() => {
+        pendingSpeech.current.delete(id)
+        reject(new Error('Could not read the canvas. Try again once it finishes loading.'))
+      }, 3000)
+      pendingSpeech.current.set(id, { resolve, reject, timer })
+      iframeRef.current.contentWindow.postMessage({ type: 'khef-canvas-read', nonce: bridgeNonce.current, id }, '*')
+    }),
+  }), [])
 
   const toggleFullscreen = useCallback(() => {
     setFullscreen((prev) => !prev)
@@ -151,8 +205,18 @@ export function CanvasViewer({ content, className, presentation = false, present
   }, [fullscreen])
 
   // Listen for height messages from the iframe (with threshold to prevent resize loops)
-  useEffect(() => {
+  useLayoutEffect(() => {
     const handleMessage = (e: MessageEvent) => {
+        if (e.data?.type === 'khef-canvas-speech' && e.data.nonce === bridgeNonce.current &&
+            e.source === iframeRef.current?.contentWindow && typeof e.data.text === 'string') {
+          const pending = pendingSpeech.current.get(e.data.id)
+          if (pending) {
+            clearTimeout(pending.timer)
+            pendingSpeech.current.delete(e.data.id)
+            pending.resolve(e.data.text)
+          }
+          return
+        }
       if (!presentation && !fullscreen && e.data?.type === 'khef-canvas-page-nav' && e.data.nonce === bridgeNonce.current &&
           iframeRef.current && e.source === iframeRef.current.contentWindow &&
           ['next', 'prev'].includes(e.data.direction)) {
@@ -192,11 +256,24 @@ export function CanvasViewer({ content, className, presentation = false, present
     }, '*')
   }, [presentation, presentationReady, presentationActive])
 
-  const srcDoc = presentation
-    ? injectPresentationBridge(injectHeightReporter(content), bridgeNonce.current, startRevealed)
+    const documentContent = sourceType === 'claude-doc' ? prepareClaudeDoc(content, bridgeNonce.current) : content
+    const visualDoc = presentation
+    ? injectPresentationBridge(injectHeightReporter(documentContent), bridgeNonce.current, startRevealed)
     : onPageNavigate
-      ? injectPageNavigationBridge(injectHeightReporter(content), bridgeNonce.current)
-      : injectHeightReporter(content)
+      ? injectPageNavigationBridge(injectHeightReporter(documentContent), bridgeNonce.current)
+      : injectHeightReporter(documentContent)
+    const srcDoc = injectSpeechBridge(visualDoc, bridgeNonce.current)
+    useLayoutEffect(() => {
+      speechReady.current = false
+      return () => {
+        speechReady.current = false
+        for (const pending of pendingSpeech.current.values()) {
+          clearTimeout(pending.timer)
+          pending.reject(new Error('The canvas changed before playback started.'))
+        }
+        pendingSpeech.current.clear()
+      }
+    }, [srcDoc])
   const iframeStyle = !presentation && !fullscreen && contentHeight ? { height: `${contentHeight}px` } : undefined
 
   return (
@@ -218,6 +295,8 @@ export function CanvasViewer({ content, className, presentation = false, present
         title="Canvas content"
         style={iframeStyle}
         onLoad={() => {
+          sendTheme()
+            speechReady.current = true
           setPresentationReady(true)
           if (presentation) requestAnimationFrame(() => requestAnimationFrame(() => onPresentationReady?.()))
         }}

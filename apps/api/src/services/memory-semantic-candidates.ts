@@ -50,10 +50,14 @@ import {
  * search to keyword-only; a SQL error or a programming mistake must surface as
  * itself, or a permanently broken semantic leg looks like a healthy keyword one.
  */
+export type SemanticFailureStage = 'embedding' | 'index' | 'unknown';
+
 export class SemanticUnavailableError extends Error {
-  constructor(message = 'semantic backend unavailable', options?: { cause?: unknown }) {
+  readonly stage: SemanticFailureStage;
+  constructor(message = 'semantic backend unavailable', options?: { cause?: unknown; stage?: SemanticFailureStage }) {
     super(message, options);
     this.name = 'SemanticUnavailableError';
+    this.stage = options?.stage ?? 'unknown';
   }
 }
 
@@ -83,14 +87,14 @@ export function isSemanticInfrastructureFailure(err: unknown): boolean {
  *
  * Anything unrecognized propagates unchanged — that is the whole point.
  */
-export async function withSemanticAvailability<T>(fn: () => Promise<T>): Promise<T> {
+export async function withSemanticAvailability<T>(fn: () => Promise<T>, stage: SemanticFailureStage = 'unknown'): Promise<T> {
   try {
     return await fn();
   } catch (err) {
     if (isSemanticInfrastructureFailure(err)) {
       throw new SemanticUnavailableError(
         err instanceof SemanticUnavailableError ? err.message : 'semantic backend unavailable',
-        { cause: err },
+          { cause: err, stage: err instanceof SemanticUnavailableError && err.stage !== 'unknown' ? err.stage : stage },
       );
     }
     throw err;
@@ -164,6 +168,7 @@ export interface SemanticCandidateResult {
  * stub without the sidecar — the suite must never depend on a live embedder.
  */
 export interface SemanticChunkSource {
+  embed?(texts: string[]): Promise<number[][]>;
   query(text: string, opts?: { limit?: number; filter?: Record<string, unknown> }): Promise<
     Array<{ score: number; metadata: Record<string, unknown> | null }>
   >;
@@ -173,6 +178,7 @@ export interface SemanticChunkSource {
 }
 
 export interface SemanticCandidateOptions {
+  onStage?: (stage: SemanticFailureStage) => void;
   /** Query text. Ignored when `embedding` is supplied. */
   q: string;
   /** Precomputed query embedding. When present the adapter must NOT embed
@@ -197,6 +203,7 @@ export interface SemanticCandidateOptions {
   chunkBatch?: number;
   /** Hard chunk cap across rounds. */
   chunkCap?: number;
+  contextPriorityById?: Map<string, number>;
 }
 
 interface EligibilityRow {
@@ -269,6 +276,12 @@ export async function getSemanticCandidates(
   let sourceExhausted = false;
   let fetchLimitReached = false;
 
+  let embedding = opts.embedding;
+  if (embedding == null && opts.source.embed) {
+    opts.onStage?.('embedding');
+    [embedding] = await withSemanticAvailability(() => opts.source.embed!([opts.q]), 'embedding');
+  }
+
   while (true) {
     if (rounds >= SEMANTIC_MAX_ROUNDS) {
       fetchLimitReached = true;
@@ -299,11 +312,13 @@ export async function getSemanticCandidates(
     // `!= null` rather than truthiness: an empty or otherwise invalid embedding
     // should reach the embedding path and be rejected there, not silently fall
     // through to a second embed.
+    const stage = embedding != null ? 'index' : 'unknown';
+    opts.onStage?.(stage);
     const results = await withSemanticAvailability(() =>
-      opts.embedding != null
-        ? opts.source.queryWithEmbedding(opts.embedding, queryOpts)
+      embedding != null
+        ? opts.source.queryWithEmbedding(embedding, queryOpts)
         : opts.source.query(opts.q, queryOpts),
-    );
+    stage);
 
     // Each round re-queries from rank 0 with a larger limit, so the returned
     // set supersedes the previous one rather than extending it. Depth is the
@@ -369,6 +384,9 @@ export async function getSemanticCandidates(
   // break on raw similarity then id so the order is total and reproducible.
   candidates.sort(
     (a, b) =>
+      (opts.contextPriorityById ?
+        Math.round(b.adjustedScore * 1e6) - Math.round(a.adjustedScore * 1e6) ||
+        (opts.contextPriorityById.get(b.memoryId) ?? 0) - (opts.contextPriorityById.get(a.memoryId) ?? 0) : 0) ||
       b.adjustedScore - a.adjustedScore ||
       b.rawSimilarity - a.rawSimilarity ||
       (a.memoryId < b.memoryId ? -1 : a.memoryId > b.memoryId ? 1 : 0),

@@ -192,6 +192,7 @@ export type CommentStatus = 'active' | 'orphaned' | 'resolved';
 export type CommentAuthor = 'user' | string;
 
 export interface Comment {
+  anchor_valid?: boolean;
   id: string;
   entity_type: CommentEntityType;
   entity_id: string;

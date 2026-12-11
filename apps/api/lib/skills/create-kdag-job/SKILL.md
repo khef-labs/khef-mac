@@ -7,6 +7,8 @@ description: This skill should be used for ANY kdag, job definition, or pipeline
 
 Authoritative guide for kdag pipeline definitions, jobs, and executor internals. Kdag is a definition-driven pipeline orchestration system — definitions declare reusable multi-step pipelines, jobs execute them asynchronously via a worker pool.
 
+For Claude artifact or Claude Doc imports, use the dedicated [import-claude-artifact skill](../import-claude-artifact/SKILL.md). It handles source retrieval, embedded diagrams/widgets, the existing import job, and visual verification. Load this general reference only when the request also needs pipeline design or executor troubleshooting.
+
 ## Before Starting
 
 Fetch the authoritative kdag reference memory for full technical details:
@@ -123,7 +125,7 @@ inputs:
 
 With `split_mode: csv_row`, the CSV header is automatically prepended to each batch. Set `threshold: 0` to always split (even small inputs). The `chunk_prompt` job input provides the per-row instruction. Each batch receives valid CSV: header + N data rows (controlled by `batch_size`).
 
-**code** — Subprocess execution. Config: `script_path` (relative to project root). Place scripts at `apps/api/scripts/kdag/<name>.ts`. Read all stdin as JSON, write result to stdout as JSON. Always strip markdown fences from prior LLM step output before parsing.
+**code** — Subprocess execution. Config: `script_path` (relative to project root). Place scripts at `apps/api/scripts/kdag/<name>.ts`. Read stdin according to the wired input's format and write the result to stdout as JSON. Only parse JSON when the script expects it; strip markdown fences first when parsing JSON from prior LLM output. Raw HTML inputs, such as `import-claude-artifact`, must pass through unchanged. `KDAG_JOB_ID` identifies the owning job when the script needs additional options from its immutable inputs.
 
 ### 5. Per-Step Agent and Model Overrides
 
@@ -231,6 +233,10 @@ export_kdag_job(job_id: "<id>", path: "/tmp/my-job-export")
 
 Writes individual files per step with auto-detected extensions (.json, .csv, .md).
 
+## Importing Claude Artifacts and Docs
+
+Use [import-claude-artifact](../import-claude-artifact/SKILL.md) for this workflow. Keep the existing `import-claude-artifact` definition as the execution path; HTML preservation does not recover diagrams or widget nodes omitted by a connector export.
+
 ## Scheduling and Triggering Jobs
 
 Beyond running a job once, the **task runner** (a background worker, default 30s tick) fires kdag jobs automatically. Two kinds, both surfaced in the Kdag UI (`/kdag/schedules`, `/kdag/triggers`) and managed via MCP tools. Agents are the primary authors; the UI is for humans to tune and oversee.
@@ -298,7 +304,7 @@ Every fire attempt is a claim-first ledger row (`kdag.schedule_fires` / `kdag.tr
 
 4. **Prompt steps need both a prompt AND input.** The `input_source` controls the data; the instruction comes from `prompt_handle` or the `prompt` job input. A `template` input source does NOT replace the prompt.
 
-5. **Code step scripts must handle markdown fences.** LLM output from prior steps may wrap JSON in code fences — always strip before parsing.
+5. **Match parsing to the input format.** LLM output from prior steps may wrap JSON in code fences — strip them before parsing JSON. Preserve raw HTML inputs verbatim instead of trimming, unwrapping, or JSON-parsing them.
 
 6. **Use dedicated MCP tools for job results.** Use `get_kdag_job` and `get_kdag_step`, not `query_kdag` SQL.
 

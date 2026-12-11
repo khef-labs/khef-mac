@@ -150,6 +150,22 @@ describe('compact and load summary', () => {
     expect((await service.status(SESSION)).operation?.phase).toBe('failed');
   });
 
+  it('reports a completed compaction when waiting for an empty prompt times out', async () => {
+    await service.start(SESSION, SNAPSHOT);
+    deps.ready.mockRejectedValue(new SessionCommandNotReadyError('Clear input'));
+    await appendFile(file, record({ type: 'compacted' }) + record(event('task_complete')));
+    await tick();
+    expect((await service.status(SESSION)).operation?.waiting_for_input).toBe(true);
+    await vi.advanceTimersByTimeAsync(11_000);
+    await new Promise<void>(resolve => realTimeout(resolve, 25));
+    await tick();
+    expect((await service.status(SESSION)).operation).toMatchObject({
+      phase: 'failed', waiting_for_input: false,
+      error: expect.stringContaining('Compaction completed'),
+    });
+    expect(deps.submit).toHaveBeenCalledTimes(1);
+  });
+
   it('stops on terminal replacement instead of sending to a new process', async () => {
     await service.start(SESSION, SNAPSHOT);
     session = { ...session, pid: 456 };

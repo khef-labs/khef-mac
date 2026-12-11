@@ -612,7 +612,7 @@ describe('Memory Integration Tests', () => {
           handle: 'redis-context',
           title: 'Redis availability',
           content: 'Redis is available in the infrastructure for caching.',
-          type: 'context',
+          type: 'context', parent_type: 'knowledge',
           tags: ['cache', 'redis']
         }
       });

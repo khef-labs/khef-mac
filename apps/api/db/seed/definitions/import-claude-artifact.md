@@ -1,12 +1,18 @@
 ---
 key: import-claude-artifact
 name: Import Claude Artifact
-description: Classify a Claude Artifact's HTML and import it as a khef memory — canvas/widget for interactive content, markdown reference for documents.
+description: Import a Claude Artifact as a canvas/widget preserving its HTML/CSS by default. Optional auto classifies the content; markdown converts it to a reference.
 is_system: true
 inputs:
   - type: artifact_html
     required: true
     description: Raw HTML of the Claude Artifact to import
+  - type: mode
+    required: false
+    description: "html (default): preserve original HTML/CSS as canvas/widget; auto: classify content; markdown: convert to a reference"
+  - type: source_type
+    required: false
+    description: "claude-artifact (default) or claude-doc for connector HTML exports; enables Khef document styling without changing stored HTML"
 steps:
   - key: import
     name: Classify and Import

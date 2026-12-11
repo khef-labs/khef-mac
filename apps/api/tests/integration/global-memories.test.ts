@@ -45,7 +45,7 @@ describe('Global Memories Search', () => {
         const created = await app.inject({
           method: 'POST',
           url: `/api/projects/${projectId}/memories`,
-          payload: { handle, title: handle, content: 'slide deck', type: 'context' }
+          payload: { handle, title: handle, content: 'slide deck', type: 'context', parent_type: 'knowledge' }
         });
         expect(created.statusCode).toBe(201);
         if (slideOrder !== null) {
@@ -155,7 +155,7 @@ describe('Global Memories Search', () => {
           handle: 'first-pattern',
           title: 'First Pattern',
           content: 'Reusable pattern content',
-          type: 'pattern'
+          type: 'pattern', parent_type: 'knowledge'
         }
       });
 
@@ -166,7 +166,7 @@ describe('Global Memories Search', () => {
           handle: 'second-pattern',
           title: 'Second Pattern',
           content: 'Reusable pattern content',
-          type: 'pattern'
+          type: 'pattern', parent_type: 'knowledge'
         }
       });
 
@@ -209,7 +209,7 @@ describe('Global Memories Search', () => {
           handle: 'a-pattern',
           title: 'A Pattern',
           content: 'Pattern content',
-          type: 'pattern'
+          type: 'pattern', parent_type: 'knowledge'
         }
       });
 
@@ -293,7 +293,7 @@ describe('Global Memories Search', () => {
           handle: 'test-memory',
           title: 'Test Memory',
           content: 'Some content here',
-          type: 'context'
+          type: 'context', parent_type: 'knowledge'
         }
       });
 
@@ -339,7 +339,7 @@ describe('Global Memories Search', () => {
             handle: `memory-${i}`,
             title: `Memory ${i}`,
             content: `Content for memory ${i}`,
-            type: 'context'
+            type: 'context', parent_type: 'knowledge'
           }
         });
       }
@@ -474,7 +474,7 @@ describe('Global Memories Search', () => {
           handle: 'simple-note',
           title: 'Simple Note',
           content: 'Just a simple note without search.',
-          type: 'context'
+          type: 'context', parent_type: 'knowledge'
         }
       });
 
@@ -505,7 +505,7 @@ describe('Global Memories Search', () => {
           handle: 'full-memory',
           title: 'Full Memory',
           content: 'This should return full content in the response.',
-          type: 'pattern'
+          type: 'pattern', parent_type: 'knowledge'
         }
       });
 
@@ -540,7 +540,7 @@ describe('Global Memories Search', () => {
           handle: 'markdown-memory',
           title: 'Markdown Memory',
           content: '# Header\n\nThis is **bold** and _italic_ text.\n\n```js\nconst code = true;\n```\n\n[Link](https://example.com)',
-          type: 'context'
+          type: 'context', parent_type: 'knowledge'
         }
       });
 

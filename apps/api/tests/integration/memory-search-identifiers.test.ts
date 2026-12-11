@@ -71,7 +71,7 @@ describe('Memory search — identifier retrieval', () => {
 
     const add = async (pid: string, handle: string, title: string, content: string, type = 'context') => {
       const res = await app.inject({
-        method: 'POST', url: `/api/projects/${pid}/memories`, payload: { handle, title, content, type },
+        method: 'POST', url: `/api/projects/${pid}/memories`, payload: { handle, title, content, type, ...(['context', 'pattern', 'commands'].includes(type) ? { parent_type: 'knowledge' } : {}) },
       });
       return JSON.parse(res.payload).memory.id as string;
     };
@@ -214,7 +214,7 @@ describe('Memory search — identifier retrieval', () => {
     // must still be reachable by its exact name.
     await app.inject({
       method: 'POST', url: `/api/projects/${projectId}/memories`,
-      payload: { handle: 'zt', title: 'Two letter handle', content: 'Body.', type: 'context' },
+      payload: { handle: 'zt', title: 'Two letter handle', content: 'Body.', type: 'context', parent_type: 'knowledge' },
     });
     await bothRoutes('zt', (hs) => expect(hs[0]).toBe('zt'));
   });

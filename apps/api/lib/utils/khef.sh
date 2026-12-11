@@ -494,7 +494,7 @@ ARGUMENTS
   memory-id    Memory UUID
 
 EXAMPLES
-  kf-memory khef 019b6790-3574-70e3-918f-e40a5734f0d1 | jq .
+  kf-memory khef 00000000-0000-7000-8000-a666694fb7ca | jq .
 EOF
 }
 
@@ -795,7 +795,7 @@ ARGUMENTS
   memory-id    Memory UUID
 
 EXAMPLES
-  kf-memory-delete khef 019b6790-3574-70e3-918f-e40a5734f0d1
+  kf-memory-delete khef 00000000-0000-7000-8000-a666694fb7ca
 EOF
 }
 

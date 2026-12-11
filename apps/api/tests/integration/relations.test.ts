@@ -59,7 +59,7 @@ describe('Memory Relations Integration Tests', () => {
           handle: 'auth-flow',
           title: 'auth-flow',
           content: 'User authentication flow',
-          type: 'context'
+          type: 'context', parent_type: 'knowledge'
         }
       });
 
@@ -70,7 +70,7 @@ describe('Memory Relations Integration Tests', () => {
           handle: 'session-mgmt',
           title: 'session-mgmt',
           content: 'Session management details',
-          type: 'context'
+          type: 'context', parent_type: 'knowledge'
         }
       });
 

@@ -345,7 +345,7 @@ test.describe('Memory in-content search (Cmd+F find)', () => {
 // =============================================================================
 // Failure-mode suite — drives the seeded `find-in-memory-fixture` memory in the
 // khef project. Each test targets one specific failure mode of
-// `scrollToSearchResult` (see ticket 019e5a94-e0fe-7268-b47b-b46c0ca57122).
+// `scrollToSearchResult` (see ticket 00000000-0000-7000-8000-c6572427701c).
 //
 // These are intentionally RED until the offset-first fix lands. They:
 //   1. Confirm no silent no-ops (clicking a result MUST move the page or move
@@ -397,7 +397,7 @@ test.describe('Memory in-content search — failure modes (fixture)', () => {
     if (!fixture?.id) {
       throw new Error(
         `Fixture memory '${FIXTURE_HANDLE}' not found in project '${FIXTURE_PROJECT}'. ` +
-          `Create it before running these tests (see ticket 019e5a94).`
+          `Create the named fixture before running these tests.`
       )
     }
     fixtureMemoryId = fixture.id

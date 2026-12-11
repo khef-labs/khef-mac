@@ -149,7 +149,7 @@ export function useMemorySnapshots({
       const result = await deleteMemorySnapshot(memory.id, viewingSnapshot)
 
       if (result.new_current_snapshot !== undefined) {
-        const updated = await getMemory(memory.id, undefined, { comments: true })
+        const updated = await getMemory(memory.id, undefined, { comments: false })
         setMemory(updated)
         setEditContent(updated.content)
       }
@@ -174,7 +174,7 @@ export function useMemorySnapshots({
       await restoreMemorySnapshot(memory.id, viewingSnapshot, options?.skipSnapshot ? { skip_snapshot: true } : undefined)
 
       const [updatedMemory, newSnapshots] = await Promise.all([
-        getMemory(memory.id, undefined, { comments: true }),
+        getMemory(memory.id, undefined, { comments: false }),
         refreshSnapshots(),
       ])
       setMemory(updatedMemory)

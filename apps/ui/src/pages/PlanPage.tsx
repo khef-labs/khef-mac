@@ -1,3 +1,4 @@
+import { CommentPagination, ReplyPagination } from '../components/comments/CommentPagination'
 import { useState, useEffect, useRef } from 'preact/hooks'
 import { Link, useLocation } from 'wouter-preact'
 import { FileText, Copy, Check, Download, Trash2, Pencil, User, Bot, MessageCircle, ChevronRight as ChevronRightIcon, ChevronDown, MessageSquareText, FileDown, Send, RotateCcw } from 'lucide-preact'
@@ -366,7 +367,7 @@ export function PlanPage({ handle, filename, projectId }: Props) {
 
     setIsSubmittingInline(true)
     try {
-      await createPlanComment(plan.id, {
+      const created = await createPlanComment(plan.id, {
         content,
         anchor_text: commentsHook.pendingAnchor?.anchor_text,
         anchor_prefix: commentsHook.pendingAnchor?.anchor_prefix,
@@ -376,7 +377,7 @@ export function PlanPage({ handle, filename, projectId }: Props) {
       setInlineCommentPos(null)
       inlineCommentOpenRef.current = false
       commentsHook.clearAnchor()
-      commentsHook.fetchComments()
+      commentsHook.fetchComments(created.id)
     } catch (err) {
       console.error('Failed to create comment', err)
     } finally {
@@ -692,8 +693,8 @@ export function PlanPage({ handle, filename, projectId }: Props) {
         <div class={styles.commentsHeader}>
           <h2 class={styles.commentsTitle}>
             Comments
-            {commentsHook.openThreads.length > 0 && (
-              <span class={styles.commentCount}>{commentsHook.openThreads.length}</span>
+            {commentsHook.openThreadCount > 0 && (
+              <span class={styles.commentCount}>{commentsHook.openThreadCount}</span>
             )}
           </h2>
         </div>
@@ -702,7 +703,7 @@ export function PlanPage({ handle, filename, projectId }: Props) {
         {commentsHook.openThreads.length > 0 ? (
           <div class={styles.commentsList}>
             {commentsHook.openThreads.map((thread) => (
-              <div key={thread.id} class={styles.commentThread}>
+              <div key={thread.id} class={styles.commentThread} data-comment-id={thread.id}>
                 <div class={styles.commentItem}>
                   {commentsHook.editingCommentId === thread.id ? (
                     <div class={styles.commentEditArea}>
@@ -742,7 +743,8 @@ export function PlanPage({ handle, filename, projectId }: Props) {
                         {thread.anchor_text && (
                           <button
                             class={styles.commentAnchorBadge}
-                            onClick={() => commentsHook.scrollToAnchor(thread)}
+                            disabled={thread.anchor_valid === false}
+                          onClick={() => commentsHook.scrollToAnchor(thread)}
                             title="Click to scroll to anchored text"
                           >
                             &ldquo;{thread.anchor_text.length > 40
@@ -828,8 +830,9 @@ export function PlanPage({ handle, filename, projectId }: Props) {
                 {/* Expanded replies */}
                 {commentsHook.isThreadExpanded(thread.id) && thread.replies.length > 0 && (
                   <div class={styles.repliesContainer}>
+                      <ReplyPagination comments={commentsHook} parentId={thread.id} />
                     {thread.replies.map((reply) => (
-                      <div key={reply.id} class={styles.replyItem}>
+                      <div key={reply.id} class={styles.replyItem} data-comment-id={reply.id}>
                         <span class={styles.replyArrow}>↳</span>
                         <div class={styles.commentBody}>
                           <span class={clsx(styles.commentAuthor, reply.author !== 'user' && styles.commentAuthorBot)}>
@@ -887,6 +890,7 @@ export function PlanPage({ handle, filename, projectId }: Props) {
                 {/* Reply input (shown when replying to this thread) */}
                 {commentsHook.replyingToId === thread.id && (
                   <div class={styles.repliesContainer}>
+                      <ReplyPagination comments={commentsHook} parentId={thread.id} />
                     <div class={styles.replyInputArea}>
                       <div class={styles.replyInputRow}>
                         <textarea
@@ -926,7 +930,7 @@ export function PlanPage({ handle, filename, projectId }: Props) {
         )}
 
         {/* Resolved threads (collapsible) */}
-        {commentsHook.resolvedThreads.length > 0 && (
+        {commentsHook.resolvedThreadCount > 0 && (
           <div class={styles.resolvedSection}>
             <div class={styles.resolvedHeader}>
               <button
@@ -940,22 +944,22 @@ export function PlanPage({ handle, filename, projectId }: Props) {
                     transition: 'transform 0.15s',
                   }}
                 />
-                {commentsHook.resolvedThreads.length} resolved{' '}
+                {commentsHook.resolvedThreadCount} resolved{' '}
                 {commentsHook.resolvedThreads.length !== 1 ? 'threads' : 'thread'}
               </button>
               <button
                 class={styles.deleteResolvedButton}
                 onClick={() => commentsHook.deleteResolved()}
-                title="Delete all resolved comments"
+                title="Delete every resolved comment and all replies attached to it, including unloaded replies"
               >
                 <Trash2 size={12} />
-                Delete resolved
+                Delete all resolved comments and their replies
               </button>
             </div>
             {commentsHook.showResolved && (
               <div class={styles.commentsList}>
                 {commentsHook.resolvedThreads.map((thread) => (
-                  <div key={thread.id} class={styles.commentThread}>
+                  <div key={thread.id} class={styles.commentThread} data-comment-id={thread.id}>
                     <div class={clsx(styles.commentItem, styles.commentItemResolved)}>
                       <div class={styles.commentBody}>
                         <span class={clsx(styles.commentAuthor, thread.author !== 'user' && styles.commentAuthorBot)}>
@@ -965,7 +969,8 @@ export function PlanPage({ handle, filename, projectId }: Props) {
                         {thread.anchor_text && (
                           <button
                             class={styles.commentAnchorBadge}
-                            onClick={() => commentsHook.scrollToAnchor(thread)}
+                            disabled={thread.anchor_valid === false}
+                          onClick={() => commentsHook.scrollToAnchor(thread)}
                             title="Click to scroll to anchored text"
                           >
                             &ldquo;{thread.anchor_text.length > 40
@@ -1023,8 +1028,9 @@ export function PlanPage({ handle, filename, projectId }: Props) {
                     </div>
                     {commentsHook.isThreadExpanded(thread.id) && thread.replies.length > 0 && (
                       <div class={styles.repliesContainer}>
+                      <ReplyPagination comments={commentsHook} parentId={thread.id} />
                         {thread.replies.map((reply) => (
-                          <div key={reply.id} class={clsx(styles.replyItem, styles.commentItemResolved)}>
+                          <div key={reply.id} class={clsx(styles.replyItem, styles.commentItemResolved)} data-comment-id={reply.id}>
                             <span class={styles.replyArrow}>↳</span>
                             <div class={styles.commentBody}>
                               <span class={clsx(styles.commentAuthor, reply.author !== 'user' && styles.commentAuthorBot)}>
@@ -1067,7 +1073,7 @@ export function PlanPage({ handle, filename, projectId }: Props) {
             {commentsHook.showOrphaned && (
               <div class={styles.commentsList}>
                 {commentsHook.orphanedThreads.map((thread) => (
-                  <div key={thread.id} class={styles.commentThread}>
+                  <div key={thread.id} class={styles.commentThread} data-comment-id={thread.id}>
                     <div class={clsx(styles.commentItem, styles.commentItemOrphaned)}>
                       <div class={styles.commentBody}>
                         <span class={clsx(styles.commentAuthor, thread.author !== 'user' && styles.commentAuthorBot)}>
@@ -1131,8 +1137,9 @@ export function PlanPage({ handle, filename, projectId }: Props) {
                     </div>
                     {commentsHook.isThreadExpanded(thread.id) && thread.replies.length > 0 && (
                       <div class={styles.repliesContainer}>
+                      <ReplyPagination comments={commentsHook} parentId={thread.id} />
                         {thread.replies.map((reply) => (
-                          <div key={reply.id} class={clsx(styles.replyItem, styles.commentItemOrphaned)}>
+                          <div key={reply.id} class={clsx(styles.replyItem, styles.commentItemOrphaned)} data-comment-id={reply.id}>
                             <span class={styles.replyArrow}>↳</span>
                             <div class={styles.commentBody}>
                               <span class={clsx(styles.commentAuthor, reply.author !== 'user' && styles.commentAuthorBot)}>
@@ -1156,7 +1163,8 @@ export function PlanPage({ handle, filename, projectId }: Props) {
         )}
 
         {/* Comment input area (general, non-anchored) */}
-        <div class={styles.commentInputArea}>
+        <CommentPagination comments={commentsHook} />
+      <div class={styles.commentInputArea}>
           <div class={styles.commentInputRow}>
             <textarea
               data-comment-input

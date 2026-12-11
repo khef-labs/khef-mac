@@ -7,7 +7,7 @@
 .header { margin-bottom: 16px; }
 
 .subtitle {
-  color: var(--text-muted);
+  color: var(--muted);
   font-size: 13px;
   margin-top: 4px;
 }
@@ -25,7 +25,7 @@
   gap: 6px;
   padding: 8px 14px;
   background: var(--accent);
-  color: #fff;
+  color: var(--accent-fg);
   border: none;
   border-radius: 6px;
   font-size: 13px;
@@ -40,7 +40,7 @@
   flex-direction: column;
   gap: 8px;
   padding: 16px;
-  background: var(--bg-surface);
+  background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 8px;
   margin-bottom: 16px;
@@ -51,12 +51,56 @@
   background: var(--bg);
   border: 1px solid var(--border);
   border-radius: 6px;
-  color: var(--text-primary);
+  color: var(--fg);
   font-size: 13px;
   outline: none;
 
   &:focus { border-color: var(--accent); }
 }
+
+.createDescription {
+  min-height: 72px;
+  resize: vertical;
+  font-family: inherit;
+  line-height: 1.5;
+}
+
+.projectChoices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px 14px;
+  max-height: 175px;
+  overflow-y: auto;
+  padding: 8px 12px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--fg);
+  font-size: 12px;
+}
+
+.projectChoices legend { padding: 0 4px; color: var(--muted); }
+
+.projectFilter {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 7px 10px;
+  margin-bottom: 3px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--fg);
+  font: inherit;
+  font-size: 13px;
+  outline: none;
+}
+
+.projectFilter:focus { border-color: var(--accent); }
+
+.projectChoice { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+
+.projectChoice input { accent-color: var(--accent); }
+
+.noProjects { color: var(--muted); }
 
 .createActions {
   display: flex;
@@ -69,7 +113,7 @@
   background: transparent;
   border: 1px solid var(--border);
   border-radius: 6px;
-  color: var(--text-secondary);
+  color: var(--fg);
   font-size: 13px;
   cursor: pointer;
 }
@@ -79,7 +123,7 @@
   background: var(--accent);
   border: none;
   border-radius: 6px;
-  color: #fff;
+  color: var(--accent-fg);
   font-size: 13px;
   cursor: pointer;
 
@@ -89,7 +133,7 @@
 .loading, .empty {
   text-align: center;
   padding: 48px 0;
-  color: var(--text-muted);
+  color: var(--muted);
 }
 
 .emptyIcon { opacity: 0.3; margin-bottom: 12px; }
@@ -107,6 +151,7 @@
   align-items: center;
   gap: 10px;
   margin-bottom: 6px;
+  flex-wrap: wrap;
 }
 
 .teamName {
@@ -115,7 +160,7 @@
 }
 
 .projectBadge {
-  background: var(--bg-badge, #1e293b);
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
   color: var(--accent);
   padding: 2px 8px;
   border-radius: 4px;
@@ -125,9 +170,12 @@
 
 .teamDescription {
   font-size: 13px;
-  color: var(--text-secondary);
+  color: var(--fg);
   margin-bottom: 8px;
   line-height: 1.4;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
 }
 
 .teamMeta {
@@ -135,7 +183,7 @@
   align-items: center;
   gap: 12px;
   font-size: 12px;
-  color: var(--text-muted);
+  color: var(--muted);
 }
 
 .teamMeta span {
@@ -144,8 +192,8 @@
   gap: 4px;
 }
 
-.memberCount { color: var(--text-secondary); }
+.memberCount { color: var(--fg); }
 
-.activeCount { color: #22c55e; }
+.activeCount { color: color-mix(in srgb, var(--success) 40%, var(--fg)); }
 
-.timestamp { color: var(--text-muted); }
+.timestamp { color: var(--muted); }

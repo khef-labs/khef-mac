@@ -7,7 +7,7 @@ export class KhefClient {
       ...(options?.headers as Record<string, string>),
     };
     // Only set Content-Type when there's a body to avoid Fastify empty JSON body errors
-    if (options?.body) {
+    if (options?.body && !(options.body instanceof FormData)) {
       headers["Content-Type"] = "application/json";
     }
     let response: Response;
@@ -33,6 +33,14 @@ export class KhefClient {
     }
 
     return response.json();
+  }
+
+  async uploadFile(projectId: string, file: Blob, filename: string) {
+    const id = await this.resolveProjectId(projectId);
+    const body = new FormData();
+    body.append('file', file, filename);
+    const uploaded = await this.request(`/api/projects/${encodeURIComponent(id)}/files`, { method: 'POST', body });
+    return { ...uploaded, relative_url: uploaded.url, url: new URL(uploaded.url, this.baseUrl).href };
   }
 
   async getProjects(name?: string, handle?: string, favorite?: boolean) {
@@ -277,6 +285,11 @@ export class KhefClient {
     repo?: string;
     limit?: number;
     excludeSessionId?: string;
+    backends?: string;
+    offset?: number;
+    teamId?: string;
+    projectIds?: string[];
+    mode?: string;
   }) {
     const params = new URLSearchParams();
     params.set("q", options.q);
@@ -284,8 +297,17 @@ export class KhefClient {
     if (options.repo) params.set("repo", options.repo);
     if (options.limit) params.set("limit", String(options.limit));
     if (options.excludeSessionId) params.set("exclude_session_id", options.excludeSessionId);
+    if (options.backends) params.set('backends', options.backends);
+    if (options.teamId) params.set('team_id', options.teamId);
+    if (options.projectIds) params.set('project_ids', options.projectIds.join(','));
+    if (options.mode) params.set('mode', options.mode);
+    if (options.offset != null) params.set('offset', String(options.offset));
 
-    return this.request(`/api/search?${params}`);
+    const result = await this.request(`/api/search?${params}`);
+    if (options.teamId && result.meta?.team_id !== options.teamId) {
+      throw new Error('The running API did not confirm Team Space scope. Restart the API and retry.');
+    }
+    return result;
   }
 
   async getMemory(projectId: string, memoryId: string) {
@@ -556,44 +578,66 @@ export class KhefClient {
 
   // --- Collections ---
 
+  private async collectionHomeBase(home: string) {
+    if (home.startsWith('team:')) return `/api/session-teams/${home.slice(5)}/collections`;
+    return `/api/projects/${await this.resolveProjectId(home)}/collections`;
+  }
+
+  async resolveCollectionHome(collectionId: string): Promise<string> {
+    const data = await this.request(`/api/collections/${collectionId}`);
+    return data.collection.team_id ? `team:${data.collection.team_id}` : data.collection.project_id;
+  }
+
+  async getTeamSpace(teamId: string, limit = 100, offset = 0) {
+    return this.request(`/api/session-teams/${teamId}/space?${new URLSearchParams({ limit: String(limit), offset: String(offset) })}`);
+  }
+  async linkTeamCollection(teamId: string, collectionId: string) {
+    return this.request(`/api/session-teams/${teamId}/space/links`, { method: 'POST', body: JSON.stringify({ collection_id: collectionId }) });
+  }
+  async unlinkTeamCollection(teamId: string, collectionId: string) {
+    const response = await fetch(`${this.baseUrl}/api/session-teams/${teamId}/space/links/${collectionId}`, { method: 'DELETE' });
+    if (!response.ok) throw new Error(`API request failed: ${response.status} ${await response.text()}`);
+    return { unlinked: true };
+  }
+
   async getCollections(projectId: string, limit?: number, offset?: number, parent_id?: string) {
     const params = new URLSearchParams();
     if (limit) params.set('limit', String(limit));
     if (offset) params.set('offset', String(offset));
     if (parent_id) params.set('parent_id', parent_id);
     const qs = params.toString();
-    const resolvedId = await this.resolveProjectId(projectId);
-    return this.request(`/api/projects/${resolvedId}/collections${qs ? `?${qs}` : ''}`);
+    const homeBase = await this.collectionHomeBase(projectId);
+    return this.request(`${homeBase}${qs ? `?${qs}` : ''}`);
   }
 
   async createCollection(projectId: string, handle: string, name: string, description?: string, parent_id?: string, view_mode?: string) {
-    const resolvedId = await this.resolveProjectId(projectId);
+    const homeBase = await this.collectionHomeBase(projectId);
     const body: Record<string, unknown> = { handle, name };
     if (description) body.description = description;
     if (parent_id) body.parent_id = parent_id;
     if (view_mode) body.view_mode = view_mode;
-    return this.request(`/api/projects/${resolvedId}/collections`, {
+    return this.request(`${homeBase}`, {
       method: 'POST',
       body: JSON.stringify(body),
     });
   }
 
   async getCollection(projectId: string, collectionId: string) {
-    const resolvedId = await this.resolveProjectId(projectId);
-    return this.request(`/api/projects/${resolvedId}/collections/${collectionId}`);
+    const homeBase = await this.collectionHomeBase(projectId);
+    return this.request(`${homeBase}/${collectionId}`);
   }
 
   async updateCollection(projectId: string, collectionId: string, data: Record<string, unknown>) {
-    const resolvedId = await this.resolveProjectId(projectId);
-    return this.request(`/api/projects/${resolvedId}/collections/${collectionId}`, {
+    const homeBase = await this.collectionHomeBase(projectId);
+    return this.request(`${homeBase}/${collectionId}`, {
       method: 'PATCH',
       body: JSON.stringify(data),
     });
   }
 
   async deleteCollection(projectId: string, collectionId: string) {
-    const resolvedId = await this.resolveProjectId(projectId);
-    const url = `${this.baseUrl}/api/projects/${resolvedId}/collections/${collectionId}`;
+    const homeBase = await this.collectionHomeBase(projectId);
+    const url = `${this.baseUrl}${homeBase}/${collectionId}`;
     const response = await fetch(url, { method: 'DELETE' });
     if (!response.ok) {
       const error = await response.text();
@@ -603,24 +647,24 @@ export class KhefClient {
   }
 
   async addToCollection(projectId: string, collectionId: string, memoryId: string, position?: number) {
-    const resolvedId = await this.resolveProjectId(projectId);
-    return this.request(`/api/projects/${resolvedId}/collections/${collectionId}/memories`, {
+    const homeBase = await this.collectionHomeBase(projectId);
+    return this.request(`${homeBase}/${collectionId}/memories`, {
       method: 'POST',
       body: JSON.stringify({ memory_id: memoryId, position }),
     });
   }
 
   async reorderCollection(projectId: string, collectionId: string, items: { memory_id: string; position: number }[]) {
-    const resolvedId = await this.resolveProjectId(projectId);
-    return this.request(`/api/projects/${resolvedId}/collections/${collectionId}/memories/reorder`, {
+    const homeBase = await this.collectionHomeBase(projectId);
+    return this.request(`${homeBase}/${collectionId}/memories/reorder`, {
       method: 'PUT',
       body: JSON.stringify({ items }),
     });
   }
 
   async removeFromCollection(projectId: string, collectionId: string, memoryId: string) {
-    const resolvedId = await this.resolveProjectId(projectId);
-    const url = `${this.baseUrl}/api/projects/${resolvedId}/collections/${collectionId}/memories/${memoryId}`;
+    const homeBase = await this.collectionHomeBase(projectId);
+    const url = `${this.baseUrl}${homeBase}/${collectionId}/memories/${memoryId}`;
     const response = await fetch(url, { method: 'DELETE' });
     if (!response.ok) {
       const error = await response.text();
@@ -946,7 +990,7 @@ export class KhefClient {
     return { success: true, agent_name: agentName };
   }
 
-  async exportMemory(memoryId: string, format: 'markdown' | 'docx' | 'slack' | 'csv' | 'xlsx' | 'html'): Promise<string> {
+  async exportMemory(memoryId: string, format: 'markdown' | 'docx' | 'slack' | 'csv' | 'xlsx' | 'html' | 'pdf'): Promise<string> {
     const url = `${this.baseUrl}/api/memories/${memoryId}/export?format=${format}`;
     const response = await fetch(url);
 
@@ -956,7 +1000,7 @@ export class KhefClient {
     }
 
     // For binary formats, return base64-encoded
-    if (format === 'docx' || format === 'xlsx') {
+    if (format === 'docx' || format === 'xlsx' || format === 'pdf') {
       const buffer = await response.arrayBuffer();
       return Buffer.from(buffer).toString('base64');
     }
@@ -2369,14 +2413,14 @@ export class KhefClient {
     return this.request(`/api/session-teams/${teamId}`);
   }
 
-  async createSessionTeam(data: { name: string; description?: string; project?: string }) {
+  async createSessionTeam(data: { name: string; description?: string; project?: string; projects?: string[] }) {
     return this.request('/api/session-teams', {
       method: 'POST',
       body: JSON.stringify(data),
     });
   }
 
-  async updateSessionTeam(teamId: string, data: { name?: string; description?: string }) {
+  async updateSessionTeam(teamId: string, data: { name?: string; description?: string; projects?: string[]; lead_session_id?: string | null }) {
     return this.request(`/api/session-teams/${teamId}`, {
       method: 'PATCH',
       body: JSON.stringify(data),

@@ -156,13 +156,13 @@ export const tools: Tool[] = [
   {
     name: "add_to_collection",
     description:
-      "Add a memory to a collection. The memory must belong to the same project. If no position is specified, it is appended at the end.",
+      "Add a memory to a collection, including a memory from another project. If no position is specified, it is appended at the end.",
     inputSchema: {
       type: "object",
       properties: {
         project_id: {
           type: "string",
-          description: "Project handle (e.g., 'khef'), name, or UUID",
+          description: "Collection's project handle (e.g., 'khef'), name, or UUID",
         },
         collection_id: {
           type: "string",
@@ -242,13 +242,30 @@ export const tools: Tool[] = [
   },
 ];
 
+for (const tool of tools) {
+  tool.inputSchema.properties = { ...tool.inputSchema.properties,
+    team_id: { type: 'string', description: 'Owning team UUID. Choose a team home or project home, never both.' } };
+  tool.inputSchema.required = (tool.inputSchema.required ?? []).filter(key => key !== 'project_id');
+  if (tool.name === 'create_collection' || tool.name === 'list_collections') {
+    tool.inputSchema.oneOf = [{ required: ['project_id'] }, { required: ['team_id'] }];
+  } else tool.inputSchema.not = { required: ['project_id', 'team_id'] };
+  tool.description += ' Choose project_id or team_id as home. For collection UUID operations, omit both to resolve its home automatically.';
+}
+async function collectionHome(args: Record<string, unknown>, client: KhefClient): Promise<string> {
+  if (args.project_id && args.team_id) throw new Error('Choose exactly one collection home');
+  if (args.team_id) return `team:${args.team_id}`;
+  if (args.project_id) return args.project_id as string;
+  if (args.collection_id) return client.resolveCollectionHome(args.collection_id as string);
+  throw new Error('Choose project_id or team_id');
+}
+
 export async function handleTool(
   name: string, args: Record<string, unknown>, client: KhefClient, _dbClient: DbClient
 ): Promise<ToolResult | null> {
   switch (name) {
     case "list_collections": {
       const result = await client.getCollections(
-        args.project_id as string,
+        await collectionHome(args, client),
         args.limit as number | undefined,
         args.offset as number | undefined,
         args.parent_id as string | undefined,
@@ -260,7 +277,7 @@ export async function handleTool(
 
     case "create_collection": {
       const result = await client.createCollection(
-        args.project_id as string,
+        await collectionHome(args, client),
         args.handle as string,
         args.name as string,
         args.description as string | undefined,
@@ -274,7 +291,7 @@ export async function handleTool(
 
     case "get_collection": {
       const result = await client.getCollection(
-        args.project_id as string,
+        await collectionHome(args, client),
         args.collection_id as string,
       );
       return {
@@ -290,7 +307,7 @@ export async function handleTool(
       if (args.parent_id !== undefined) data.parent_id = args.parent_id;
       if (args.board_config !== undefined) data.board_config = args.board_config;
       const result = await client.updateCollection(
-        args.project_id as string,
+        await collectionHome(args, client),
         args.collection_id as string,
         data,
       );
@@ -301,7 +318,7 @@ export async function handleTool(
 
     case "delete_collection": {
       const result = await client.deleteCollection(
-        args.project_id as string,
+        await collectionHome(args, client),
         args.collection_id as string,
       );
       return {
@@ -311,7 +328,7 @@ export async function handleTool(
 
     case "add_to_collection": {
       const result = await client.addToCollection(
-        args.project_id as string,
+        await collectionHome(args, client),
         args.collection_id as string,
         args.memory_id as string,
         args.position as number | undefined,
@@ -323,7 +340,7 @@ export async function handleTool(
 
     case "remove_from_collection": {
       const result = await client.removeFromCollection(
-        args.project_id as string,
+        await collectionHome(args, client),
         args.collection_id as string,
         args.memory_id as string,
       );
@@ -334,7 +351,7 @@ export async function handleTool(
 
     case "reorder_collection": {
       const result = await client.reorderCollection(
-        args.project_id as string,
+        await collectionHome(args, client),
         args.collection_id as string,
         args.items as { memory_id: string; position: number }[],
       );

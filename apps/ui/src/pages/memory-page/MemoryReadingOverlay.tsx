@@ -1,9 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { BookOpen, ChevronDown, ListTree, Minus, Plus, X } from 'lucide-preact'
 import clsx from 'clsx'
+import { SpeechControls } from '../../components/shared/SpeechControls'
+import { useTtsHighlight } from '../../hooks/useTtsHighlight'
+import type { UseSpeechSynthesisReturn } from '../../hooks/useSpeechSynthesis'
 import { buildToc } from './lib'
 import pageStyles from '../MemoryPage.module.css'
 import styles from './MemoryReadingOverlay.module.css'
+import { extractSpeechText } from '../../lib/speech-text'
 
 interface Props {
   memoryId: string
@@ -11,6 +15,7 @@ interface Props {
   content: string
   html: string
   contentStyleClass: string
+  tts: UseSpeechSynthesisReturn
   onClose: () => void
 }
 
@@ -31,13 +36,19 @@ function readSettings(): ReadingSettings {
   }
 }
 
-export function MemoryReadingOverlay({ memoryId, title, content, html, contentStyleClass, onClose }: Props) {
+export function MemoryReadingOverlay({ memoryId, title, content, html, contentStyleClass, tts, onClose }: Props) {
   const [settings, setSettings] = useState<ReadingSettings>(readSettings)
   const [showOutline, setShowOutline] = useState(true)
   const [progress, setProgress] = useState(0)
   const [activeHeading, setActiveHeading] = useState('')
+  const focusRef = useRef(settings.focus)
+  const onCloseRef = useRef(onClose)
+  focusRef.current = settings.focus
+  onCloseRef.current = onClose
   const scrollRef = useRef<HTMLDivElement>(null)
   const articleRef = useRef<HTMLElement>(null)
+  const readingContentRef = useRef<HTMLDivElement>(null)
+  useTtsHighlight(readingContentRef, tts.isSpeaking, tts.currentChunkIndex, tts.chunks, tts.spokenCharIndex)
   const toc = useMemo(() => buildToc(content), [content])
   const showTitle = toc[0]?.depth !== 1 || toc[0].text.trim().toLocaleLowerCase() !== title.trim().toLocaleLowerCase()
   const positionKey = `khef-reading-position:${memoryId}`
@@ -54,15 +65,17 @@ export function MemoryReadingOverlay({ memoryId, title, content, html, contentSt
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return
       event.preventDefault()
-      if (settings.focus) setSettings(current => ({ ...current, focus: false }))
-      else onClose()
+      if (focusRef.current) {
+        focusRef.current = false
+        setSettings(current => ({ ...current, focus: false }))
+      } else onCloseRef.current()
     }
     window.addEventListener('keydown', onKeyDown)
     return () => {
       document.body.style.overflow = previous
       window.removeEventListener('keydown', onKeyDown)
     }
-  }, [onClose, settings.focus])
+  }, [])
 
   useEffect(() => {
     const container = scrollRef.current
@@ -107,6 +120,9 @@ export function MemoryReadingOverlay({ memoryId, title, content, html, contentSt
           <div class={styles.identity}><BookOpen size={18} /><span title={title}>{title}</span></div>
           <div class={styles.controls}>
             {toc.length > 0 && <button type="button" class={styles.control} onClick={() => setShowOutline(value => !value)} aria-label={showOutline ? 'Hide outline' : 'Show outline'} title="Toggle outline"><ListTree size={17} /></button>}
+            <div class={styles.audioControls} role="group" aria-label="Audio playback">
+              <SpeechControls tts={tts} onRead={() => tts.speak(readingContentRef.current ? extractSpeechText(readingContentRef.current, true) : '', 'text')} inline />
+            </div>
             <div class={styles.controlGroup} role="group" aria-label="Text size">
               <button type="button" onClick={() => setSettings(value => ({ ...value, fontSize: Math.max(16, value.fontSize - 2) }))} disabled={settings.fontSize <= 16} aria-label="Decrease text size"><Minus size={15} /></button>
               <span>{settings.fontSize}px</span>
@@ -134,7 +150,7 @@ export function MemoryReadingOverlay({ memoryId, title, content, html, contentSt
         <main class={styles.scroller} ref={scrollRef} onScroll={updatePosition} data-testid="reading-scroll">
           <article ref={articleRef} class={clsx(styles.article, styles[settings.width], pageStyles.contentMarkdown, contentStyleClass)} style={{ fontSize: `${settings.fontSize}px` }}>
             {showTitle && <h1 class={styles.title}>{title}</h1>}
-            <div dangerouslySetInnerHTML={{ __html: html }} />
+            <div ref={readingContentRef} dangerouslySetInnerHTML={{ __html: html }} />
           </article>
           <div class={styles.endMarker}>End of memory</div>
         </main>

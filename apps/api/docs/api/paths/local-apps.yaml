@@ -1,0 +1,86 @@
+List:
+  post:
+    summary: List machine-local apps and status
+    description: Requires a trusted browser origin and custom header, or a local agent bearer token. The API must bind to loopback.
+    responses:
+      '200':
+        description: Registered apps and observed state
+      '403':
+        description: Untrusted request
+Register:
+  post:
+    summary: Register or replace a local app definition
+    description: Uses the machine-local registry edit lock; update replaces the entire definition.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [app]
+            properties:
+              app:
+                type: object
+                required: [id, name, executable, cwd]
+                additionalProperties: true
+              update:
+                type: boolean
+    responses:
+      '200':
+        description: Definition saved
+      '400':
+        description: Invalid definition or lock unavailable
+Control:
+  post:
+    summary: Start, stop, restart, or request a full-log link
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema: { type: string }
+      - in: path
+        name: action
+        required: true
+        schema: { type: string, enum: [start, stop, restart, log-link] }
+    responses:
+      '200':
+        description: Updated app state or one-use log URL
+      '403':
+        description: Untrusted request
+      '409':
+        description: App operation failed
+Message:
+  post:
+    summary: Send a live message as a running local app
+    description: Requires the app's per-run bearer token and no browser Origin.
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema: { type: string }
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [to_session_id, content]
+            properties:
+              to_session_id: { type: string }
+              content: { type: string }
+    responses:
+      '201':
+        description: Message delivered or queued
+      '403':
+        description: Invalid app identity
+Tokens:
+  get:
+    summary: Get Khef's shared CSS design tokens
+    responses:
+      '200':
+        description: CSS stylesheet
+        content:
+          text/css:
+            schema: { type: string }
+      '503':
+        description: Stylesheet unavailable

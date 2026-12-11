@@ -5,6 +5,7 @@ import { query } from '../db/client';
 import { Memory, TagRef } from '../types';
 import { memoryToMarkdown, MemoryExportData } from '../services/memory-to-markdown';
 import { markdownToSlack } from '../services/markdown-to-slack';
+import { memoryToPdf } from '../services/memory-to-pdf';
 import { memoryToDocx } from '../services/markdown-to-docx';
 import { csvToXlsx, xlsxToCsv } from '../services/csv-to-xlsx';
 import {
@@ -26,7 +27,7 @@ function exportTimestamp(): string {
   const min = String(now.getMinutes()).padStart(2, '0');
   return `${mm}-${dd}-${yyyy}-${hh}-${min}`;
 }
-const VALID_FORMATS = ['markdown', 'docx', 'slack', 'csv', 'xlsx', 'html'] as const;
+const VALID_FORMATS = ['markdown', 'docx', 'slack', 'csv', 'xlsx', 'html', 'pdf'] as const;
 type ExportFormat = (typeof VALID_FORMATS)[number];
 
 /** Build MemoryExportData for a given memory ID. Returns null if not found. */
@@ -75,7 +76,7 @@ async function buildExportData(memoryId: string): Promise<MemoryExportData | nul
      JOIN metadata md ON mm.metadata_id = md.id
      WHERE mm.memory_id = $1
        AND md.entity_type = 'memory'
-       AND md.field IN ('export-image-theme', 'export-diagram-scale', 'export-png-render-scale', 'export-png-display-scale-percent')`,
+       AND md.field IN ('external-source-type', 'export-image-theme', 'export-diagram-scale', 'export-png-render-scale', 'export-png-display-scale-percent')`,
     [memoryId]
   );
   const metadataMap = new Map(metadataRows.map((r) => [r.field, r.value]));
@@ -86,6 +87,8 @@ async function buildExportData(memoryId: string): Promise<MemoryExportData | nul
     title: memory.title,
     content: memory.content,
     type: memory.type,
+    parent_type: memory.parent_type,
+    external_source_type: metadataMap.get('external-source-type'),
     status: memory.status || 'unknown',
     project_name: memory.project_name,
     project_handle: memory.project_handle,
@@ -152,6 +155,11 @@ const memoryExportRoutes: FastifyPluginAsync = async (fastify) => {
           .header('Content-Disposition', `attachment; filename="${base}.md"`)
           .send(md);
       }
+      case 'pdf':
+        return reply
+          .type('application/pdf')
+          .header('Content-Disposition', `attachment; filename="${base}.pdf"`)
+          .send(await memoryToPdf(exportData));
       case 'docx': {
         const buffer = await memoryToDocx(exportData);
         return reply
@@ -208,7 +216,7 @@ const memoryExportRoutes: FastifyPluginAsync = async (fastify) => {
       return reply.code(400).send({ error: 'memoryId must be a UUID' });
     }
 
-    const DRIVE_FORMATS = ['markdown', 'docx', 'csv', 'xlsx', 'html'] as const;
+    const DRIVE_FORMATS = ['markdown', 'docx', 'csv', 'xlsx', 'html', 'pdf'] as const;
     type DriveFormat = (typeof DRIVE_FORMATS)[number];
     const format: DriveFormat = DRIVE_FORMATS.includes(rawFormat as DriveFormat)
       ? (rawFormat as DriveFormat)
@@ -255,6 +263,9 @@ const memoryExportRoutes: FastifyPluginAsync = async (fastify) => {
     if (format === 'docx') {
       fileContent = await memoryToDocx(exportData);
       filename = `${baseName}.docx`;
+    } else if (format === 'pdf') {
+      fileContent = await memoryToPdf(exportData);
+      filename = `${baseName}.pdf`;
     } else if (format === 'csv') {
       fileContent = exportData.content;
       filename = `${baseName}.csv`;

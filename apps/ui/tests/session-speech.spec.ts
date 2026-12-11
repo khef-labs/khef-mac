@@ -1,8 +1,8 @@
 import { expect, test, type Page } from '@playwright/test'
 import { expectNoVisibleErrors } from './utils/test-helpers'
 
-const SESSION_ID = '78abc035-dcb1-420d-89cd-7617b469e1b6'
-const CHUNK_ID = '5158e674-1227-4e17-ab3a-0d3d81bf577d'
+const SESSION_ID = '00000000-0000-7000-8000-f5965e638a77'
+const CHUNK_ID = '00000000-0000-7000-8000-4c871bc9c789'
 const FIRST = 'First answer with **emphasis** and [a link](https://example.com).'
 const SECOND = 'Second answer for playback.'
 
@@ -66,7 +66,7 @@ async function setup(page: Page, supported = true) {
       session: {
         id: path.split('/').at(-1), nickname: 'speechfixture', message_count: 4,
         started_at: '2026-10-24T12:00:00.000Z', ended_at: '2026-10-24T12:01:00.000Z',
-        project: { id: '019bfb22-c7f9-7fa8-8383-9da68a0620aa', handle: 'khef', name: 'Khef', display_name: 'Khef' },
+        project: { id: '00000000-0000-7000-8000-d8e010a2a2c0', handle: 'khef', name: 'Khef', display_name: 'Khef' },
         assistant: { handle: 'codex-cli', name: 'Codex CLI' }, status: 'ended',
       },
       chunks: [{ id: CHUNK_ID, chunk_index: 0, message_count: 4,

@@ -153,9 +153,10 @@ describe('KhefClient.searchMemories — mode reaches the URL', () => {
 
     it(`serializes mode=${mode} on the project-scoped route`, async () => {
       const c = client();
-      await c.searchMemories('019bfb22-c7f9-7fa8-8383-9da68a0620aa', { q: 'widget', mode });
+      const projectId='00000000-0000-7000-8000-d8e010a2a2c0';
+      await c.searchMemories(projectId, { q: 'widget', mode });
 
-      expect(c.paths[0]).toMatch(/^\/api\/projects\/019bfb22-[0-9a-f-]+\/memories\?/);
+      expect(c.paths[0].split('?')[0]).toBe(`/api/projects/${projectId}/memories`);
       expect(c.paths[0]).toContain(`mode=${mode}`);
     });
   }
@@ -223,11 +224,11 @@ describe('formatSearchResults — search_meta and inexact counts', () => {
     const out = formatSearchResults(body({
       search_meta: {
         requested_mode: 'hybrid', executed_mode: 'keyword',
-        degraded: true, reason: 'semantic_timeout',
+        degraded: true, reason: 'semantic_timeout', failure_stage: 'embedding',
       },
     }), 'widget');
 
-    expect(out).toContain('Semantic retrieval unavailable (semantic_timeout)');
+    expect(out).toContain('Semantic retrieval unavailable (semantic_timeout; stage: embedding)');
   });
 
   it('announces an exact-identifier short circuit', async () => {

@@ -245,6 +245,20 @@ BEGIN
     E'const result = JSON.parse(khef.response.body);\nkhef.expect(khef.response.status === 200, "sync returned HTTP 200");\nkhef.expect(result.errors === 0, "sync completed without file errors");',
     6
   );
+
+  -- Full transcript refresh, including model/effort settings on unchanged files.
+  -- No assistant/date filter: bypass the regular 20-file batch limit for both providers.
+  INSERT INTO kapi.requests (
+    folder_id, name, method, path, query_params, test_script_content, order_index
+  ) VALUES (
+    v_folder_id,
+    'Backfill all sessions (full sync)',
+    'POST',
+    '/api/sessions/sync',
+    '[{"key":"force","value":"true","enabled":true}]'::jsonb,
+    E'const result = JSON.parse(khef.response.body);\nkhef.expect(khef.response.status === 200, "sync returned HTTP 200");\nkhef.expect(result.errors === 0, "sync completed without file errors");',
+    7
+  );
 END $seed$;
 
 -- ---------- Kdag ------------------------------------------------------------

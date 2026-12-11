@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo, useRef, useCallback } from 'preact/hooks'
-import { Link, useLocation } from 'wouter-preact'
+import { Link, useLocation, useSearch } from 'wouter-preact'
 import { Clock, FileText, User, Bot, X, ChevronLeft, ChevronRight, Sparkles, ChevronDown, ChevronUp, Loader, AlertTriangle, Pencil, Check, Copy, MessageSquareText, Code, Square, Play, Trash2, Archive, ExternalLink, Save } from 'lucide-preact'
 import { InfoPopover } from '../components/ui'
 import { getSession, getSessionContextBudget, getActiveSessions, terminateActiveSession, getSessionSummary, getSessionSummarySnapshot, createKdagJob, runKdagJob, retryKdagJob, getKdagJob, updateSessionSummary, exportSessionSummary, deleteSessionSummarySnapshot, deleteSessionSummary, patchSession, bulkDeleteSessions, sendLiveMessage, triggerSessionSync, syncSession, getSessionRaw, getSessionLiveMemory, planSessionSummary, createMemory, getProjects, getMemoryTypes, type SessionLiveMemory, type MemoryTypeListItem } from '../lib/api'
@@ -22,6 +22,7 @@ import { CompactSummaryButton } from '../components/session/CompactSummaryButton
 import type { ViewMode, SortOrder } from '../components/session'
 import { useKdagBackends } from '../hooks/useKdagBackends'
 import { CODEX_FAMILY_MODELS, ModelSelectOptions, modelDisplayName } from '../components/ui/ModelSelectOptions'
+import { SessionModelLabel } from '../components/session/SessionModelLabel'
 import { useLiveUpdates } from '../hooks/useLiveUpdates'
 import { useSpeechSynthesis } from '../hooks/useSpeechSynthesis'
 import { SpeechControls } from '../components/shared/SpeechControls'
@@ -53,17 +54,20 @@ const TOOL_RESULT_MARKER_RE = /^\[Tool Result: ([^\]]+)\] ?(.*)$/
 // Parse chunk content into segments by role. Recognizes User:/Assistant: prefixes,
 // [Thinking] blocks within assistant turns, and [Tool: <name>] markers (either on
 // their own line or immediately following Assistant:).
-function parseChunkContent(content: string, chunkId: string): ParsedSegment[] {
+function parseChunkContent(content: string, chunkId: string, includeTools: boolean): ParsedSegment[] {
   const segments: ParsedSegment[] = []
   const lines = content.split('\n')
   let currentRole: SegmentRole | null = null
   let currentContent: string[] = []
   let currentToolName: string | undefined
+  let sourceOrdinal = 0
+  const captureCurrent = () => includeTools || (currentRole !== 'tool_use' && currentRole !== 'tool_result')
 
   const flush = () => {
+    const ordinal = currentRole ? sourceOrdinal++ : sourceOrdinal
     if (currentRole && currentContent.length > 0) {
       const seg: ParsedSegment = {
-        key: `${chunkId}:${segments.length}`,
+        key: `${chunkId}:${ordinal}`,
         role: currentRole,
         content: currentContent.join('\n'),
         chunkId,
@@ -82,7 +86,7 @@ function parseChunkContent(content: string, chunkId: string): ParsedSegment[] {
       flush()
       currentRole = 'tool_use'
       currentToolName = toolMatch[1]
-      currentContent = [toolMatch[2]]
+      currentContent = includeTools ? [toolMatch[2]] : []
       continue
     }
     const toolResultMatch = line.match(TOOL_RESULT_MARKER_RE)
@@ -90,7 +94,7 @@ function parseChunkContent(content: string, chunkId: string): ParsedSegment[] {
       flush()
       currentRole = 'tool_result'
       currentToolName = toolResultMatch[1]
-      currentContent = [toolResultMatch[2]]
+      currentContent = includeTools ? [toolResultMatch[2]] : []
       continue
     }
     if (line.startsWith('User: ')) {
@@ -100,13 +104,13 @@ function parseChunkContent(content: string, chunkId: string): ParsedSegment[] {
       if (inlineToolResult) {
         currentRole = 'tool_result'
         currentToolName = inlineToolResult[1]
-        currentContent = [inlineToolResult[2]]
+        currentContent = includeTools ? [inlineToolResult[2]] : []
       } else {
         const inlineTool = text.match(TOOL_MARKER_RE)
         if (inlineTool) {
           currentRole = 'tool_use'
           currentToolName = inlineTool[1]
-          currentContent = [inlineTool[2]]
+          currentContent = includeTools ? [inlineTool[2]] : []
         } else {
           currentRole = 'user'
           currentContent = [text]
@@ -125,13 +129,13 @@ function parseChunkContent(content: string, chunkId: string): ParsedSegment[] {
         if (inlineTool) {
           currentRole = 'tool_use'
           currentToolName = inlineTool[1]
-          currentContent = [inlineTool[2]]
+          currentContent = includeTools ? [inlineTool[2]] : []
         } else {
           currentRole = 'assistant'
           currentContent = [text]
         }
       }
-    } else if (currentRole) {
+    } else if (currentRole && captureCurrent()) {
       // Continue current segment (handles multi-line Bash commands, wrapped text, etc.)
       currentContent.push(line)
     }
@@ -139,6 +143,50 @@ function parseChunkContent(content: string, chunkId: string): ParsedSegment[] {
 
   flush()
   return segments
+}
+
+interface MentionRange { start: number; end: number; token: string }
+
+function ExactMentionText({ content, mention }: { content: string; mention: MentionRange }) {
+  const target = useRef<HTMLElement>(null)
+  useEffect(() => {
+    const frame = requestAnimationFrame(() => {
+      target.current?.scrollIntoView({ block: 'center' })
+      target.current?.focus({ preventScroll: true })
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [mention.token])
+  return <>{content.slice(0, mention.start)}<mark ref={target} tabIndex={-1} data-url-mention-target="true">
+    {content.slice(mention.start, mention.end)}</mark>{content.slice(mention.end)}</>
+}
+
+function ParsedMarkdown({ content, mention }: { content: string; mention?: MentionRange }) {
+  const [rendered, setRendered] = useState<{ content: string; html: string } | null>(null)
+  const root = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    let active = true
+    renderMarkdown(content, { mentionOffset: mention?.start })
+      .then(html => { if (active) setRendered({ content, html }) })
+      .catch(() => { /* Keep the plain-text fallback. */ })
+    return () => { active = false }
+  }, [content, mention?.token])
+  useEffect(() => {
+    if (!mention || rendered?.content !== content) return
+    const frame = requestAnimationFrame(() => {
+      const target = root.current?.querySelector<HTMLElement>('[data-url-mention-target]')
+      target?.scrollIntoView({ block: 'center' })
+      target?.focus({ preventScroll: true })
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [rendered, mention?.token, content])
+
+  return rendered?.content === content && (!mention || rendered.html.includes('data-url-mention-target')) ? (
+    <div
+      ref={root}
+      class={clsx('khef-content', styles.segmentContent, styles.segmentMarkdown)}
+      dangerouslySetInnerHTML={{ __html: rendered.html }}
+    />
+  ) : <div class={styles.segmentContent}>{mention ? <ExactMentionText content={content} mention={mention} /> : content}</div>
 }
 
 function getSearchTerms(query: string): string[] {
@@ -188,8 +236,7 @@ function memoryHandleFromTitle(title: string): string {
 }
 
 function chunkReplyContent(text: string): string {
-  const quoted = text.trim().split(/\r?\n/).map(line => line ? `> ${line}` : '>').join('\n')
-  return `${quoted}\n\n`
+  return `${text.trim().replace(/\r\n?/g, '\n').replace(/\n(?:[ \t]*\n)+/g, '\n')}\n\n`
 }
 
 function searchExcerpt(text: string, terms: string[]): string {
@@ -261,8 +308,16 @@ function formatTokenCount(tokens: number): string {
 export function SessionPage({ id, projectId }: SessionPageProps) {
   const { showToast } = useToast()
   const [, setLocation] = useLocation()
+  const mentionSearch = useSearch()
   const [session, setSession] = useState<SessionDetail | null>(null)
   const [chunks, setChunks] = useState<SessionChunk[]>([])
+  const liveRefreshRef = useRef<{
+    id: string
+    timer: ReturnType<typeof setTimeout> | null
+    inFlight: boolean
+    pending: boolean
+    active: boolean
+  }>({ id, timer: null, inFlight: false, pending: false, active: true })
   const tts = useSpeechSynthesis()
   const [speakingSegmentKey, setSpeakingSegmentKey] = useState<string | null>(null)
   // One controller for the page, rather than one global speech queue per card.
@@ -314,6 +369,8 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
   // View mode: parsed chunks vs raw JSONL entries
   const [viewMode, setViewMode] = useState<ViewMode>('parsed')
   const [rawEntries, setRawEntries] = useState<SessionEntry[]>([])
+  const rawRequestGenerationRef = useRef(0)
+  const rawTailCommittedTotalRef = useRef(0)
   const [rawSource, setRawSource] = useState<'original' | 'backup' | undefined>(undefined)
   const [rawFilePath, setRawFilePath] = useState<string | undefined>(undefined)
   const [rawLoading, setRawLoading] = useState(false)
@@ -341,9 +398,26 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
     setSearchContextTarget(null)
   }, [])
   const handleViewModeChange = useCallback((mode: ViewMode) => {
+    if (mode === viewMode) return
     setViewMode(mode)
     setSearchContextTarget(null)
-  }, [])
+    rawRequestGenerationRef.current++
+    if (mode !== 'raw') {
+      setRawEntries([])
+      setRawLoading(false)
+      setRawLoadingMore(false)
+    }
+  }, [viewMode])
+
+  useEffect(() => {
+    rawRequestGenerationRef.current++
+    rawTailCommittedTotalRef.current = 0
+    setRawEntries([])
+    setRawLoadingMore(false)
+    setRawLoadedAll(false)
+    setRawTotalCount(0)
+    return () => { rawRequestGenerationRef.current++ }
+  }, [id])
 
   // Assistant and model selection for summarization
   const { backends, isLoading: backendsLoading } = useKdagBackends()
@@ -418,9 +492,6 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
   const [summarySaving, setSummarySaving] = useState(false)
   const [renderedSummary, setRenderedSummary] = useState('')
   const [renderedSummaryDraft, setRenderedSummaryDraft] = useState('')
-  // Parsed-view: markdown-rendered HTML for prose segments, keyed by raw
-  // segment content (renderMarkdown is pure, so identical content dedupes).
-  const [parsedHtml, setParsedHtml] = useState<Map<string, string>>(new Map())
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
   // Snapshot selector state
@@ -578,18 +649,21 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
   useEffect(() => {
     if (viewMode !== 'raw' || !session?.id) return
     let mounted = true
+    const generation = rawRequestGenerationRef.current
     setRawLoading(true)
     setRawEntries([])
     setRawLoadedAll(false)
     setRawTotalCount(0)
+    rawTailCommittedTotalRef.current = 0
     setRawError(null)
 
     // Fetch last page: first call gets total_count, second fetches from the end
     getSessionRaw(session.id, { limit: 1, offset: 0 })
       .then(meta => {
-        if (!mounted) return
+          if (!mounted || generation !== rawRequestGenerationRef.current) return
         const total = meta.pagination?.total_count ?? 0
         setRawTotalCount(total)
+          rawTailCommittedTotalRef.current = total
         if (total === 0) {
           setRawLoadedAll(true)
           return
@@ -597,7 +671,7 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
         const offset = Math.max(0, total - RAW_PAGE_SIZE)
         return getSessionRaw(session.id, { limit: RAW_PAGE_SIZE, offset })
           .then(data => {
-            if (!mounted) return
+              if (!mounted || generation !== rawRequestGenerationRef.current) return
             setRawEntries(normalizeRawEntries(data.session?.entries || [], session.assistant?.handle))
             setRawSource(data.session?.source)
             setRawFilePath(data.session?.file_path)
@@ -605,7 +679,7 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
           })
       })
       .catch((err) => {
-        if (mounted) {
+          if (mounted && generation === rawRequestGenerationRef.current) {
           setRawEntries([])
           setRawLoadedAll(true)
           const msg = err?.message || ''
@@ -617,7 +691,7 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
         }
       })
       .finally(() => {
-        if (mounted) setRawLoading(false)
+          if (mounted && generation === rawRequestGenerationRef.current) setRawLoading(false)
       })
 
     return () => { mounted = false }
@@ -663,27 +737,34 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
   const refreshRawTail = useCallback(async () => {
     if (viewMode !== 'raw' || !session?.id) return
     if (rawLoading) return
+    const generation = rawRequestGenerationRef.current
     try {
-      const meta = await getSessionRaw(session.id, { limit: 1, offset: 0 })
-      const newTotal = meta.pagination?.total_count ?? 0
-      if (newTotal <= rawTotalCount) return
-      const delta = newTotal - rawTotalCount
-      const data = await getSessionRaw(session.id, { limit: delta, offset: rawTotalCount })
-      const newer = normalizeRawEntries(data.session?.entries || [], session.assistant?.handle)
-      if (newer.length === 0) {
+      while (generation === rawRequestGenerationRef.current) {
+        const meta = await getSessionRaw(session.id, { limit: 1, offset: 0 })
+        if (generation !== rawRequestGenerationRef.current) return
+        const newTotal = meta.pagination?.total_count ?? 0
+        const previousTotal = rawTailCommittedTotalRef.current
+        if (newTotal <= previousTotal) return
+        const delta = newTotal - previousTotal
+        const data = await getSessionRaw(session.id, { limit: delta, offset: previousTotal })
+        if (generation !== rawRequestGenerationRef.current) return
+        // Another refresh appended first; retry from its new offset.
+        if (rawTailCommittedTotalRef.current !== previousTotal) continue
+        const newer = normalizeRawEntries(data.session?.entries || [], session.assistant?.handle)
+        rawTailCommittedTotalRef.current = newTotal
+        if (newer.length > 0) setRawEntries(prev => [...prev, ...newer])
         setRawTotalCount(newTotal)
         return
       }
-      setRawEntries(prev => [...prev, ...newer])
-      setRawTotalCount(newTotal)
     } catch {
       // Silent — next delta or manual refresh will retry
     }
-  }, [viewMode, session?.id, rawTotalCount, rawLoading])
+  }, [viewMode, session?.id, session?.assistant?.handle, rawLoading])
 
   // Load more (older) raw entries
   const loadMoreRaw = useCallback(async () => {
     if (!session?.id || rawLoadedAll || rawLoadingMore) return
+    const generation = rawRequestGenerationRef.current
     setRawLoadingMore(true)
     try {
       // Current entries are from offset..total. Load the page before that.
@@ -693,6 +774,7 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
       if (nextLimit <= 0) { setRawLoadedAll(true); return }
 
       const data = await getSessionRaw(session.id, { limit: nextLimit, offset: nextOffset })
+      if (generation !== rawRequestGenerationRef.current) return
       const older = normalizeRawEntries(data.session?.entries || [], session.assistant?.handle)
       // Prepend older entries (they come before the existing ones in file order)
       setRawEntries(prev => [...older, ...prev])
@@ -700,12 +782,13 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
     } catch {
       // silent
     } finally {
-      setRawLoadingMore(false)
+      if (generation === rawRequestGenerationRef.current) setRawLoadingMore(false)
     }
   }, [session?.id, rawEntries.length, rawTotalCount, rawLoadedAll, rawLoadingMore])
 
   const openRawResultContext = useCallback(async (entry: SessionEntry) => {
     if (!session?.id) return
+    const generation = rawRequestGenerationRef.current
     const target = { viewMode: 'raw' as const, key: rawEntryKey(entry) }
     setAllExpanded(true)
     setToggledBlocks(new Set())
@@ -720,13 +803,14 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
         limit: Math.max(rawTotalCount, RAW_PAGE_SIZE),
         offset: 0,
       })
+      if (generation !== rawRequestGenerationRef.current) return
       setRawEntries(normalizeRawEntries(data.session?.entries || [], session.assistant?.handle))
       setRawLoadedAll(true)
       setSearchContextTarget(target)
     } catch (err: any) {
-      showToast(err?.message || 'Could not load transcript context', undefined, { variant: 'error' })
+      if (generation === rawRequestGenerationRef.current) showToast(err?.message || 'Could not load transcript context', undefined, { variant: 'error' })
     } finally {
-      setRawLoading(false)
+      if (generation === rawRequestGenerationRef.current) setRawLoading(false)
     }
   }, [session?.id, session?.assistant?.handle, rawLoadedAll, rawTotalCount, showToast])
 
@@ -1243,6 +1327,45 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
     }
   }, [id])
 
+  useEffect(() => {
+    const state = { id, timer: null as ReturnType<typeof setTimeout> | null, inFlight: false, pending: false, active: true }
+    liveRefreshRef.current = state
+    return () => {
+      state.active = false
+      if (state.timer) clearTimeout(state.timer)
+    }
+  }, [id])
+
+  const latestRawRefreshRef = useRef({ viewMode, refreshRawTail })
+  latestRawRefreshRef.current = { viewMode, refreshRawTail }
+
+  const scheduleLiveRefresh = useCallback(() => {
+    const state = liveRefreshRef.current
+    if (!state.active || state.id !== id) return
+    if (state.inFlight) { state.pending = true; return }
+    if (state.timer) return
+    state.timer = setTimeout(async () => {
+      state.timer = null
+      state.inFlight = true
+      try {
+        const response = await getSession(id)
+        if (!state.active || liveRefreshRef.current !== state) return
+        setSession(response.session)
+        setChunks(response.chunks || [])
+        const rawRefresh = latestRawRefreshRef.current
+        if (rawRefresh.viewMode === 'raw') void rawRefresh.refreshRawTail()
+      } catch {
+        // The next delta or fallback poll will retry.
+      } finally {
+        state.inFlight = false
+        if (state.pending && state.active) {
+          state.pending = false
+          scheduleLiveRefresh()
+        }
+      }
+    }, 250)
+  }, [id])
+
   // Live updates: refetch session data when the watcher pushes a delta for this session.
   const liveRooms = useMemo(
     () => (session?.id ? [`session:${session.id}`] : []),
@@ -1253,19 +1376,9 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
     useCallback(
       (_room, delta) => {
         if (delta.type !== 'session.updated' && delta.type !== 'session.ended') return
-        getSession(id)
-          .then((response) => {
-            setSession(response.session)
-            setChunks(response.chunks || [])
-          })
-          .catch(() => {
-            // Silent — next delta or manual refresh will retry
-          })
-        if (viewMode === 'raw') {
-          refreshRawTail()
-        }
+        scheduleLiveRefresh()
       },
-      [id, viewMode, refreshRawTail]
+      [scheduleLiveRefresh]
     )
   )
 
@@ -1480,7 +1593,7 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
   // list without clearing the query or its highlights.
   const visibleSegments = useMemo(() => {
     const parsed = chunks
-      .flatMap(chunk => parseChunkContent(chunk.content, chunk.id))
+      .flatMap(chunk => parseChunkContent(chunk.content, chunk.id, showTools))
       .filter(segment => segment.content.trim().length > 0)
 
     // Apply role filters — each chip controls its own segment type (additive)
@@ -1517,6 +1630,69 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
   const parsedContextOpen = searchContextTarget?.viewMode === 'parsed'
   const displayedSegments = parsedContextOpen ? visibleSegments : matchingSegments
 
+  const [verifiedMention, setVerifiedMention] = useState<{ content: string; revision: string; valid: boolean; unavailable?: boolean } | null>(null)
+  useEffect(() => {
+    const params = new URLSearchParams(mentionSearch)
+    const chunk = chunks.find(row => row.id === params.get('mention_chunk'))
+    const revision = params.get('mention_revision') || ''
+    if (!chunk || !/^[0-9a-f]{64}$/.test(revision)) { setVerifiedMention(null); return }
+    let active = true
+    const content = chunk.content
+    if (!globalThis.crypto?.subtle) {
+      setVerifiedMention({ content, revision, valid: false, unavailable: true })
+      return
+    }
+    crypto.subtle.digest('SHA-256', new TextEncoder().encode(content)).then(bytes => {
+      if (!active) return
+      const hash = Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('')
+      setVerifiedMention({ content, revision, valid: hash === revision })
+    }).catch(() => { if (active) setVerifiedMention({ content, revision, valid: false }) })
+    return () => { active = false }
+  }, [mentionSearch, chunks])
+
+  const mentionTarget = useMemo(() => {
+    const params = new URLSearchParams(mentionSearch)
+    const chunkId = params.get('mention_chunk')
+    if (!chunkId || isLoading || session?.id !== id) return null
+    const raw = params.get('mention_url') || ''
+    const revision = params.get('mention_revision') || ''
+    const offset = Number(params.get('mention_offset'))
+    const chunk = chunks.find(row => row.id === chunkId)
+    if (!chunk || !raw || !/^[0-9a-f]{64}$/.test(revision) || !Number.isInteger(offset) || offset < 0 || chunk.content.slice(offset, offset + raw.length) !== raw) {
+      return { error: 'This stored passage has changed. Search for the URL again to get its current location.' }
+    }
+    if (verifiedMention?.content !== chunk.content || verifiedMention.revision !== revision) return { validating: true }
+    if (verifiedMention.unavailable) return { error: 'This browser cannot verify the stored passage. Open Khef on localhost or HTTPS.' }
+    if (!verifiedMention.valid) return { error: 'This stored passage has changed. Search for the URL again to get its current location.' }
+    let cursor = 0
+    for (const segment of parseChunkContent(chunk.content, chunk.id, true)) {
+      const start = chunk.content.indexOf(segment.content, cursor)
+      if (start < 0) continue
+      cursor = start + segment.content.length
+      if (offset >= start && offset + raw.length <= cursor) {
+        return { key: segment.key, range: { start: offset - start, end: offset - start + raw.length,
+          token: `${id}:${chunkId}:${offset}:${raw}` } }
+      }
+    }
+    // Some historical chunks have no recognized role markers. Still show the
+    // exact stored passage rather than silently navigating to the session top.
+    return { content: chunk.content, range: { start: offset, end: offset + raw.length,
+      token: `${id}:${chunkId}:${offset}:${raw}` } }
+  }, [mentionSearch, chunks, id, session?.id, isLoading, verifiedMention])
+
+  useEffect(() => {
+    if (!mentionTarget?.key) return
+    setViewMode('parsed')
+    setSearchQuery('')
+    setShowUser(true)
+    setShowAssistant(true)
+    setShowThinking(true)
+    setShowTools(true)
+    setShowCommandsOnly(false)
+    setShowBashOnly(false)
+    setSearchContextTarget({ viewMode: 'parsed', key: mentionTarget.key })
+  }, [mentionTarget?.key, mentionTarget?.range?.token])
+
   useEffect(() => {
     if (speakingSegmentKey && (viewMode !== 'parsed' || !displayedSegments.some(segment => segment.key === speakingSegmentKey))) {
       tts.stop()
@@ -1538,38 +1714,6 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
       }}
     />
   )
-
-  // Parsed view only: pre-render markdown for prose segments (user, assistant,
-  // thinking) into an HTML map. Tool blocks stay as raw <pre> — markdown would
-  // mangle command output/JSON. Rendering is async, so we build the map in an
-  // effect and look it up synchronously inside the virtualized renderItem.
-  useEffect(() => {
-    if (viewMode !== 'parsed') return
-    let active = true
-    const pending = displayedSegments.filter(
-      seg =>
-        (seg.role === 'user' || seg.role === 'assistant' || seg.role === 'thinking') &&
-        !parsedHtml.has(seg.content)
-    )
-    if (pending.length === 0) return
-    // Dedupe by content so identical segments render once.
-    const uniqueContents = Array.from(new Set(pending.map(seg => seg.content)))
-    Promise.all(
-      uniqueContents.map(content =>
-        renderMarkdown(content)
-          .then(html => [content, html] as const)
-          .catch(() => [content, content] as const)
-      )
-    ).then(pairs => {
-      if (!active) return
-      setParsedHtml(prev => {
-        const next = new Map(prev)
-        for (const [content, html] of pairs) next.set(content, html)
-        return next
-      })
-    })
-    return () => { active = false }
-  }, [viewMode, displayedSegments, parsedHtml])
 
   if (isLoading) {
     return (
@@ -1800,6 +1944,7 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
             )}
             {session.nickname ? <span class={styles.nickname}>{session.nickname}</span> : sessionTitle}
           </h1>
+          <SessionModelLabel className={styles.sessionModelLabel} model={session.current_model} effort={session.reasoning_effort} />
           {/* Meta row: description (left) + actions (right) */}
           <div class={styles.metaRow}>
             {editingLabel ? (
@@ -2277,6 +2422,11 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
       />
 
       <div class={styles.conversation} ref={conversationRef}>
+        {mentionTarget?.validating && <p role="status">Locating stored URL mention…</p>}
+        {mentionTarget?.error && <p role="status">{mentionTarget.error}</p>}
+        {mentionTarget?.content && mentionTarget.range && <div class={styles.segmentContent}>
+          <ExactMentionText content={mentionTarget.content} mention={mentionTarget.range} />
+        </div>}
         {/* Keep the live PTY mounted across view switches so toggling to
             Parsed or Raw does not tear down the websocket. We hide via CSS
             instead of unmounting; the existing ResizeObserver re-fits xterm
@@ -2326,7 +2476,9 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
                       <span>Tool: {segment.toolName || 'unknown'}</span>
                     </div>
                     <pre class={styles.toolBody}>
-                      {searchTerms.length > 0
+                      {mentionTarget?.key === segment.key && mentionTarget.range
+                        ? <ExactMentionText content={segment.content} mention={mentionTarget.range} />
+                        : searchTerms.length > 0
                         ? highlightedSearchText(parsedContextOpen ? segment.content : searchExcerpt(segment.content, searchTerms), searchTerms)
                         : segment.content}
                     </pre>
@@ -2354,7 +2506,9 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
                       <span>Tool Result: {segment.toolName || 'unknown'}</span>
                     </div>
                     <pre class={styles.toolBody}>
-                      {searchTerms.length > 0
+                      {mentionTarget?.key === segment.key && mentionTarget.range
+                        ? <ExactMentionText content={segment.content} mention={mentionTarget.range} />
+                        : searchTerms.length > 0
                         ? highlightedSearchText(parsedContextOpen ? segment.content : searchExcerpt(segment.content, searchTerms), searchTerms)
                         : segment.content}
                     </pre>
@@ -2400,14 +2554,8 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
                     <div class={`${styles.segmentContent} ${styles.searchExcerpt}`}>
                       {highlightedSearchText(parsedContextOpen ? segment.content : searchExcerpt(segment.content, searchTerms), searchTerms)}
                     </div>
-                  ) : parsedHtml.has(segment.content) ? (
-                    <div
-                      class={clsx('khef-content', styles.segmentContent, styles.segmentMarkdown)}
-                      dangerouslySetInnerHTML={{ __html: parsedHtml.get(segment.content)! }}
-                    />
-                  ) : (
-                    <div class={styles.segmentContent}>{segment.content}</div>
-                  )}
+                  ) : <ParsedMarkdown key={mentionTarget?.key === segment.key ? mentionTarget.range?.token : segment.key} content={segment.content}
+                    mention={mentionTarget?.key === segment.key ? mentionTarget.range : undefined} />}
                 </div>
               )
             }}
@@ -2864,7 +3012,7 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
                   }))}
                   disabled={sendingReply}
                 />
-                <p class={styles.modalSummaryNote}>Add your reply below the quoted chunk. Cmd+Enter sends.</p>
+                  <p class={styles.modalSummaryNote}>Add your reply below the chunk text. Cmd+Enter sends.</p>
               </div>
               <div class={styles.modalActions}>
                 <button type="button" class={styles.modalCancel} onClick={() => setReplyDraft(null)} disabled={sendingReply}>Cancel</button>

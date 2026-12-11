@@ -480,6 +480,23 @@ export async function deleteRelation(id: string): Promise<void> {
   await client.delete(`relations/${id}`)
 }
 
+export interface CommentPage {
+  comments: import('../types').Comment[]
+  next_cursor: string | null
+  total_count: number
+  open_count: number
+  resolved_threads: number
+  resolved_comments: number
+  replies: Record<string, { total_count: number; next_cursor: string | null }>
+}
+
+export async function getCommentPage(entity: 'memory' | 'plan', id: string,
+  options: { after?: string; parent_id?: string; target_id?: string } = {}): Promise<CommentPage> {
+  const searchParams = new URLSearchParams({ view: 'threads' })
+  for (const [name, value] of Object.entries(options)) if (value) searchParams.set(name, value)
+  return client.get(`${entity === 'memory' ? 'memories' : 'plans'}/${id}/comments`, { searchParams }).json()
+}
+
 // Comments
 
 export async function getComments(
@@ -1495,12 +1512,14 @@ export async function syncSession(id: string): Promise<unknown> {
 
 // Session Teams
 export interface SessionTeam {
+  lead_session_id: string | null
   id: string
   name: string
   description: string | null
   project_id: string | null
   project_handle?: string | null
   project_name?: string | null
+  projects: { id: string; handle: string; name: string }[]
   member_count?: number
   active_count?: number
   created_at: string
@@ -1534,11 +1553,11 @@ export async function getSessionTeam(teamId: string): Promise<{ team: SessionTea
   return client.get(`session-teams/${teamId}`).json()
 }
 
-export async function createSessionTeam(data: { name: string; description?: string; project?: string }): Promise<{ team: SessionTeam }> {
+export async function createSessionTeam(data: { name: string; description?: string; project?: string; projects?: string[] }): Promise<{ team: SessionTeam }> {
   return client.post('session-teams', { json: data }).json()
 }
 
-export async function updateSessionTeam(teamId: string, data: { name?: string; description?: string }): Promise<{ team: SessionTeam }> {
+export async function updateSessionTeam(teamId: string, data: { name?: string; description?: string; projects?: string[]; lead_session_id?: string | null }): Promise<{ team: SessionTeam }> {
   return client.patch(`session-teams/${teamId}`, { json: data }).json()
 }
 
@@ -2329,7 +2348,7 @@ export async function deleteMemoryType(name: string): Promise<void> {
 
 // --- Memory Export ---
 
-export type ExportFormat = 'markdown' | 'docx' | 'slack' | 'csv' | 'xlsx' | 'html'
+export type ExportFormat = 'markdown' | 'docx' | 'slack' | 'csv' | 'xlsx' | 'html' | 'pdf'
 
 export interface ExportOptions {
   diagramTheme?: import('./exportPreferences').DiagramTheme
@@ -2365,12 +2384,11 @@ export async function exportMemory(
     throw new Error(body?.error || `Export failed: ${response.status}`)
   }
 
-  if (format === 'docx' || format === 'xlsx') {
+  if (format === 'docx' || format === 'xlsx' || format === 'pdf') {
     const blob = await response.blob()
     const disposition = response.headers.get('Content-Disposition') || ''
     const match = disposition.match(/filename="(.+?)"/)
-    const ext = format === 'xlsx' ? 'xlsx' : 'docx'
-    const filename = match?.[1] || `export.${ext}`
+    const filename = match?.[1] || `export.${format}`
     return { blob, filename }
   }
 
@@ -2389,7 +2407,7 @@ export async function convertXlsxToCsv(xlsxBase64: string): Promise<string> {
 
 // ============ Save to Drive ============
 
-export type DriveFormat = 'markdown' | 'docx' | 'csv' | 'xlsx' | 'html'
+export type DriveFormat = 'markdown' | 'docx' | 'csv' | 'xlsx' | 'html' | 'pdf'
 
 export async function saveMemoryToDrive(
   memoryId: string,
@@ -3533,11 +3551,30 @@ export async function deleteAllChats(): Promise<void> {
 
 export interface GlobalCollection {
   id: string; handle: string; name: string; description: string | null
-  project_id: string; project_handle: string; project_name: string; memory_count: number
+  project_id: string | null; project_handle: string; project_name: string; memory_count: number
+  team_id?: string | null; team_name?: string; parent_id?: string | null; url?: string
+  home?: { kind: 'team' | 'project'; id: string; name: string; url: string }
+  relationship?: 'owned' | 'linked' | 'inherited'
+}
+
+export function collectionHomeRef(collection: { project_id: string | null; team_id?: string | null }): string {
+  return collection.team_id ? `team:${collection.team_id}` : collection.project_id!
+}
+export function collectionPageUrl(home: string, collectionId: string) {
+  return home.startsWith('team:') ? `/collections/${collectionId}` : `/projects/${home}/collections/${collectionId}`
+}
+function collectionApiBase(home: string) {
+  return home.startsWith('team:') ? `session-teams/${home.slice(5)}/collections` : `projects/${home}/collections`
 }
 
 export async function getAllCollections(): Promise<{ collections: GlobalCollection[] }> {
-  return client.get('collections').json()
+  const collections: GlobalCollection[] = []
+  for (let offset=0;;offset+=100) {
+    const result = await client.get('collections', { searchParams: { limit: 100,offset } }).json<{ collections: GlobalCollection[]; pagination?: Pagination }>()
+    collections.push(...result.collections)
+    if (!result.pagination?.has_more) break
+  }
+  return { collections }
 }
 
 // Global collection lookup by UUID (no project scope). Returns null on 404.
@@ -3545,8 +3582,9 @@ export async function getCollectionById(id: string): Promise<GlobalCollection | 
   try {
     const res = await client.get(`collections/${id}`).json<{ collection: GlobalCollection }>()
     return res.collection
-  } catch {
-    return null
+  } catch (error: any) {
+    if (error?.response?.status===404) return null
+    throw error
   }
 }
 
@@ -3558,21 +3596,21 @@ export async function getProjectCollections(
   if (params?.limit) searchParams.set('limit', String(params.limit))
   if (params?.offset) searchParams.set('offset', String(params.offset))
   if (params?.parent_id) searchParams.set('parent_id', params.parent_id)
-  return client.get(`projects/${projectId}/collections`, { searchParams }).json()
+  return client.get(`${collectionApiBase(projectId)}`, { searchParams }).json()
 }
 
 export async function createCollection(
   projectId: string,
   data: { handle: string; name: string; description?: string; parent_id?: string; view_mode?: import('../types').CollectionViewMode }
 ): Promise<import('../types').CollectionResponse> {
-  return client.post(`projects/${projectId}/collections`, { json: data }).json()
+  return client.post(`${collectionApiBase(projectId)}`, { json: data }).json()
 }
 
 export async function getCollection(
   projectId: string,
   collectionId: string
 ): Promise<import('../types').CollectionResponse> {
-  return client.get(`projects/${projectId}/collections/${collectionId}`).json()
+  return client.get(`${collectionApiBase(projectId)}/${collectionId}`).json()
 }
 
 export async function updateCollection(
@@ -3580,21 +3618,21 @@ export async function updateCollection(
   collectionId: string,
   data: { name?: string; description?: string | null; view_mode?: import('../types').CollectionViewMode; board_config?: import('../types').BoardConfig; parent_id?: string | null }
 ): Promise<{ collection: import('../types').Collection }> {
-  return client.patch(`projects/${projectId}/collections/${collectionId}`, { json: data }).json()
+  return client.patch(`${collectionApiBase(projectId)}/${collectionId}`, { json: data }).json()
 }
 
 export async function getCollectionBoard(
   projectId: string,
   collectionId: string
 ): Promise<import('../types').BoardResponse> {
-  return client.get(`projects/${projectId}/collections/${collectionId}/board`).json()
+  return client.get(`${collectionApiBase(projectId)}/${collectionId}/board`).json()
 }
 
 export async function deleteCollection(
   projectId: string,
   collectionId: string
 ): Promise<void> {
-  await client.delete(`projects/${projectId}/collections/${collectionId}`)
+  await client.delete(`${collectionApiBase(projectId)}/${collectionId}`)
 }
 
 export async function addToCollection(
@@ -3603,7 +3641,7 @@ export async function addToCollection(
   memoryId: string,
   position?: number
 ): Promise<{ collection_id: string; memory_id: string; position: number }> {
-  return client.post(`projects/${projectId}/collections/${collectionId}/memories`, {
+  return client.post(`${collectionApiBase(projectId)}/${collectionId}/memories`, {
     json: { memory_id: memoryId, position },
   }).json()
 }
@@ -3613,7 +3651,7 @@ export async function removeFromCollection(
   collectionId: string,
   memoryId: string
 ): Promise<void> {
-  await client.delete(`projects/${projectId}/collections/${collectionId}/memories/${memoryId}`)
+  await client.delete(`${collectionApiBase(projectId)}/${collectionId}/memories/${memoryId}`)
 }
 
 export async function reorderCollection(
@@ -3621,7 +3659,7 @@ export async function reorderCollection(
   collectionId: string,
   items: Array<{ memory_id: string; position: number }>
 ): Promise<{ success: boolean }> {
-  return client.put(`projects/${projectId}/collections/${collectionId}/memories/reorder`, {
+  return client.put(`${collectionApiBase(projectId)}/${collectionId}/memories/reorder`, {
     json: { items },
   }).json()
 }
@@ -3629,7 +3667,7 @@ export async function reorderCollection(
 export async function getMemoryCollections(
   projectId: string,
   memoryId: string
-): Promise<{ collections: Array<{ id: string; handle: string; name: string; project_id: string; project_handle: string; project_name: string }> }> {
+): Promise<{ collections: GlobalCollection[] }> {
   return client.get(`projects/${projectId}/memories/${memoryId}/collections`).json()
 }
 

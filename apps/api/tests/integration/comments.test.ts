@@ -1,4 +1,9 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import { querySingle } from '../../src/db/client';
+import googleRoutes from '../../src/routes/google';
+import { reconcileGoogleComments } from '../../src/services/google-comments';
+import { listCommentThreads } from '../../src/services/comment-pages';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
+import * as googleService from '../../src/services/google';
 import Fastify, { FastifyInstance } from 'fastify';
 import { Client } from 'pg';
 import { TEST_DATABASE_URL } from '../setup';
@@ -21,6 +26,7 @@ describe('Comments Integration Tests', () => {
     app.register(projectRoutes, { prefix: '/api/projects' });
     app.register(projectMemoryRoutes, { prefix: '/api/projects/:projectId/memories' });
     app.register(memoryRoutes, { prefix: '/api/memories' });
+    app.register(googleRoutes, { prefix: '/api/google' });
     app.register(commentRoutes, { prefix: '/api/memories/:memoryId/comments' });
 
     client = new Client({ connectionString: TEST_DATABASE_URL });
@@ -31,6 +37,8 @@ describe('Comments Integration Tests', () => {
     await client.end();
     await app.close();
   });
+
+  afterEach(() => vi.restoreAllMocks());
 
   beforeEach(async () => {
     await client.query('TRUNCATE projects CASCADE');
@@ -551,4 +559,222 @@ describe('Comments Integration Tests', () => {
       expect(body.memory.comments[0].anchor_text).toBe('quick brown fox');
     });
   });
+  describe('Complete comment histories', () => {
+    it('pages more than 100 parents and large threads independently with stable cursors', async () => {
+      const parents = await client.query(`INSERT INTO comments(entity_type,entity_id,content,created_at)
+        SELECT 'memory',$1,'parent ' || n,'2026-01-01'::timestamptz FROM generate_series(1,105) n RETURNING id`, [memoryId]);
+      const parent = parents.rows.map(row => row.id).sort()[0];
+      await client.query(`INSERT INTO comments(entity_type,entity_id,content,parent_comment_id)
+        SELECT 'memory',$1,'reply ' || n,$2 FROM generate_series(1,47) n`, [memoryId, parent]);
+      let page = await listCommentThreads('memory', memoryId, {});
+      expect(page.total_count).toBe(105);
+      expect(page.comments.filter(row => !row.parent_comment_id)).toHaveLength(20);
+      expect(page.comments.filter(row => row.parent_comment_id)).toHaveLength(20);
+      const ids = page.comments.filter(row => !row.parent_comment_id).map(row => row.id);
+      while (page.next_cursor) {
+        page = await listCommentThreads('memory', memoryId, { after: page.next_cursor });
+        ids.push(...page.comments.filter(row => !row.parent_comment_id).map(row => row.id));
+      }
+      expect(new Set(ids).size).toBe(105);
+      let replyPage = await listCommentThreads('memory', memoryId, { parent_id: parent });
+      const replyIds = replyPage.comments.map(row => row.id);
+      while (replyPage.next_cursor) {
+        replyPage = await listCommentThreads('memory', memoryId, { parent_id: parent, after: replyPage.next_cursor });
+        replyIds.push(...replyPage.comments.map(row => row.id));
+      }
+      expect(new Set(replyIds).size).toBe(47);
+      const linked = await listCommentThreads('memory', memoryId, { target_id: replyIds[46] });
+      expect(linked.comments.some(row => row.id === parent)).toBe(true);
+      expect(linked.comments.some(row => row.id === replyIds[46])).toBe(true);
+      // The legacy row API still has its original default page size.
+      const legacy = await app.inject({ method: 'GET', url: `/api/memories/${memoryId}/comments` });
+      expect(legacy.json().comments).toHaveLength(20);
+      const routed = await app.inject({ method: 'GET', url: `/api/memories/${memoryId}/comments?view=threads` });
+      expect(routed.json().total_count).toBe(105);
+    });
+
+    it('keeps resolved parents with active replies reachable and separates entity types', async () => {
+      const parent = await client.query(`INSERT INTO comments(entity_type,entity_id,content,status)
+        VALUES ('memory',$1,'resolved parent','resolved') RETURNING id`, [memoryId]);
+      await client.query(`INSERT INTO comments(entity_type,entity_id,content,parent_comment_id)
+        VALUES ('memory',$1,'active reply',$2)`, [memoryId, parent.rows[0].id]);
+      await client.query(`INSERT INTO comments(entity_type,entity_id,content) VALUES ('plan',$1,'plan parent')`, [memoryId]);
+      const memory = await listCommentThreads('memory', memoryId, {});
+      expect(memory.comments.map(row => row.content)).toEqual(['resolved parent', 'active reply']);
+      expect(memory.resolved_threads).toBe(1);
+      const plan = await listCommentThreads('plan', memoryId, {});
+      expect(plan.comments.map(row => row.content)).toEqual(['plan parent']);
+    });
+
+    it('adopts legacy parents without changing IDs or deleting local replies, then syncs remote changes', async () => {
+      const remote = { id: 'remote-parent', author: 'Remote Author', createdTime: '', content: 'remote text', quotedText: 'quick', resolved: false,
+        replies: [{ id: 'reply', author: 'Responder', createdTime: '', content: 'remote reply' }] };
+      const legacy = await client.query(`INSERT INTO comments(entity_type,entity_id,content,author)
+        VALUES ('memory',$1,'remote text','Remote Author') RETURNING id`, [memoryId]);
+      const id = legacy.rows[0].id;
+      await client.query(`INSERT INTO comments(entity_type,entity_id,content,parent_comment_id) VALUES ('memory',$1,'local reply',$2)`, [memoryId,id]);
+      const sync = async (rows: any[]) => {
+        await client.query('BEGIN');
+        try { await reconcileGoogleComments(client as any,memoryId,'doc','quick is unique',rows); await client.query('COMMIT'); }
+        catch (error) { await client.query('ROLLBACK'); throw error; }
+      };
+      await sync([remote]);
+      await sync([remote]);
+      const mappings = await client.query('SELECT comment_id FROM google_comment_sources WHERE memory_id=$1', [memoryId]);
+      expect(mappings.rows).toHaveLength(2);
+      expect(mappings.rows.some(row => row.comment_id === id)).toBe(true);
+      await sync([{ ...remote, content: 'changed remote text', resolved: true }]);
+      expect((await client.query('SELECT content,status FROM comments WHERE id=$1',[id])).rows[0]).toEqual({content:'changed remote text',status:'resolved'});
+      await client.query("UPDATE comments SET content='local edit' WHERE id=$1",[id]);
+      await sync([{ ...remote, content: 'another remote edit', resolved: false }]);
+      expect((await client.query('SELECT content,status FROM comments WHERE id=$1',[id])).rows[0]).toEqual({content:'local edit',status:'active'});
+      await sync([]);
+      expect((await client.query('SELECT content FROM comments WHERE parent_comment_id=$1',[id])).rows.map(row => row.content)).toContain('local reply');
+      await expect(sync([{ ...remote, content: 'x'.repeat(5001) }])).rejects.toThrow('5000');
+      expect((await client.query('SELECT content FROM comments WHERE id=$1',[id])).rows[0].content).toBe('local edit');
+    });
+  });
+
+  describe('Google sync safety', () => {
+    const remote = { id: 'parent', author: 'A'.repeat(80), createdTime: '', content: 'original', quotedText: 'unique', resolved: false, replies: [] };
+    async function transaction(rows: any[], content = 'a unique phrase', matches: Record<string,string> = {}, preferRemoteStatus = false) {
+      await client.query('BEGIN');
+      try { await reconcileGoogleComments(client as any, memoryId, 'doc', content, rows, matches, preferRemoteStatus); await client.query('COMMIT'); }
+      catch (error) { await client.query('ROLLBACK'); throw error; }
+    }
+    it('initializes a resolved legacy parent during adoption and still honors later local status changes', async () => {
+      const legacy = await client.query(`INSERT INTO comments(entity_type,entity_id,author,content,status)
+        VALUES ('memory',$1,$2,'original','active') RETURNING id`, [memoryId, remote.author.slice(0,50)]);
+      const id = legacy.rows[0].id;
+      await transaction([{ ...remote, resolved: true }]);
+      expect((await client.query('SELECT status FROM comments WHERE id=$1',[id])).rows[0].status).toBe('resolved');
+      await client.query("UPDATE comments SET status='active' WHERE id=$1",[id]);
+      await transaction([{ ...remote, resolved: true }]);
+      expect((await client.query('SELECT status FROM comments WHERE id=$1',[id])).rows[0].status).toBe('active');
+    });
+    it('can explicitly repair an already-poisoned status baseline without overwriting local content', async () => {
+      await transaction([{ ...remote, resolved: true }]);
+      const id = (await client.query('SELECT id FROM comments WHERE entity_id=$1',[memoryId])).rows[0].id;
+      // This is indistinguishable from a local reopen, so ordinary sync must preserve it.
+      await client.query("UPDATE comments SET status='active',content='local content' WHERE id=$1",[id]);
+      await transaction([{ ...remote, resolved: true }]);
+      expect((await client.query('SELECT status FROM comments WHERE id=$1',[id])).rows[0].status).toBe('active');
+      await client.query(`INSERT INTO memory_metadata(memory_id,metadata_id,value)
+        SELECT $1,id,CASE field WHEN 'external-source-type' THEN 'google-doc' WHEN 'external-source-id' THEN 'doc' ELSE 'https://docs.google.com/document/d/doc/edit' END
+        FROM metadata WHERE entity_type='memory' AND field IN ('external-source-type','external-source-id','external-source-url')`, [memoryId]);
+      vi.spyOn(googleService, 'checkGoogleStatus').mockResolvedValue({ available: true });
+      vi.spyOn(googleService, 'fetchGoogleDoc').mockResolvedValue({ id: 'doc', title: 'Remote title', content: 'a unique phrase', url: 'https://example.com' });
+      vi.spyOn(googleService, 'fetchDocComments').mockResolvedValue([{ ...remote, resolved: true }]);
+      vi.spyOn(googleService, 'localizeDocImages').mockResolvedValue('a unique phrase');
+      const invalid = await app.inject({ method: 'POST', url: `/api/memories/${memoryId}/sync-external`, payload: { prefer_remote_status: 'true' } });
+      expect(invalid.statusCode).toBe(400);
+      const repair = await app.inject({ method: 'POST', url: `/api/memories/${memoryId}/sync-external`, payload: { prefer_remote_status: true } });
+      expect(repair.statusCode, repair.payload).toBe(200);
+      expect((await client.query('SELECT status,content FROM comments WHERE id=$1',[id])).rows[0]).toEqual({status:'resolved',content:'local content'});
+    });
+    it('requires review for ambiguous legacy imports and accepts an explicit mapping without duplication', async () => {
+      const ids = await client.query(`INSERT INTO comments(entity_type,entity_id,author,content)
+        VALUES ('memory',$1,$2,'original'),('memory',$1,$2,'original') RETURNING id`,[memoryId, remote.author.slice(0,50)]);
+      await expect(transaction([remote])).rejects.toThrow('Ambiguous');
+      expect((await client.query('SELECT * FROM google_comment_sources')).rows).toHaveLength(0);
+      await transaction([remote], 'a unique phrase', { 'comment/parent': ids.rows[1].id });
+      expect((await client.query('SELECT comment_id FROM google_comment_sources')).rows[0].comment_id).toBe(ids.rows[1].id);
+      expect((await client.query('SELECT * FROM comments WHERE entity_id=$1',[memoryId])).rows).toHaveLength(2);
+    });
+    it('keeps resolution separate from ambiguous anchors and revalidates changing quotes', async () => {
+      await transaction([remote]);
+      await transaction([{ ...remote, resolved: true }], 'unique appears twice: unique');
+      let stored = (await client.query('SELECT status,anchor_valid,anchor_text FROM comments WHERE entity_id=$1',[memoryId])).rows[0];
+      expect(stored).toEqual({ status: 'resolved', anchor_valid: false, anchor_text: 'unique' });
+      await transaction([{ ...remote, resolved: false }], 'unique is here');
+      stored = (await client.query('SELECT status,anchor_valid FROM comments WHERE entity_id=$1',[memoryId])).rows[0];
+      expect(stored).toEqual({ status: 'active', anchor_valid: true });
+    });
+    it('does not highlight a long quote whose suffix no longer matches', async () => {
+      const quote = 'a'.repeat(500) + 'missing suffix';
+      await transaction([{ ...remote, quotedText: quote }], 'a'.repeat(500) + 'changed suffix');
+      expect((await client.query('SELECT anchor_valid FROM comments WHERE entity_id=$1',[memoryId])).rows[0].anchor_valid).toBe(false);
+    });
+    it('rolls back earlier rows when a later remote reply is oversized', async () => {
+      await expect(transaction([{ ...remote, replies: [{ id: 'huge', author: 'Other', createdTime: '', content: 'x'.repeat(5001) }] }])).rejects.toThrow('5000');
+      expect((await client.query('SELECT * FROM comments WHERE entity_id=$1',[memoryId])).rows).toHaveLength(0);
+      expect((await client.query('SELECT * FROM google_comment_sources')).rows).toHaveLength(0);
+    });
+    it('imports every fetched comment and rolls back the memory if reconciliation fails', async () => {
+      vi.spyOn(googleService, 'checkGoogleStatus').mockResolvedValue({ available: true });
+      vi.spyOn(googleService, 'fetchGoogleDoc').mockResolvedValue({ id: 'doc', title: 'Imported history', content: 'unique quote', url: 'https://example.com' });
+      vi.spyOn(googleService, 'localizeDocImages').mockResolvedValue('unique quote');
+      const comments = vi.spyOn(googleService, 'fetchDocComments').mockResolvedValue(
+        Array.from({ length: 27 }, (_, index) => ({ ...remote, id: String(index), content: `Remote ${index}` })));
+      const imported = await app.inject({ method: 'POST', url: '/api/google/docs/abcdefghijklmnopqrstuvwxyz123456/import', payload: { doc_id: 'doc', project_id: projectId, handle: 'complete-google-history' } });
+      expect(imported.statusCode, imported.payload).toBe(200);
+      const stored = await client.query('SELECT COUNT(*) AS count FROM google_comment_sources');
+      expect(Number(stored.rows[0].count)).toBe(27);
+      comments.mockResolvedValue([{ ...remote, replies: [{ id: 'huge', author: 'Other', content: 'x'.repeat(5001), createdTime: '' }] }]);
+      const failed = await app.inject({ method: 'POST', url: '/api/google/docs/abcdefghijklmnopqrstuvwxyz123456/import', payload: { doc_id: 'doc', project_id: projectId, handle: 'failed-google-history' } });
+      expect(failed.statusCode).toBe(422);
+      expect((await client.query("SELECT id FROM memories WHERE handle='failed-google-history'")).rows).toHaveLength(0);
+    });
+    it('leaves pool capacity for helpers when distinct memories sync together', async () => {
+      const ids = [memoryId];
+      for (let index = 0; index < 3; index++) {
+        const result = await app.inject({ method: 'POST', url: `/api/projects/${projectId}/memories?compact=false`, payload: { handle: `concurrent-${index}`, title: `Concurrent ${index}`, content: 'before', type: 'user-note' } });
+        ids.push(result.json().memory.id);
+      }
+      for (const id of ids) await client.query(`INSERT INTO memory_metadata(memory_id,metadata_id,value)
+        SELECT $1,id,CASE field WHEN 'external-source-type' THEN 'google-doc' WHEN 'external-source-id' THEN 'doc' ELSE 'https://docs.google.com/document/d/doc/edit' END
+        FROM metadata WHERE entity_type='memory' AND field IN ('external-source-type','external-source-id','external-source-url')`, [id]);
+      vi.spyOn(googleService, 'checkGoogleStatus').mockResolvedValue({ available: true });
+      let unblock!: () => void;
+      let allStarted!: () => void;
+      let started = 0;
+      const entered = new Promise<void>(resolve => { allStarted = resolve; });
+      const gate = new Promise<void>(resolve => { unblock = resolve; });
+      vi.spyOn(googleService, 'fetchGoogleDoc').mockImplementation(async () => {
+        if (++started === 4) allStarted();
+        await gate; return { id: 'doc', title: 'Remote', content: 'remote', url: 'https://example.com' };
+      });
+      vi.spyOn(googleService, 'fetchDocComments').mockResolvedValue([]);
+      const localization = vi.spyOn(googleService, 'localizeDocImages').mockImplementation(async () => {
+        expect((await querySingle<{ value: number }>('SELECT 1 AS value'))?.value).toBe(1);
+        return 'remote';
+      });
+      const requests = ids.map(id => app.inject({ method: 'POST', url: `/api/memories/${id}/sync-external`, payload: {} }).then(result => result));
+      await entered;
+      try {
+        const rejected = await app.inject({ method: 'POST', url: `/api/memories/${memoryId}/sync-external`, payload: {} });
+        expect(rejected.statusCode).toBe(429);
+      } finally { unblock(); }
+      expect((await Promise.all(requests)).every(result => result.statusCode === 200)).toBe(true);
+      expect(localization).toHaveBeenCalledTimes(4);
+    });
+    it('rejects overlapping syncs before fetching and preserves content on fetch failure', async () => {
+      await client.query(`INSERT INTO memory_metadata(memory_id,metadata_id,value)
+        SELECT $1,id,CASE field WHEN 'external-source-type' THEN 'google-doc' WHEN 'external-source-id' THEN 'doc' ELSE 'https://docs.google.com/document/d/doc/edit' END
+        FROM metadata WHERE entity_type='memory' AND field IN ('external-source-type','external-source-id','external-source-url')`, [memoryId]);
+      vi.spyOn(googleService, 'checkGoogleStatus').mockResolvedValue({ available: true });
+      let unblock!: () => void;
+      let started!: () => void;
+      const entered = new Promise<void>(resolve => { started = resolve; });
+      const gate = new Promise<void>(resolve => { unblock = resolve; });
+      const fetch = vi.spyOn(googleService, 'fetchGoogleDoc').mockImplementation(async () => {
+        started(); await gate; return { id: 'doc', title: 'Remote title', content: 'remote document', url: 'https://example.com' };
+      });
+      vi.spyOn(googleService, 'fetchDocComments').mockResolvedValue([]);
+      vi.spyOn(googleService, 'localizeDocImages').mockResolvedValue('remote document');
+      const first = app.inject({ method: 'POST', url: `/api/memories/${memoryId}/sync-external`, payload: {} }).then(result => result);
+      await entered;
+      try {
+        const others = await Promise.all(Array.from({length: 22}, () => app.inject({ method: 'POST', url: `/api/memories/${memoryId}/sync-external`, payload: {} })));
+        expect(others.every(result => [409,429].includes(result.statusCode))).toBe(true);
+      } finally { unblock(); }
+      expect((await first).statusCode).toBe(200);
+      expect(fetch).toHaveBeenCalledTimes(1);
+      vi.mocked(googleService.fetchDocComments).mockRejectedValue(new Error('Failed to fetch comments: later page'));
+      const failed = await app.inject({ method: 'POST', url: `/api/memories/${memoryId}/sync-external`, payload: {} });
+      expect(failed.statusCode).toBe(502);
+      expect((await client.query('SELECT content FROM memories WHERE id=$1',[memoryId])).rows[0].content).toBe('remote document');
+    });
+  });
+
 });

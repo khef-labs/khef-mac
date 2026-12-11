@@ -7,7 +7,7 @@ process.env.DATABASE_URL = TEST_DATABASE_URL;
 import { seedTriggers } from '../../db/seed/triggers';
 
 // Verifies the trigger seeder honors decision memory
-// trigger-reseed-preservation-policy (019e752d-64a3-7c72-9b90-5907e1fb7330):
+// trigger-reseed-preservation-policy (00000000-0000-7000-8000-e91293dfe4f4):
 // on reseed, refresh only seed-owned identity/docs/wiring fields and preserve
 // every user-tunable runtime field. Tests use the real seed file
 // auto-consolidate-summaries.md (its definition is present in the test DB).

@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { parseClaudeSession, measureClaudeContentComposition, measureToolResultChars } from '../../src/services/session-sync';
+import { ARTIFACT_CONTINUATION } from '../fixtures/claude-artifact-continuation';
 
 // Context composition counters: how much of the loaded context window a session
 // summary can see (text, thinking, tool-call inputs) vs cannot (tool results,
@@ -38,6 +39,11 @@ function user(ts: string, content: unknown) {
 const CONTINUATION = 'This session is being continued from a previous conversation that ran out of context. Summary: earlier work.';
 
 describe('measureClaudeContentComposition', () => {
+  it('accepts artifact notices in string and text-block prompts but not quotes', () => {
+    expect(measureClaudeContentComposition(ARTIFACT_CONTINUATION).isContinuation).toBe(true);
+    expect(measureClaudeContentComposition([{type:'text',text:ARTIFACT_CONTINUATION}]).isContinuation).toBe(true);
+    expect(measureClaudeContentComposition(`Quoted:\n${ARTIFACT_CONTINUATION}`).isContinuation).toBe(false);
+  });
   it('counts text, thinking, and tool-call inputs as prose and tool_result payloads as tool chars', () => {
     const comp = measureClaudeContentComposition([
       { type: 'text', text: 'hello' },                       // 5
@@ -83,7 +89,7 @@ describe('parseClaudeSession: context composition counters', () => {
     expect(parsed.usage.contextToolResultChars).toBe(500);
   });
 
-  it('resets both counters at a /compact continuation prompt so they describe the current window only', async () => {
+  it.each([CONTINUATION, ARTIFACT_CONTINUATION])('resets counters at plain and artifact-prefixed continuation prompts (%s)', async continuation => {
     const filePath = writeJsonl([
       user('2026-09-08T20:00:00.000Z', 'before compact'),
       assistant('2026-09-08T20:00:10.000Z', [
@@ -93,7 +99,7 @@ describe('parseClaudeSession: context composition counters', () => {
         { type: 'tool_result', tool_use_id: 't1', content: 'B'.repeat(9000) },
       ]),
       // /compact happens here; Claude Code injects the continuation prompt.
-      user('2026-09-08T20:10:00.000Z', CONTINUATION),
+      user('2026-09-08T20:10:00.000Z', continuation),
       assistant('2026-09-08T20:10:10.000Z', [{ type: 'text', text: 'resuming' }]),        // prose 8
       user('2026-09-08T20:10:20.000Z', [
         { type: 'tool_result', tool_use_id: 't1', content: 'C'.repeat(30) },              // tool 30
@@ -101,7 +107,7 @@ describe('parseClaudeSession: context composition counters', () => {
     ]);
     const parsed = await parseClaudeSession(filePath);
     // The continuation prompt itself is in the new window, so it counts as prose.
-    expect(parsed.usage.contextProseChars).toBe(CONTINUATION.length + 8);
+    expect(parsed.usage.contextProseChars).toBe(continuation.length + 8);
     expect(parsed.usage.contextToolResultChars).toBe(30);
   });
 

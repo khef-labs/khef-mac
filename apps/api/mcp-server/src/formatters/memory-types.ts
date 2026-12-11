@@ -20,7 +20,8 @@ export function formatMemoryTypes(data: any): string {
     const builtIn = t.built_in ? 'built-in' : 'custom';
     const count = t.memory_count ?? t.count ?? '';
     const countStr = count !== '' ? `, ${count} memories` : '';
-    const parent = t.parent_name ? ` (child of ${t.parent_name})` : '';
+    const parentName = t.parent_type || t.parent_name;
+    const parent = parentName ? ` (child of ${parentName}; requires parent_type='${parentName}')` : ' (standalone)';
     const desc = t.description ? `  ${t.description}` : '';
 
     lines.push(`- **${t.type || t.name}** (${builtIn}${countStr})${parent}`);

@@ -23,10 +23,10 @@ import { getTodayUsage } from '../../src/services/usage';
 import { recordKdagPromptUsage } from '../../src/services/kdag-executor';
 import { clearNotification, getNotification, listNotifications, raiseNotification } from '../../src/services/notifications';
 
-const SESSION_UUID = 'd4110000-1111-4222-8333-444455556666';
-const OLD_SESSION_UUID = 'd4110000-1111-4222-8333-444455556667';
-const CODEX_SESSION_UUID = 'd4110000-1111-4222-8333-444455556668';
-const KDAG_USAGE_UUID = 'd4110000-1111-4222-8333-444455556669';
+const SESSION_UUID = '00000000-0000-7000-8000-b875a9442ef5';
+const OLD_SESSION_UUID = '00000000-0000-7000-8000-8acbc68fdddd';
+const CODEX_SESSION_UUID = '00000000-0000-7000-8000-55e63bf6c623';
+const KDAG_USAGE_UUID = '00000000-0000-7000-8000-2aa48dc57c4c';
 
 function assistantTurn(timestamp: string, input: number, output: number): string {
   return JSON.stringify({

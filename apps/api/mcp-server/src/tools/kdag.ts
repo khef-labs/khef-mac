@@ -169,13 +169,13 @@ export const tools: Tool[] = [
   {
   name: "get_job_definition",
   description:
-    "Get a kdag pipeline definition by key. Returns full details including ordered steps (with type, agent, input wiring, config) and declared inputs.",
+    "Get a kdag pipeline definition by key or UUID. Pass either value in key. Returns full details including ordered steps (with type, agent, input wiring, config) and declared inputs.",
   inputSchema: {
     type: "object",
     properties: {
       key: {
         type: "string",
-        description: "Definition key (e.g., 'session-summary', 'custom', 'chained-refinement')",
+        description: "Definition key (e.g., 'session-summary') or definition UUID",
       },
     },
     required: ["key"],

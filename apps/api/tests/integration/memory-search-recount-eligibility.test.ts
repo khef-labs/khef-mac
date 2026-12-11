@@ -62,7 +62,7 @@ describe('Memory search — zero-result recount honors every filter', () => {
     const add = async (handle: string, title: string, content: string) => {
       const res = await app.inject({
         method: 'POST', url: `/api/projects/${projectId}/memories`,
-        payload: { handle, title, content, type: 'context' },
+        payload: { handle, title, content, type: 'context', parent_type: 'knowledge' },
       });
       return JSON.parse(res.payload).memory.id as string;
     };

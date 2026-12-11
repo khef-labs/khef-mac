@@ -96,7 +96,7 @@ describe('Memory search — authority weighting', () => {
 
     const add = async (handle: string, title: string, content: string, type = 'context') => {
       await app.inject({
-        method: 'POST', url: `/api/projects/${projectId}/memories`, payload: { handle, title, content, type },
+        method: 'POST', url: `/api/projects/${projectId}/memories`, payload: { handle, title, content, type, ...(['context', 'pattern', 'commands'].includes(type) ? { parent_type: 'knowledge' } : {}) },
       });
     };
 
@@ -199,7 +199,7 @@ describe('Memory search — authority weighting', () => {
   // Local helper so the closed-status test can add its own fixture.
   async function add2(handle: string, title: string, content: string, type: string) {
     await app.inject({
-      method: 'POST', url: `/api/projects/${projectId}/memories`, payload: { handle, title, content, type },
+      method: 'POST', url: `/api/projects/${projectId}/memories`, payload: { handle, title, content, type, ...(['context', 'pattern', 'commands'].includes(type) ? { parent_type: 'knowledge' } : {}) },
     });
   }
 });

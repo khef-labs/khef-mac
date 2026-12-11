@@ -1,10 +1,15 @@
 import { useState, useEffect, useCallback, useRef } from 'preact/hooks'
 import { loadStore, saveStore } from '../lib/store'
+import { htmlToSpeechText } from '../lib/speech-text'
+
+type SpeechFormat = 'markdown' | 'html' | 'text'
 
 export interface SpeechSynthesisState {
   isSupported: boolean
   isSpeaking: boolean
   isPaused: boolean
+  isPreparing: boolean
+  error: string | null
   voices: SpeechSynthesisVoice[]
   selectedVoice: SpeechSynthesisVoice | null
   rate: number
@@ -15,8 +20,8 @@ export interface SpeechSynthesisState {
 }
 
 export interface UseSpeechSynthesisReturn extends SpeechSynthesisState {
-  speak: (text: string) => void
-  speakFrom: (text: string, fromSnippet: string) => void
+  speak: (text: string | Promise<string>, format?: SpeechFormat) => void
+  speakFrom: (text: string, fromSnippet: string, format?: SpeechFormat) => void
   pause: () => void
   resume: () => void
   stop: () => void
@@ -213,6 +218,8 @@ export function useSpeechSynthesis(): UseSpeechSynthesisReturn {
   const [isSupported] = useState(() => typeof window !== 'undefined' && 'speechSynthesis' in window)
   const [isSpeaking, setIsSpeaking] = useState(false)
   const [isPaused, setIsPaused] = useState(false)
+  const [isPreparing, setIsPreparing] = useState(false)
+  const [error, setError] = useState<string | null>(null)
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([])
   const [selectedVoice, setSelectedVoice] = useState<SpeechSynthesisVoice | null>(null)
   const [rate, setRateState] = useState(() => loadStore().tts.rate)
@@ -325,43 +332,63 @@ export function useSpeechSynthesis(): UseSpeechSynthesisReturn {
     speechSynthesis.speak(utterance)
   }, [selectedVoice, rate, pitch])
 
-  const speak = useCallback((text: string) => {
+  const speak = useCallback((text: string | Promise<string>, format: SpeechFormat = 'markdown') => {
     if (!isSupported) return
 
     // Stop any current speech and invalidate stale callbacks
-    generationRef.current++
+    const generation = ++generationRef.current
     speechSynthesis.cancel()
-
-    // Prepare text and split into chunks
-    const cleanText = stripMarkdown(text)
-    const newChunks = splitIntoChunks(cleanText)
-    chunksRef.current = newChunks
-    currentChunkRef.current = 0
-    setChunks(newChunks)
-
-    if (newChunks.length === 0) {
-      setIsSpeaking(false)
-      setIsPaused(false)
-      setCurrentChunkIndex(-1)
-      setSpokenCharIndex(-1)
-      return
-    }
-
-    setIsSpeaking(true)
+    setError(null)
     setIsPaused(false)
-    speakNextChunk()
+    setIsSpeaking(true)
+    setIsPreparing(typeof text !== 'string')
+    chunksRef.current = []
+    setChunks([])
+    setCurrentChunkIndex(-1)
+    setSpokenCharIndex(-1)
+
+    Promise.resolve(text).then(value => {
+      if (generation !== generationRef.current) return
+      setIsPreparing(false)
+      // Already-extracted HTML text must not pass through Markdown cleanup,
+      // which removes meaningful slashes, underscores, URLs, and similar text.
+      const cleanText = format === 'html' ? htmlToSpeechText(value) : format === 'text' ? value.trim() : stripMarkdown(value)
+      const newChunks = splitIntoChunks(cleanText)
+      chunksRef.current = newChunks
+      currentChunkRef.current = 0
+      setChunks(newChunks)
+
+      if (newChunks.length === 0) {
+        setIsSpeaking(false)
+        setIsPaused(false)
+        setCurrentChunkIndex(-1)
+        setSpokenCharIndex(-1)
+        return
+      }
+
+      setIsSpeaking(true)
+      setIsPaused(false)
+      speakNextChunk()
+    }).catch(reason => {
+      if (generation !== generationRef.current) return
+      setIsPreparing(false)
+      setIsSpeaking(false)
+      setError(reason instanceof Error ? reason.message : 'Could not prepare this content for playback.')
+    })
   }, [isSupported, speakNextChunk])
 
   // Jump to the chunk containing `fromSnippet` (plain text from a DOM block).
   // Uses a short delay between cancel() and speak() to work around a Chrome bug
   // where cancel + immediate speak fails to stop the old utterance.
-  const speakFrom = useCallback((text: string, fromSnippet: string) => {
+  const speakFrom = useCallback((text: string, fromSnippet: string, format: SpeechFormat = 'markdown') => {
     if (!isSupported) return
 
     generationRef.current++
     speechSynthesis.cancel()
+    setIsPreparing(false)
+    setError(null)
 
-    const cleanText = stripMarkdown(text)
+    const cleanText = format === 'html' ? htmlToSpeechText(text) : format === 'text' ? text.trim() : stripMarkdown(text)
     const newChunks = splitIntoChunks(cleanText)
 
     if (newChunks.length === 0) return
@@ -404,10 +431,10 @@ export function useSpeechSynthesis(): UseSpeechSynthesisReturn {
   }, [isSupported, speakNextChunk])
 
   const pause = useCallback(() => {
-    if (!isSupported || !isSpeaking) return
+    if (!isSupported || !isSpeaking || isPreparing) return
     speechSynthesis.pause()
     setIsPaused(true)
-  }, [isSupported, isSpeaking])
+  }, [isSupported, isSpeaking, isPreparing])
 
   const resume = useCallback(() => {
     if (!isSupported || !isPaused) return
@@ -426,6 +453,8 @@ export function useSpeechSynthesis(): UseSpeechSynthesisReturn {
     setSpokenCharIndex(-1)
     setIsSpeaking(false)
     setIsPaused(false)
+    setIsPreparing(false)
+    setError(null)
   }, [isSupported])
 
   const setVoice = useCallback((voice: SpeechSynthesisVoice) => {
@@ -442,6 +471,8 @@ export function useSpeechSynthesis(): UseSpeechSynthesisReturn {
     isSupported,
     isSpeaking,
     isPaused,
+      isPreparing,
+      error,
     voices,
     selectedVoice,
     rate,

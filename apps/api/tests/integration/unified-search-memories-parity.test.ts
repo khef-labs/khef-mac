@@ -125,7 +125,7 @@ describe('unified_search memories leg — parity with the hybrid route', () => {
   const add = async (project: string, handle: string, title: string, content: string) => {
     const res = await app.inject({
       method: 'POST', url: `/api/projects/${project}/memories`,
-      payload: { handle, title, content, type: 'context' },
+      payload: { handle, title, content, type: 'context', parent_type: 'knowledge' },
     });
     expect(res.statusCode).toBe(201);
     ids[handle] = JSON.parse(res.payload).memory.id;
@@ -188,7 +188,7 @@ describe('unified_search memories leg — parity with the hybrid route', () => {
       const response = await app.inject({ method: 'GET', url: '/api/search?q=widget' });
       expect(response.statusCode).toBe(200);
       const body = JSON.parse(response.payload);
-      expect(body.meta.backends).toEqual(['memories', 'source_code', 'commits', 'sessions', 'docs']);
+      expect(body.meta.backends).toEqual(['collections', 'memories', 'source_code', 'commits', 'sessions', 'docs']);
       expect(body).not.toHaveProperty('slack');
     });
 

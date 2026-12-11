@@ -1,10 +1,11 @@
 import { useState, useEffect, useCallback, useMemo } from 'preact/hooks'
-import { useLocation } from 'wouter-preact'
+import { useLocation, useSearch, Link } from 'wouter-preact'
 import {
   ChevronUp, ChevronDown, Pencil, X, Plus, Search, Trash2, Check, Layers, ChevronRight,
 } from 'lucide-preact'
 import {
   getCollection,
+  collectionPageUrl,
   updateCollection,
   createCollection,
   deleteCollection,
@@ -70,6 +71,15 @@ interface SearchResult {
 
 export function CollectionPage({ projectId, collectionId }: Props) {
   const [, setLocation] = useLocation()
+  const search = useSearch()
+  const context = new URLSearchParams(search)
+  const fromTeam = context.get('from_team') || ''
+  const teamHome = projectId.startsWith('team:')
+  const ownerBack = teamHome ? `/teams/${projectId.slice(5)}?view=space` : `/projects/${projectId}/collections`
+  const contextBack = /^[0-9a-f-]{36}$/i.test(fromTeam) ? `/teams/${fromTeam}?${new URLSearchParams({ view: 'space',
+    space_q: context.get('space_q') || '', space_mode: context.get('space_mode') || 'keyword' })}` : null
+  const collectionUrl = (id: string) => collectionPageUrl(projectId,id) + (fromTeam ? '?' + context.toString() : '')
+
   const { showToast } = useToast()
   const [collection, setCollection] = useState<CollectionDetail | null>(null)
   const [parentCollection, setParentCollection] = useState<{ id: string; name: string } | null>(null)
@@ -206,7 +216,7 @@ export function CollectionPage({ projectId, collectionId }: Props) {
     setIsSearching(true)
     try {
       const res = await searchMemories({
-        project_id: projectId,
+        project_id: teamHome ? undefined : projectId,
         q,
         limit: 10,
         compact: true,
@@ -315,7 +325,7 @@ export function CollectionPage({ projectId, collectionId }: Props) {
   const handleMemoryClick = (memoryId: string) => {
     if (!collection) return
     const ids = filteredMemories.map((m) => m.id)
-    const source = `/projects/${projectId}/collections/${collectionId}`
+    const source = collectionUrl(collectionId)
     setNavContext(ids, memoryId, source)
     setLocation(`/memories/${memoryId}?context=collection&contextId=${collectionId}`)
   }
@@ -342,11 +352,11 @@ export function CollectionPage({ projectId, collectionId }: Props) {
     if (!mem || mem.type === type) return
     try {
       // Resolve a valid status for the new type
-      const data = await getProjectMemoryTypes(projectId)
+      const data = await getProjectMemoryTypes(mem.project_id || projectId)
       const info = data?.memory_types.find((t: any) => t.type === type)
       const statusValues = info?.statuses?.map((s: any) => s.value).filter(Boolean) || []
       const nextStatus = statusValues.includes(mem.status) ? mem.status : statusValues[0] || mem.status
-      await updateMemory(projectId, memoryId, { type: type as any, status: nextStatus as any })
+      await updateMemory(mem.project_id || projectId, memoryId, { type: type as any, status: nextStatus as any })
       setCollection({
         ...collection,
         memories: collection.memories.map((m) =>
@@ -362,7 +372,7 @@ export function CollectionPage({ projectId, collectionId }: Props) {
   const handleContextStatusChange = async (memoryId: string, status: string) => {
     if (!collection) return
     try {
-      await updateMemoryStatus(projectId, memoryId, status)
+      await updateMemoryStatus(collection.memories.find(row => row.id===memoryId)?.project_id || projectId, memoryId, status)
       setCollection({
         ...collection,
         memories: collection.memories.map((m) =>
@@ -378,7 +388,7 @@ export function CollectionPage({ projectId, collectionId }: Props) {
   const handleConfirmDelete = async () => {
     if (!collection || !deleteTarget) return
     try {
-      await deleteMemory(projectId, deleteTarget.id)
+      await deleteMemory(deleteTarget.project_id || projectId, deleteTarget.id)
       setCollection({
         ...collection,
         memories: collection.memories.filter((m) => m.id !== deleteTarget.id),
@@ -398,9 +408,9 @@ export function CollectionPage({ projectId, collectionId }: Props) {
       await deleteCollection(projectId, collectionId)
       showToast('Collection deleted')
       if (parentCollection) {
-        setLocation(`/projects/${projectId}/collections/${parentCollection.id}`)
+        setLocation(collectionUrl(parentCollection.id))
       } else {
-        setLocation(`/projects/${projectId}/collections`)
+        setLocation(ownerBack)
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to delete collection')
@@ -460,17 +470,18 @@ export function CollectionPage({ projectId, collectionId }: Props) {
   return (
     <div class={collection.view_mode === 'board' ? styles.pageWide : styles.page}>
       <header class={styles.header}>
+        {contextBack && <Link href={contextBack}>← Back to Team Space</Link>}
         <nav class={styles.breadcrumb}>
           <a
-            href={`/projects/${projectId}`}
-            onClick={(e) => { e.preventDefault(); setLocation(`/projects/${projectId}`) }}
+            href={teamHome ? `/teams/${projectId.slice(5)}?view=space` : `/projects/${projectId}`}
+            onClick={(e) => { e.preventDefault(); setLocation(teamHome ? `/teams/${projectId.slice(5)}?view=space` : `/projects/${projectId}`) }}
           >
-            Project
+            {teamHome ? 'Team' : 'Project'}
           </a>
           <span class={styles.breadcrumbSep}>/</span>
           <a
-            href={`/projects/${projectId}/collections`}
-            onClick={(e) => { e.preventDefault(); setLocation(`/projects/${projectId}/collections`) }}
+            href={ownerBack}
+            onClick={(e) => { e.preventDefault(); setLocation(ownerBack) }}
           >
             Collections
           </a>
@@ -478,8 +489,8 @@ export function CollectionPage({ projectId, collectionId }: Props) {
             <>
               <span class={styles.breadcrumbSep}>/</span>
               <a
-                href={`/projects/${projectId}/collections/${parentCollection.id}`}
-                onClick={(e) => { e.preventDefault(); setLocation(`/projects/${projectId}/collections/${parentCollection.id}`) }}
+                href={collectionUrl(parentCollection.id)}
+                onClick={(e) => { e.preventDefault(); setLocation(collectionUrl(parentCollection.id)) }}
               >
                 {parentCollection.name}
               </a>
@@ -487,6 +498,9 @@ export function CollectionPage({ projectId, collectionId }: Props) {
           )}
         </nav>
 
+        {collection.home && <p>Home: <Link href={collection.home.url}>{collection.home.name}</Link></p>}
+        {Boolean(collection.teams?.length) && <nav aria-label="Collection teams">{collection.teams?.map(team =>
+          <Link key={team.id} href={`/teams/${team.id}?view=space`}>{team.name}{team.relationship==='owner' ? ' · Owner' : ''}{' '}</Link>)}</nav>}
         <div class={styles.titleRow}>
           {isEditingName ? (
             <div class={styles.editRow}>
@@ -646,9 +660,9 @@ export function CollectionPage({ projectId, collectionId }: Props) {
           {collection.children?.map(child => (
             <a
               key={child.id}
-              href={`/projects/${projectId}/collections/${child.id}`}
+              href={collectionUrl(child.id)}
               class={styles.childChip}
-              onClick={(e) => { e.preventDefault(); setLocation(`/projects/${projectId}/collections/${child.id}`) }}
+              onClick={(e) => { e.preventDefault(); setLocation(collectionUrl(child.id)) }}
             >
               <span class={styles.childChipName}>{child.name}</span>
               <span class={styles.childChipCount}>{child.memory_count}</span>
@@ -877,7 +891,7 @@ export function CollectionPage({ projectId, collectionId }: Props) {
       {contextMenu && (
         <CollectionCardMenu
           memory={contextMenu.memory}
-          projectId={projectId}
+          projectId={contextMenu.memory.project_id || projectId}
           position={contextMenu.position}
           onChangeType={handleContextTypeChange}
           onChangeStatus={handleContextStatusChange}

@@ -5,11 +5,28 @@
   left: var(--app-sidebar-width, 240px);
   right: 0;
   bottom: var(--page-meta-footer-height, 36px); /* room for PageMetaFooter bar; 0 when hidden */
-  display: flex;
+  display: grid;
+  grid-template-columns: auto 4px minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
   align-items: stretch;
   background: var(--bg);
   overflow: hidden;
   z-index: 1;
+}
+
+.pageHeader {
+  grid-column: 1 / -1;
+  padding: 16px 20px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.pageTitle {
+  margin: 0;
+  color: var(--fg);
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 28px;
 }
 
 /* ── Sidebar ── */
@@ -18,12 +35,44 @@
   min-width: 160px;
   max-width: 500px;
   display: grid;
-  grid-template-rows: auto 1fr auto auto;
+  grid-template-rows: auto minmax(0, 1fr);
   background: var(--surface);
   border-right: 1px solid var(--border);
   overflow: hidden;
   flex-shrink: 0;
 }
+
+.sidebarTabs {
+  display: flex;
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+}
+
+.sidebarTab {
+  flex: 1 0 auto;
+  background: none;
+  border: none;
+  border-bottom: 2px solid transparent;
+  padding: 10px 8px;
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.sidebarTab:hover { color: var(--fg); background: var(--border-subtle); }
+.sidebarTabActive { color: var(--accent); border-bottom-color: var(--accent); }
+.sidebarTab:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
+
+.sidebarPanel {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+.sidebarPanel[hidden] { display: none; }
+.sidebarPanel > .savedQueriesPanel,
+.sidebarPanel > .scriptsSection { flex: 1; }
 
 .sidebarResizeHandle {
   width: 4px;
@@ -104,17 +153,11 @@
 .treeFilterClear:hover { color: var(--fg); }
 
 .treeSection {
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
   padding: var(--space-1) 0;
 }
-
-.sidebarDivider {
-  height: 4px;
-  background: var(--border);
-  cursor: row-resize;
-  transition: background var(--transition-fast);
-}
-.sidebarDivider:hover { background: var(--accent); }
 
 .scriptsSection {
   display: flex;

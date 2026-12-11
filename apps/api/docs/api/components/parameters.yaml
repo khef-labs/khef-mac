@@ -14,7 +14,7 @@ ProjectIdPath:
   schema:
     type: string
     format: uuid
-  example: 019b678e-207f-7c8f-87ba-3654f4e1b68b
+  example: 00000000-0000-7000-8000-71509d8a61bb
 MemoryId:
   name: memoryId
   in: path
@@ -23,7 +23,7 @@ MemoryId:
   schema:
     type: string
     format: uuid
-  example: 019ba4e7-fc0e-7a9d-ab22-e8b75654162f
+  example: 00000000-0000-7000-8000-9057b2f49024
 RelationId:
   name: relationId
   in: path

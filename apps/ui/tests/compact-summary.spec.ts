@@ -1,8 +1,8 @@
 import { test, expect, type Page } from '@playwright/test'
 import { expectNoVisibleErrors } from './utils/test-helpers'
 
-const SESSION = '78abc035-dcb1-420d-89cd-7617b469e1b6'
-const SNAPSHOT = '01a09c8c-21b2-730f-9cff-8a4ec5a42caf'
+const SESSION = '00000000-0000-7000-8000-f5965e638a77'
+const SNAPSHOT = '00000000-0000-7000-8000-0d522d621ab2'
 const json = (body: unknown, status = 200) => ({ status, contentType: 'application/json', body: JSON.stringify(body) })
 
 async function fixture(page: Page, assistant: string, available = true) {
@@ -19,7 +19,7 @@ async function fixture(page: Page, assistant: string, available = true) {
       id: SESSION, nickname: 'compactfixture', message_count: 10, status: 'active',
       started_at: '2026-10-21T10:00:00Z', ended_at: '2026-10-21T11:00:00Z',
       file_path: `/tmp/${SESSION}.jsonl`,
-      project: { id: '019bfb22-c7f9-7fa8-8383-9da68a0620aa', handle: 'khef', name: 'khef', display_name: 'Khef' },
+      project: { id: '00000000-0000-7000-8000-d8e010a2a2c0', handle: 'khef', name: 'khef', display_name: 'Khef' },
       assistant: { handle: assistant, name: assistant },
     }, chunks: [],
   }
@@ -36,7 +36,7 @@ async function fixture(page: Page, assistant: string, available = true) {
   await page.route('**/api/sessions/*/compactions', route => route.fulfill(json({ compactions: [] })))
   await page.route('**/api/sessions/*/summary/trash', route => route.fulfill(json({ trash: [] })))
   await page.route('**/api/active-sessions*', route => route.fulfill(json({ sessions: [] })))
-  await page.route(`**/api/sessions/${SESSION}?*`, route => route.fulfill(json(detail)))
+  await page.route(new RegExp(`/api/sessions/${SESSION}(?:\\?.*)?$`), route => route.fulfill(json(detail)))
   await page.route(`**/api/sessions/${SESSION}/compact-summary`, async route => {
     if (route.request().method() === 'POST') {
       posts++

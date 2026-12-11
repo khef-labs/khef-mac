@@ -6,6 +6,7 @@ import { TEST_DATABASE_URL } from '../setup';
 process.env.DATABASE_URL = TEST_DATABASE_URL;
 
 import sessionSearchRoutes from '../../src/routes/session-search';
+import { ARTIFACT_CONTINUATION } from '../fixtures/claude-artifact-continuation';
 
 // Four seeded sessions covering the filter matrix:
 //   LABELED   — nickname + summary + many messages
@@ -83,6 +84,38 @@ describe('GET /api/sessions — unnamed-session filters', () => {
     expect(ids).not.toContain(NO_SUM);
     expect(ids).toContain(BARE_STUB);
     expect(ids).toContain(EMPTY_SUM);
+  });
+
+  it.each(['This session is being continued',ARTIFACT_CONTINUATION])('reports messages after the latest compaction without counting the marker (%s)', async continuation => {
+    await client.query(
+      `INSERT INTO session_chunks (session_id, chunk_index, content, message_count) VALUES
+         ($1, 0, 'before', 4), ($1, 1, $2, 3), ($1, 2, 'later', 5)`,
+      [LABELED,`User: ${continuation}`]
+    );
+    await client.query(
+      `INSERT INTO session_compactions (session_id, chunk_index, kind, content)
+       VALUES ($1, 1, 'continuation', 'marker')`, [LABELED]
+    );
+    const response = await app.inject({ method: 'GET', url: `/api/sessions?session_id=${LABELED}` });
+    expect(response.statusCode).toBe(200);
+    const session = JSON.parse(response.payload).sessions[0];
+    expect(session.message_count).toBe(50);
+    expect(session.messages_since_compaction).toBe(7);
+  });
+
+  it.each(['This session is being continued',ARTIFACT_CONTINUATION])('leaves the count unavailable when turns precede its marker (%s)', async continuation => {
+    await client.query(
+      `INSERT INTO session_chunks (session_id, chunk_index, content, message_count)
+       VALUES ($1, 0, $2, 3)`,
+      [LABELED, `User: earlier\n\nUser: ${continuation}\n\nAssistant: later`]
+    );
+    await client.query(
+      `INSERT INTO session_compactions (session_id, chunk_index, kind, content)
+       VALUES ($1, 0, 'continuation', 'User: This session is being continued')`, [LABELED]
+    );
+    const response = await app.inject({ method: 'GET', url: `/api/sessions?session_id=${LABELED}` });
+    expect(response.statusCode).toBe(200);
+    expect(JSON.parse(response.payload).sessions[0].messages_since_compaction).toBeNull();
   });
 
   it('filters compose (no_summary + no_nickname + max_messages)', async () => {

@@ -73,7 +73,6 @@ test.describe('Collection Page — Sort Bar', () => {
 
   test('should render sort bar with all fields', async ({ page }) => {
     await page.goto(`/projects/${projectId}/collections/${collectionId}`)
-    await page.waitForLoadState('networkidle')
 
     await expect(page.getByTestId('sort-bar--position')).toBeVisible()
     await expect(page.getByTestId('sort-bar--title')).toBeVisible()
@@ -88,7 +87,6 @@ test.describe('Collection Page — Sort Bar', () => {
 
   test('should default to Order sort with active styling', async ({ page }) => {
     await page.goto(`/projects/${projectId}/collections/${collectionId}`)
-    await page.waitForLoadState('networkidle')
 
     const orderBtn = page.getByTestId('sort-bar--position')
     await expect(orderBtn).toHaveAttribute('aria-pressed', 'true')
@@ -101,7 +99,6 @@ test.describe('Collection Page — Sort Bar', () => {
 
   test('should sort by title when clicked', async ({ page }) => {
     await page.goto(`/projects/${projectId}/collections/${collectionId}`)
-    await page.waitForLoadState('networkidle')
 
     await page.getByTestId('sort-bar--title').click()
     await expect(page.getByTestId('sort-bar--title')).toHaveAttribute('aria-pressed', 'true')
@@ -119,7 +116,6 @@ test.describe('Collection Page — Sort Bar', () => {
 
   test('should reverse sort direction on second click', async ({ page }) => {
     await page.goto(`/projects/${projectId}/collections/${collectionId}`)
-    await page.waitForLoadState('networkidle')
 
     const titleBtn = page.getByTestId('sort-bar--title')
 
@@ -141,7 +137,6 @@ test.describe('Collection Page — Sort Bar', () => {
 
   test('should hide reorder buttons when not in manual order', async ({ page }) => {
     await page.goto(`/projects/${projectId}/collections/${collectionId}`)
-    await page.waitForLoadState('networkidle')
 
     // In default Order sort, reorder buttons should exist
     const moveBtns = page.locator('button[title="Move up"]')
@@ -160,7 +155,6 @@ test.describe('Collection Page — Sort Bar', () => {
 
   test('should sort by type', async ({ page }) => {
     await page.goto(`/projects/${projectId}/collections/${collectionId}`)
-    await page.waitForLoadState('networkidle')
 
     await page.getByTestId('sort-bar--type').click()
     await expect(page.getByTestId('sort-bar--type')).toHaveAttribute('aria-pressed', 'true')
@@ -178,7 +172,6 @@ test.describe('Collection Page — Sort Bar', () => {
 
   test('should not show sort bar in board view', async ({ page }) => {
     await page.goto(`/projects/${projectId}/collections/${collectionId}`)
-    await page.waitForLoadState('networkidle')
 
     // Sort bar visible in list view
     await expect(page.getByTestId('sort-bar--position')).toBeVisible()
@@ -187,7 +180,6 @@ test.describe('Collection Page — Sort Bar', () => {
     const boardBtn = page.locator('button[title="Board"]')
     if (await boardBtn.isVisible()) {
       await boardBtn.click()
-      await page.waitForLoadState('networkidle')
       // Sort bar should be hidden
       await expect(page.getByTestId('sort-bar--position')).toBeHidden()
     }

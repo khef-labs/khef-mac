@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { KhefClient } from '../../mcp-server/src/clients/khef-client';
 import { handleTool, tools } from '../../mcp-server/src/tools/sessions';
 
-const CHUNK_ID = '5158e674-1227-4e17-ab3a-0d3d81bf577d';
+const CHUNK_ID = '00000000-0000-7000-8000-4c871bc9c789';
 
 class FakeClient extends KhefClient {
   requestedChunkId: string | null = null;

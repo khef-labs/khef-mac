@@ -21,6 +21,16 @@ export async function setupTestDb() {
 
   // Drop all tables if they exist (in dependency order)
   await client.query(`
+      DROP TABLE IF EXISTS url_occurrences CASCADE;
+      DROP TABLE IF EXISTS url_index_documents CASCADE;
+      DROP TABLE IF EXISTS url_index_state CASCADE;
+      DROP TABLE IF EXISTS team_collection_links CASCADE;
+      DROP FUNCTION IF EXISTS invalidate_url_document() CASCADE;
+      DROP FUNCTION IF EXISTS invalidate_url_memory_projections() CASCADE;
+      DROP FUNCTION IF EXISTS reset_url_chunk_projection() CASCADE;
+      DROP FUNCTION IF EXISTS invalidate_url_metadata_definition() CASCADE;
+      DROP FUNCTION IF EXISTS check_team_collection_link() CASCADE;
+      DROP FUNCTION IF EXISTS check_collection_linked_owner() CASCADE;
     DROP TABLE IF EXISTS assistant_chat_messages CASCADE;
     DROP TABLE IF EXISTS assistant_chats CASCADE;
     DROP TABLE IF EXISTS session_identity_summaries CASCADE;
@@ -44,6 +54,7 @@ export async function setupTestDb() {
     DROP TABLE IF EXISTS assistant_chat_messages CASCADE;
     DROP TABLE IF EXISTS assistant_chats CASCADE;
     DROP TABLE IF EXISTS active_sessions CASCADE;
+      DROP TABLE IF EXISTS session_team_projects CASCADE;
     DROP TABLE IF EXISTS session_team_members CASCADE;
     DROP TABLE IF EXISTS session_teams CASCADE;
     DROP TABLE IF EXISTS session_compactions CASCADE;
@@ -74,6 +85,7 @@ export async function setupTestDb() {
     DROP TABLE IF EXISTS configs CASCADE;
     DROP TABLE IF EXISTS assistant_config_paths CASCADE;
     DROP TABLE IF EXISTS assistants CASCADE;
+    DROP TABLE IF EXISTS google_comment_sources CASCADE;
     DROP TABLE IF EXISTS comments CASCADE;
     DROP TABLE IF EXISTS files CASCADE;
     DROP TABLE IF EXISTS memory_metadata CASCADE;
@@ -104,6 +116,7 @@ export async function setupTestDb() {
     DROP FUNCTION IF EXISTS validate_same_project_relation() CASCADE;
     DROP FUNCTION IF EXISTS validate_memory_status_matches_type() CASCADE;
     DROP FUNCTION IF EXISTS enforce_single_level_nesting() CASCADE;
+    DROP SCHEMA IF EXISTS browser CASCADE;
     DROP SCHEMA IF EXISTS kdag CASCADE;
     DROP SCHEMA IF EXISTS kvec CASCADE;
     DROP SCHEMA IF EXISTS dbx CASCADE;
@@ -140,6 +153,7 @@ export async function cleanupTestDb() {
     DROP TABLE IF EXISTS plan_versions CASCADE;
     DROP TABLE IF EXISTS plans CASCADE;
     DROP TABLE IF EXISTS session_embeddings CASCADE;
+    DROP TABLE IF EXISTS google_comment_sources CASCADE;
     DROP TABLE IF EXISTS comments CASCADE;
     DROP TABLE IF EXISTS memory_relations CASCADE;
     DROP TABLE IF EXISTS memory_tags CASCADE;

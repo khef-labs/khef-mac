@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "documents": {
+    "gold-outbound": ["PDOA outbound policy", "PDOA rejects a destination that resolves to internal addresses and rechecks redirects against the public IP guard."],
+    "gold-address-review": ["Review agenda", "Discuss PDOA SSRF private address concerns next week. Owners have not supplied the policy."],
+    "gold-address-ticket": ["Intake queue", "PDOA SSRF private address question forwarded to the team."],
+    "gold-owner": ["PDOA weekly roster", "PDOA weekend coverage moved to the operations desk."],
+    "gold-credential": ["Linden credential renewal", "Linden refreshes the bearer credential sixty seconds before expiration."],
+    "gold-login": ["Linden planning", "Linden OAuth token expiry investigation is on the agenda."],
+    "gold-login-queue": ["Intake triage", "Track Linden OAuth token expiry separately from the sign-in redesign."],
+    "gold-return": ["Marlin browser recovery", "Marlin reuses an already-open page with the same address when reopening a saved window."],
+    "gold-return-extra": ["Marlin session guide", "Restoring a parked tab activates the existing matching URL and skips creating a duplicate."],
+    "gold-copy": ["Marlin storage migration", "Duplicate database records were merged during the Marlin import."],
+    "gold-queue": ["Sorrel queue persistence", "Sorrel writes pending exports to disk before acknowledging receipt. A restart resumes pending exports."],
+    "gold-worker": ["Sorrel worker limits", "Each Sorrel worker handles three exports concurrently."],
+    "gold-press": ["Hearth keyboard controls", "Press Option+C on selected text to open the comment editor. Saving preserves the scroll position."],
+    "gold-pdf": ["Hearth PDF layout", "Exported documents embed the serif font used in the reading view."],
+    "gold-warm": ["Juniper startup", "Juniper warms its index at startup and retries once if the embedding service is unavailable."],
+    "gold-warm-legacy": ["Juniper legacy startup", "The retired legacy startup skipped index warmup."],
+    "gold-beacon-old": ["Beacon schedule", "The Beacon capture interval is hourly."],
+    "gold-beacon-new": ["Beacon schedule", "The Beacon capture interval is hourly."],
+    "gold-ticket-481": ["OPS-481 print spooler", "OPS-481 resolves a stuck print queue by restarting the spooler."],
+    "gold-ticket-4810": ["OPS-4810 invoice export", "OPS-4810 changes the filename used for invoices."]
+  },
+  "queries": [
+    {"id":"network-paraphrase","query":"PDOA SSRF private address","answer":"Reject internal destinations and recheck redirects.","best":["gold-outbound"],"behind":["gold-address-review","gold-address-ticket","gold-owner"]},
+    {"id":"network-direct","query":"PDOA public IP guard","answer":"Recheck redirects against the public IP guard.","best":["gold-outbound"],"behind":["gold-owner"]},
+    {"id":"credential-paraphrase","query":"Linden OAuth token expiry","answer":"Refresh the bearer credential sixty seconds before expiration.","best":["gold-credential"],"behind":["gold-login","gold-login-queue"]},
+    {"id":"credential-direct","query":"Linden bearer credential expiration","answer":"Refresh sixty seconds before expiration.","best":["gold-credential"]},
+    {"id":"restore-equivalents","query":"Marlin restore duplicate tabs","answer":"Reuse the open page with the same URL.","best":["gold-return","gold-return-extra"],"behind":["gold-copy"]},
+    {"id":"restore-natural","query":"what happens when Marlin reopens a saved window","answer":"Reuse an already-open page at the same address.","best":["gold-return","gold-return-extra"],"behind":["gold-copy"]},
+    {"id":"restart-paraphrase","query":"Sorrel queued jobs survive a reboot","answer":"Pending exports are written to disk and resumed after restart.","best":["gold-queue"],"behind":["gold-worker"]},
+    {"id":"queue-direct","query":"Sorrel pending exports disk","answer":"Write pending exports to disk before acknowledgment.","best":["gold-queue"],"behind":["gold-worker"]},
+    {"id":"keyboard-natural","query":"Hearth shortcut to annotate a highlight","answer":"Select text and press Option+C.","best":["gold-press"],"behind":["gold-pdf"]},
+    {"id":"font-natural","query":"what typeface does Hearth use for printed documents","answer":"The export embeds the reading view’s serif font.","best":["gold-pdf"],"behind":["gold-press"]},
+    {"id":"exact-handle","query":"gold-ticket-481","answer":"The OPS-481 spooler record.","best":["gold-ticket-481"],"maxRank":1,"behind":["gold-ticket-4810"]},
+    {"id":"ticket-id","query":"OPS-481","answer":"The stuck print queue, not the invoice-export ticket.","best":["gold-ticket-481"],"maxRank":1,"behind":["gold-ticket-4810"]},
+    {"id":"quoted","query":"\"pending exports\"","answer":"Sorrel persists pending exports.","best":["gold-queue"],"exclude":["gold-worker"]},
+    {"id":"exclusion","query":"Juniper startup -legacy","answer":"Warm the index and retry once.","best":["gold-warm"],"exclude":["gold-warm-legacy"]},
+    {"id":"created-recently","query":"Beacon schedule created recently","answer":"The more recently created of the two otherwise identical records.","best":["gold-beacon-new"],"behind":["gold-beacon-old"]},
+    {"id":"no-match","query":"unobtainiumquokka","answer":"No matching memory.","best":[]}
+  ]
+}

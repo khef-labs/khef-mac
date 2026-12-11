@@ -12,7 +12,10 @@ test.describe('Notifications settings — Triggered jobs card', () => {
     // Reset to default (enabled) before the suite.
     await retryOn429(() =>
       request.patch(`${apiBase}/settings`, {
-        data: { 'notifications.triggered.bell': 'true' },
+        data: {
+          'notifications.triggered.bell': 'true',
+          'memory.chrome.renderer.warn_bytes': String(2 * 1024 ** 3),
+        },
       }),
     )
   })
@@ -20,13 +23,15 @@ test.describe('Notifications settings — Triggered jobs card', () => {
   test.afterAll(async ({ request }) => {
     // Restore default after the suite — keep dev/test state predictable.
     await request.patch(`${apiBase}/settings`, {
-      data: { 'notifications.triggered.bell': 'true' },
+      data: {
+        'notifications.triggered.bell': 'true',
+        'memory.chrome.renderer.warn_bytes': String(2 * 1024 ** 3),
+      },
     })
   })
 
   test('shows the Triggered jobs card and persists the toggle', async ({ page, request }) => {
     await page.goto('/settings/notifications')
-    await page.waitForLoadState('networkidle')
 
     // The card is identified by its h2 title — the schema doesn't expose data-testid here.
     const card = page.locator('section', { hasText: 'Triggered jobs' })
@@ -45,11 +50,22 @@ test.describe('Notifications settings — Triggered jobs card', () => {
     const res = await request.get(`${apiBase}/settings`)
     expect(res.ok()).toBe(true)
     const body = await res.json()
-    const map: Record<string, string> = {}
-    for (const row of body.settings) map[row.key] = row.value
-    expect(map['notifications.triggered.bell']).toBe('false')
+    expect(body.settings['notifications.triggered.bell']).toBe('false')
 
     await expectNoVisibleErrors(page)
+  })
+
+  test('saves the Chrome renderer threshold from the memory watcher card', async ({ page, request }) => {
+    await page.goto('/settings/notifications')
+    const threshold = page.getByLabel('Chrome renderer warning threshold')
+    await expect(threshold).toHaveValue('2.0')
+    await threshold.fill('3')
+    await page.getByRole('button', { name: /Save settings/i }).click()
+    await expect(page.getByText('Settings saved successfully')).toBeVisible()
+
+    const response = await request.get(`${apiBase}/settings`)
+    const body = await response.json()
+    expect(body.settings['memory.chrome.renderer.warn_bytes']).toBe(String(3 * 1024 ** 3))
   })
 })
 

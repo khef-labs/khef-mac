@@ -17,6 +17,7 @@
 # file directly for back-compat).
 : "${KHEF_DIR:=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 : "${KHEF_API:=${KHEF_API_URL:-http://localhost:3201}}"
+source "$(dirname "${BASH_SOURCE[0]}")/active-resume-guard.sh"
 
 # Resume a recent Claude Code session for the current project.
 # Usage: clauderesume [nickname-or-prefix]
@@ -41,7 +42,7 @@ clauderesume() {
         # Try nickname lookup via the indexed /api/sessions list (DESC by recency).
         # Prefer the most recent session in this project; fall back to most recent across projects.
         local nick_match=""
-        nick_match=$(curl -sf "$api/sessions?nickname=$prefix&limit=50" 2>/dev/null \
+        nick_match=$(curl -sf "$api/sessions?nickname=$prefix&assistant=claude-code&limit=50" 2>/dev/null \
             | jq -r --arg project "$project" '
                 (.sessions // []) as $all
                 | ($all | map(select(.project.handle == $project))) as $scoped
@@ -50,6 +51,7 @@ clauderesume() {
                 | .id // empty')
 
         if [ -n "$nick_match" ]; then
+            khef_confirm_active_resume "$KHEF_API" claude-code "$nick_match" || return 1
             echo "Resuming: $prefix ($nick_match)"
             claude --resume "$nick_match"
             return
@@ -68,6 +70,7 @@ clauderesume() {
             echo "No session matching nickname or prefix: $prefix"
             return 1
         fi
+        khef_confirm_active_resume "$KHEF_API" claude-code "$match" || return 1
         echo "Resuming: $match"
         claude --resume "$match"
         return
@@ -78,12 +81,14 @@ clauderesume() {
     # Claude transcript directory still exists and contains resumable sessions.
     # Skip Task-tool subagents, then ask the API only to enrich those local IDs.
     local rows
-    rows=$(python3 - "$sessions_dir" <<'PY' 2>/dev/null
+    rows=$(python3 - "$sessions_dir" "${BASH_SOURCE[0]%/*}/session-model.py" <<'PY' 2>/dev/null
 import sys
 from datetime import datetime
 from pathlib import Path
 
 root = Path(sys.argv[1])
+import runpy
+latest_settings = runpy.run_path(sys.argv[2])["latest_settings"]
 matches = []
 for path in root.glob("*.jsonl"):
     if path.name.startswith("agent-"):
@@ -95,7 +100,11 @@ for path in root.glob("*.jsonl"):
 
 for mtime, session_id, path in sorted(matches, reverse=True)[:5]:
     modified = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M")
-    print(f"{modified}\t{session_id}\t{path}")
+    try:
+        model_label = latest_settings(path, "claude-code")
+    except OSError:
+        model_label = ""
+    print(f"{modified}\t{session_id}\t{path}\t{model_label}")
 PY
 )
 
@@ -109,7 +118,7 @@ PY
     session_ids=$(printf '%s\n' "$rows" | cut -f2 | paste -sd, -)
     # Local discovery already established exact cwd membership. Include hidden
     # projects so their explicitly requested session IDs can still be enriched.
-    api_sessions=$(curl -sf "$api/sessions?assistant=claude-code&session_ids=$session_ids&limit=$count&includeHidden=true" 2>/dev/null || true)
+    api_sessions=$(curl -sf --connect-timeout 1 --max-time 3 "$api/sessions?assistant=claude-code&session_ids=$session_ids&limit=$count&includeHidden=true" 2>/dev/null || true)
     if [ -n "$api_sessions" ] && printf '%s' "$api_sessions" | jq -e '.sessions | arrays' > /dev/null 2>&1; then
         api_available=1
     fi
@@ -132,7 +141,13 @@ PY
             nick=$(printf '%s' "$api_sessions" | jq -r --arg sid "$sid" \
                 '[.sessions[]? | select(.id == $sid) | .nickname][0] // empty' 2>/dev/null)
         fi
-        printf "  %2d) %s  %-14s %s\n" "$i" "$mod" "${nick:---}" "$sid"
+        local model_label
+        model_label=$(printf '%s' "$row" | cut -f4)
+        if [ -z "$model_label" ] && [ "$api_available" -eq 1 ]; then
+            model_label=$(printf '%s' "$api_sessions" | jq -r --arg sid "$sid" \
+                '[.sessions[]? | select(.id == $sid)][0] | "\(.current_model // "model unknown") \(.reasoning_effort // "effort unknown")"' 2>/dev/null)
+        fi
+        printf "  %2d) %s  %-14s %s  %s\n" "$i" "$mod" "${nick:---}" "$sid" "${model_label:-model unknown; effort unknown}"
 
         local display_row
         display_row=$(printf '%s\t%s' "$sid" "$nick")
@@ -156,6 +171,7 @@ PY
         selected=$(printf '%s\n' "$display_rows" | sed -n "${idx}p")
         session_id=$(printf '%s' "$selected" | cut -f1)
         nick=$(printf '%s' "$selected" | cut -f2)
+        khef_confirm_active_resume "$KHEF_API" claude-code "$session_id" || return 1
         echo "Resuming: ${nick:+$nick }($session_id)"
         claude --resume "$session_id"
     else

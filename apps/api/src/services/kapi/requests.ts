@@ -226,6 +226,19 @@ export async function getRequestRawById(id: string): Promise<KapiRequest | null>
   return querySingle<KapiRequest>(`SELECT * FROM kapi.requests WHERE id = $1`, [id]);
 }
 
+/** Copy stored configuration server-side so redacted secret headers survive. */
+export async function duplicateRequest(id: string): Promise<KapiRequest> {
+  const row = await querySingle<KapiRequest>(`INSERT INTO kapi.requests
+    (folder_id,subfolder_id,name,method,path,query_params,headers,body_type,body_content,body_language,auth_override,
+     pre_script_content,pre_script_language,post_script_content,post_script_language,test_script_content,test_script_language,order_index)
+    SELECT folder_id,subfolder_id,name || ' (copy)',method,path,query_params,headers,body_type,body_content,body_language,auth_override,
+     pre_script_content,pre_script_language,post_script_content,post_script_language,test_script_content,test_script_language,
+     (SELECT COALESCE(MAX(r.order_index),-1)+1 FROM kapi.requests r WHERE r.folder_id=source.folder_id)
+    FROM kapi.requests source WHERE id=$1 RETURNING *`, [id]);
+  if (!row) throw new KapiError(404, 'Request not found');
+  return redactRequestRow(row);
+}
+
 export async function createRequest(input: CreateRequestInput): Promise<KapiRequest> {
   if (!input.name?.trim()) throw new KapiError(400, 'name is required');
   if (input.subfolder_id) await assertSubfolderInFolder(input.subfolder_id, input.folder_id);

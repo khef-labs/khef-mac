@@ -80,9 +80,20 @@ const COMMON_BIN_DIRS = [
   path.join(os.homedir(), '.claude', 'bin'),
 ];
 
+function getNvmBinDirs(): string[] {
+  const versionsDir = path.join(process.env.NVM_DIR || path.join(os.homedir(), '.nvm'), 'versions', 'node');
+  try {
+    return fs.readdirSync(versionsDir)
+      .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
+      .map((version) => path.join(versionsDir, version, 'bin'));
+  } catch {
+    return [];
+  }
+}
+
 function buildAugmentedPath(): string {
   const discovered = discoverShellPath();
-  const segments = [...discovered.split(':').filter(Boolean), ...COMMON_BIN_DIRS];
+  const segments = [...discovered.split(':').filter(Boolean), ...COMMON_BIN_DIRS, ...getNvmBinDirs()];
   const seen = new Set<string>();
   return segments.filter((s) => (seen.has(s) ? false : (seen.add(s), true))).join(':');
 }
@@ -110,9 +121,14 @@ function resolveBin(bin: string): string | null {
     try { fs.accessSync(bin, fs.constants.X_OK); return bin; } catch { return null; }
   }
   try {
+    // NVM versions can be installed after the API starts, so refresh these
+    // directories on each lookup instead of relying only on AUGMENTED_PATH.
+    const searchPath = [...AUGMENTED_PATH.split(':'), ...getNvmBinDirs()]
+      .filter((segment, index, all) => segment && all.indexOf(segment) === index)
+      .join(':');
     const out = execSync(`which ${bin}`, {
       encoding: 'utf8',
-      env: { ...process.env, PATH: AUGMENTED_PATH },
+      env: { ...process.env, PATH: searchPath },
       timeout: 2000,
       stdio: ['ignore', 'pipe', 'ignore'],
     }).trim();

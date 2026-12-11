@@ -1,6 +1,9 @@
 import { Route, Switch, Redirect } from 'wouter-preact'
+import { CollectionByIdPage } from './pages/CollectionByIdPage'
 import { AppShell, PageMeta, PageMetaProvider } from './components/layout'
 import { ToastProvider } from './components/ui'
+import { BrowserTabsPage } from './pages/BrowserTabsPage'
+import { LocalAppsPage } from './pages/LocalAppsPage'
 import {
   SearchPage,
   ProjectsPage,
@@ -69,6 +72,8 @@ export function App() {
       <PageMetaProvider>
         <AppShell>
           <Switch>
+            <Route path="/tabs"><PageMeta label="BrowserTabsPage" templateFiles={['src/pages/BrowserTabsPage.tsx']}><BrowserTabsPage /></PageMeta></Route>
+            <Route path="/apps"><PageMeta label="LocalAppsPage" templateFiles={['src/pages/LocalAppsPage.tsx']}><LocalAppsPage /></PageMeta></Route>
             <Route path="/">
               <Redirect to="/projects" />
             </Route>
@@ -286,6 +291,10 @@ export function App() {
               <PageMeta label="StatsPage" templateFiles={['src/pages/StatsPage.tsx']}>
                 <StatsPage />
               </PageMeta>
+            </Route>
+
+            <Route path="/collections/:id">
+              {params => <PageMeta label="CollectionPage" templateFiles={['src/pages/CollectionPage.tsx']}><CollectionByIdPage id={params.id} /></PageMeta>}
             </Route>
 
             <Route path="/teams">

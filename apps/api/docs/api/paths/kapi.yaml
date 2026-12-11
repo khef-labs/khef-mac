@@ -1,3 +1,22 @@
+DuplicateRequest:
+  post:
+    operationId: duplicateKapiRequest
+    tags: [kapi]
+    summary: Duplicate a saved KAPI request
+    description: Copies all saved request configuration, scripts and encrypted headers into a new request in the same folder and section. Appends (copy) to its name and places it at the end of the folder. Does not copy run history or execute the request. Secret headers remain redacted in the response.
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    responses:
+      '201':
+        description: New request with redacted secret headers
+      '400':
+        description: Invalid request UUID
+      '404':
+        description: Source request not found
+
 FolderSections:
   parameters:
     - name: id

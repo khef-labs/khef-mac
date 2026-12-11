@@ -19,7 +19,7 @@ export function MemoryPreviewModal({ memory, projectId, onClose, onOpen }: Props
   useEffect(() => {
     let cancelled = false
     setIsLoading(true)
-    getMemory(memory.id, projectId)
+    getMemory(memory.id, memory.project_id || projectId)
       .then((full) => {
         if (!cancelled) setContent(full.content || '')
       })

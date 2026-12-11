@@ -4,7 +4,7 @@ import type { DbClient } from "../clients/db-client.js";
 import type { ToolResult } from "../types.js";
 import { formatSearchResults, formatMemory, formatMemorySnapshots, formatSnapshotDiff, formatMutationResult } from "../formatters/memories.js";
 import { sanitizeTags } from "../lib/sanitize-tags.js";
-import { getTypeNames } from "../type-registry.js";
+import { getTypeNames, getTypeSelectionDescription } from "../type-registry.js";
 import { fileURLToPath } from "url";
 import path from "path";
 import { readFileSync, existsSync } from "node:fs";
@@ -322,7 +322,7 @@ const staticTools: Tool[] = [
   {
   name: "update_memory_from_file",
   description:
-    "Update an existing memory by reading content from a file on disk. Useful for large content that is awkward to pass inline as a tool parameter. The agent writes content to a file first, then passes the file path here.",
+    "Update an existing memory by reading text content from a file on disk. For uploading images, screenshots or binary attachments to Khef storage, use upload_file instead. Useful for large content that is awkward to pass inline as a tool parameter. The agent writes content to a file first, then passes the file path here.",
   inputSchema: {
     type: "object",
     properties: {
@@ -356,7 +356,7 @@ const staticTools: Tool[] = [
   {
   name: "create_memory_from_file",
   description:
-    "Create a new memory by reading content from a file on disk. Useful for large content that is awkward to pass inline as a tool parameter. The agent writes content to a file first, then passes the file path here.",
+    "Create a new memory by reading text content from a file on disk. For uploading images, screenshots or binary attachments to Khef storage, use upload_file instead. Useful for large content that is awkward to pass inline as a tool parameter. The agent writes content to a file first, then passes the file path here.",
   inputSchema: {
     type: "object",
     properties: {
@@ -378,7 +378,11 @@ const staticTools: Tool[] = [
       },
       type: {
         type: "string",
-        description: "Type of memory (e.g., 'context', 'decision', 'assistant-todo')",
+        description: "Type of memory (e.g., 'context', 'decision', 'assistant-todo'). Without parent_type, selects a standalone type only; nested types require parent_type. Use list_memory_types to inspect the hierarchy.",
+      },
+      parent_type: {
+        type: "string",
+        description: "Required for every nested type. Omit to select a standalone type; returns 404 if none exists.",
       },
       tags: {
         type: "array",
@@ -405,10 +409,10 @@ export function getTools(): Tool[] {
     {
     name: "search_memories",
     description:
-      "Search and filter memories. mode=keyword (default) is PostgreSQL full-text; mode=semantic is vector similarity; mode=hybrid fuses both and recovers memories whose wording differs from the query. All three honor every filter (type/tag/status/handle/name/pinned) and take the same limit/offset, with stable ordering across pages. Counts differ: keyword reports an exact corpus count, while semantic and hybrid report the deduplicated union inside a bounded candidate window, which may be a lower bound. If project_id is omitted, searches across all projects. " +
+      "Search and filter memories. mode=keyword (default) is PostgreSQL full-text; mode=semantic is vector similarity; mode=hybrid fuses both and recovers memories whose wording differs from the query. All three honor every filter (type/tag/status/handle/name/pinned) and take the same limit/offset, with stable ordering across pages. Keyword counts are exact except bounded concept expansion at its cap; semantic and hybrid count the deduplicated union inside a bounded candidate window. Inexact counts are marked explicitly. If project_id is omitted, searches across all projects. " +
       "Keyword search matches handle, title, content, chunks, and tags. Passing an exact handle or UUID returns that memory first — it is a deterministic lookup ordered ahead of text relevance, so use the handle when you know it. " +
       "Results are weighted by authority: memories with search_priority=canonical rank higher; search_priority=bookkeeping (e.g. commit-attribution logs) and closed statuses (done/completed/archived/deprecated/superseded/canceled) rank lower; context, pattern, commands, and assistant-rule are promoted as evergreen documentation. Demoted memories stay findable, and an exact handle still returns them first. " +
-      "If nothing matches, a fallback retries with per-token prefix matching under the same filters, so a partial or hyphenated query still recovers results.",
+      "Weak lexical results can add bounded technical-concept candidates under the same filters and literal component anchors; zero-result prefix fallback also supports partial or hyphenated queries. Hybrid degradation reports the known embedding/index failure stage.",
     inputSchema: {
       type: "object",
       properties: {
@@ -586,12 +590,12 @@ export function getTools(): Tool[] {
         },
         content: {
           type: "string",
-          description: "Memory content (auto-chunked if >2000 chars). For type='video': first line must be a video URL. Use external URLs directly (e.g. 'https://youtube.com/...'). For local files, use a stub URL (e.g. 'pending-upload') and tell the user to upload via the upload button on the memory page. Remaining lines are markdown notes below the player. Example: 'https://example.com/talk.mp4\\n\\n## Notes\\n- Key point at 2:30'. For type='diagram': Mermaid/D2/PlantUML source. For type='csv': raw CSV data.",
+          description: "Memory content (auto-chunked if >2000 chars). For type='video': first line must be a video URL. Use external URLs directly (e.g. 'https://youtube.com/...'). For local video files, use upload_file first and put its returned URL on the first line. For local images or attachments, use upload_file and insert its returned Markdown into the memory. Remaining lines are markdown notes below the player. Example: 'https://example.com/talk.mp4\\n\\n## Notes\\n- Key point at 2:30'. For type='diagram': Mermaid/D2/PlantUML source. For type='csv': raw CSV data.",
         },
-        type: typeEnum("Type of memory. 'video' renders an inline player (content = URL on first line)."),
+        type: typeEnum(`Type of memory. 'video' renders an inline player (content = URL on first line). ${getTypeSelectionDescription()}`),
         parent_type: {
           type: "string",
-          description: "Parent type when creating a subtype (for example, parent_type='google-doc' with type='reference'). Omit to select the standalone type when one exists.",
+          description: "Parent type when creating a subtype (for example, parent_type='google-doc' with type='reference'). Required for every nested type. Omit to select a standalone type; returns 404 if none exists.",
         },
         tags: {
           type: "array",
@@ -637,10 +641,10 @@ export function getTools(): Tool[] {
           type: "string",
           description: "New content",
         },
-        type: typeEnum("New type"),
+        type: typeEnum(`New type. ${getTypeSelectionDescription()}`),
         parent_type: {
           type: "string",
-          description: "Parent type when changing to a subtype. Omit to select the standalone type when one exists.",
+          description: "Parent type when changing to a subtype. Required for every nested type. Omit to select a standalone type; returns 404 if none exists.",
         },
         tags: {
           type: "array",
@@ -1128,7 +1132,8 @@ export async function handleTool(
         content,
         args.type as string,
         tags,
-        metadata
+        metadata,
+        args.parent_type as string | undefined
       );
       return {
         content: [

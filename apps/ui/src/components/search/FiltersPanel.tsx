@@ -112,9 +112,10 @@ interface FiltersPanelProps {
   projects: Project[]
   typeOptions: string[] | null
   typeHierarchy?: Record<string, string[]> | null
+  projectOnly?: boolean
 }
 
-export function FiltersPanel({ filters, onChange, projects, typeOptions, typeHierarchy }: FiltersPanelProps) {
+export function FiltersPanel({ filters, onChange, projects, typeOptions, typeHierarchy, projectOnly }: FiltersPanelProps) {
   const projectList = Array.isArray(projects) ? projects : []
   const hasProjectTypeFilter = typeOptions !== null
   const dynamicHierarchy = typeHierarchy && Object.keys(typeHierarchy).length > 0 ? typeHierarchy : null
@@ -356,6 +357,8 @@ export function FiltersPanel({ filters, onChange, projects, typeOptions, typeHie
     onChange({ ...filters, syncedCodex: isSyncedCodexActive ? '' : 'true' })
   }
 
+  const displayedFilters = activeFilters.filter(([key]) => !projectOnly || key === 'project_ids')
+
   return (
     <div>
       <div class={styles.panel}>
@@ -399,6 +402,7 @@ export function FiltersPanel({ filters, onChange, projects, typeOptions, typeHie
           )}
         </div>
 
+        {!projectOnly && <>
         <div class={styles.filterGroup}>
           <label class={styles.label}>Type</label>
           <select
@@ -584,11 +588,12 @@ export function FiltersPanel({ filters, onChange, projects, typeOptions, typeHie
             </button>
           </div>
         </div>
+        </>}
       </div>
 
-      {activeFilters.length > 0 && (
+      {displayedFilters.length > 0 && (
         <div class={styles.activeFilters}>
-          {activeFilters.map(([key, value]) => {
+          {displayedFilters.map(([key, value]) => {
             let displayValue = value
             if (key === 'type' || key === 'subtype') {
               displayValue = getTypeLabel(value)

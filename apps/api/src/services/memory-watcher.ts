@@ -7,6 +7,7 @@ const log = logger.child({ component: 'memory-watcher' });
 
 const CHECK_INTERVAL_MS = 30_000;
 const DEFAULT_ITERM_WARN_BYTES = 20 * 1024 * 1024 * 1024; // 20 GB
+const DEFAULT_CHROME_RENDERER_WARN_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB per renderer
 // Re-alert only once RSS has grown this much past the value that triggered the
 // last alert. Applies whether or not the user dismissed it — a warning already
 // on screen is not news until the leak has meaningfully worsened.
@@ -25,6 +26,7 @@ const REFINE_TOP_N = 10;
 
 let interval: NodeJS.Timeout | null = null;
 let tickInFlight = false;
+let trackedChromeRendererIds = new Set<string>();
 // Indirection so tests can drive tick() with synthetic process rows instead of
 // whatever happens to be running on the host.
 let processRowSource: () => Promise<ProcessRow[]> = gatherProcessRows;
@@ -77,6 +79,74 @@ function sumAppRss(
   return { rss: total, pids: matched.length, matched };
 }
 
+async function checkChromeRenderers(rows: ProcessRow[], threshold: number): Promise<void> {
+  const byPid = new Map(rows.map(row => [row.pid, row]));
+  const renderers = rows.filter(row =>
+    findRootAppName(row.pid, byPid) === 'Google Chrome' &&
+    /(?:^|\s)--type=renderer(?:\s|$)/.test(row.args)
+  );
+  const currentIds = new Set(renderers.map(row => `memory.chrome.renderer.${row.pid}`));
+  for (const id of trackedChromeRendererIds) {
+    if (!currentIds.has(id)) clearNotification(id);
+  }
+  trackedChromeRendererIds = currentIds;
+
+  // vmmap is expensive; only renderers near the threshold need a precise
+  // physical-footprint reading. On a memory-constrained host there cannot be
+  // many renderers over 2 GB, but cap the work if the threshold is lowered.
+  const candidates = renderers
+    .filter(row => row.mem + row.cmprs >= threshold * REFINE_NEAR_THRESHOLD_FACTOR)
+    .sort((a, b) => (b.mem + b.cmprs) - (a.mem + a.cmprs))
+    .slice(0, REFINE_TOP_N);
+  const footprints = new Map(await Promise.all(candidates.map(async row => {
+    try {
+      return [row.pid, await getPhysFootprint(row.pid)] as const;
+    } catch {
+      return [row.pid, null] as const;
+    }
+  })));
+
+  for (const row of renderers) {
+    const id = `memory.chrome.renderer.${row.pid}`;
+    const rough = row.mem + row.cmprs;
+    if (rough < threshold * (1 - CLEAR_HYSTERESIS_FACTOR)) {
+      clearNotification(id);
+      continue;
+    }
+    // A renderer can exit during the scan; keep the rough reading if vmmap
+    // could not obtain a footprint.
+    const bytes = footprints.get(row.pid) ?? rough;
+    if (bytes < threshold * (1 - CLEAR_HYSTERESIS_FACTOR)) {
+      clearNotification(id);
+      continue;
+    }
+    if (bytes < threshold) continue;
+
+    const existing = getNotification(id);
+    if (existing) {
+      const anchorSource = existing.dismissed ? existing.dismissed_meta : existing.meta;
+      const anchor = Number(anchorSource?.rss_bytes);
+      if (Number.isFinite(anchor) && anchor > 0) {
+        if (bytes < anchor * (1 + GROWTH_REALERT_FACTOR)) continue;
+        clearNotification(id);
+      } else if (existing.dismissed) {
+        continue;
+      }
+    }
+
+    raiseNotification({
+      id,
+      kind: 'memory.warn',
+      severity: 'warning',
+      alert_key: `threshold:${threshold}`,
+      title: `Chrome renderer above ${formatGB(threshold)}`,
+      body: `Process PID ${row.pid} uses ${formatGB(bytes)}. Find it in Chrome Task Manager to identify the tab or frame; a renderer may serve more than one tab.`,
+      dismissible: true,
+      meta: { app: 'Google Chrome', process_type: 'renderer', pid: row.pid, rss_bytes: bytes, threshold_bytes: threshold },
+    });
+  }
+}
+
 /**
  * Replace the mem+cmprs estimate with the real phys_footprint for the heaviest
  * processes.
@@ -126,6 +196,7 @@ async function runTick(): Promise<void> {
   if (!enabled) return;
 
   const threshold = await getNumberSetting('memory.iterm.warn_bytes', DEFAULT_ITERM_WARN_BYTES);
+  const chromeThreshold = await getNumberSetting('memory.chrome.renderer.warn_bytes', DEFAULT_CHROME_RENDERER_WARN_BYTES);
 
   let rows: ProcessRow[];
   try {
@@ -134,6 +205,8 @@ async function runTick(): Promise<void> {
     log.warn({ err }, 'failed to gather process rows');
     return;
   }
+
+  await checkChromeRenderers(rows, chromeThreshold);
 
   const { rss: roughRss, pids, matched } = sumAppRss(rows, 'iTerm');
   const id = 'memory.iterm';

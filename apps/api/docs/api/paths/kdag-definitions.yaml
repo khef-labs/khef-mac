@@ -182,7 +182,7 @@ JobDefinitionsByKey:
       - job-definitions
     summary: Get definition with steps and inputs
     description: >
-      Returns a single definition by key, including its ordered steps
+      Returns a single definition by key or UUID, including its ordered steps
       and required input declarations.
     parameters:
       - name: key
@@ -190,7 +190,7 @@ JobDefinitionsByKey:
         required: true
         schema:
           type: string
-        description: Definition key (e.g., 'session-summary', 'custom')
+        description: Definition key (e.g., 'session-summary', 'custom') or UUID
     responses:
       '200':
         description: Definition detail

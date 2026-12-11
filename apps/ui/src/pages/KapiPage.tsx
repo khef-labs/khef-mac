@@ -27,6 +27,7 @@ import {
   createKapiFolder,
   createKapiEnvironment,
   createKapiRequest,
+  duplicateKapiRequest,
   createKapiSection,
   deleteKapiCollection,
   deleteKapiFolder,
@@ -593,6 +594,19 @@ export function KapiPage({ initialCollectionHandle }: Props) {
     if (activeRequest?.id === updated.id) setActiveRequest(updated)
     if (moveSectionId) setExpandedSections((current) => ({ ...current, [moveSectionId]: true }))
     setMoveRequest(null)
+  }
+
+  const duplicateInFlight = useRef(false)
+  const onDuplicate = async (id: string) => {
+    if (duplicateInFlight.current) return
+    duplicateInFlight.current = true
+    try {
+      const copy = await duplicateKapiRequest(id)
+      setRequestsByDef(current => ({ ...current, [copy.folder_id]: [...(current[copy.folder_id] ?? []), copy] }))
+      if (copy.subfolder_id) setExpandedSections(current => ({ ...current, [copy.subfolder_id!]: true }))
+      setActiveRequest(copy)
+    } catch (err) { setLoadError(err instanceof Error ? err.message : String(err)) }
+    finally { duplicateInFlight.current = false }
   }
 
   const onDelete = async (menu: ContextMenuState) => {
@@ -2275,6 +2289,8 @@ export function KapiPage({ initialCollectionHandle }: Props) {
           >
             {contextMenu.kind === 'section' ? 'Rename' : 'Edit'}
           </button>
+          {contextMenu.kind === 'request' && <button class={styles.contextItem} title="Duplicate the saved request and all its configuration"
+            onClick={() => { const id = contextMenu.id; setContextMenu(null); void onDuplicate(id) }}>Duplicate</button>}
           {contextMenu.kind === 'request' && <button
             class={styles.contextItem}
             onClick={() => {

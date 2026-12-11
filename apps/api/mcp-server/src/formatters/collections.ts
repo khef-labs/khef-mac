@@ -22,6 +22,8 @@ export function formatCollectionList(data: any): string {
     const childCount = c.child_count ? ` | ${c.child_count} sub` : '';
     lines.push(`- **${c.name}** (${c.memory_count} memories${childCount})${viewMode}${desc}`);
     lines.push(`  Handle: ${c.handle} | ID: ${c.id}${c.parent_id ? ` | Parent: ${c.parent_id}` : ''}`);
+    if (c.home) lines.push(`  Home: ${c.home.kind} — ${c.home.name}${c.relationship ? ` | ${c.relationship}` : ''}`);
+    if (c.url) lines.push(`  http://localhost:5174${c.url}`);
     if (c.children && c.children.length > 0) {
       const subs = c.children.map((ch: any) => `${ch.name} (${ch.memory_count})`).join(', ');
       lines.push(`  Sub-collections: ${subs}`);
@@ -47,6 +49,9 @@ export function formatCollectionDetail(data: any): string {
   if (c.view_mode && c.view_mode !== 'list') meta.push(`View: ${c.view_mode}`);
   if (c.parent_id) meta.push(`Parent: ${c.parent_id}`);
   lines.push(meta.join(' | '));
+  if (c.home) lines.push(`Home: ${c.home.kind} — ${c.home.name}`);
+  lines.push(`http://localhost:5174${c.url || (c.team_id ? `/collections/${c.id}` : `/projects/${c.project_id}/collections/${c.id}`)}`);
+  for (const team of c.teams ?? []) lines.push(`Team: ${team.name} (${team.relationship}) — http://localhost:5174/teams/${team.id}?view=space`);
   if (c.description) {
     lines.push(`Description: ${c.description}`);
   }

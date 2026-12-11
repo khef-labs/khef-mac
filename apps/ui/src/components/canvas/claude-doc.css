@@ -1,0 +1,42 @@
+/* Applied only to explicitly identified Claude Docs exports. */
+html { background: var(--bg); color: var(--fg); }
+html[data-theme='light'] { color-scheme: light; }
+html[data-theme='dark'] { color-scheme: dark; }
+html[data-khef-claude-doc] body {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 46rem;
+  margin: 0 auto;
+  padding: 2rem clamp(1rem, 4vw, 3rem) 3rem;
+  font-family: var(--font-sans);
+  font-size: var(--text-base);
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+h1, h2, h3, h4, h5, h6 {
+  font-family: Georgia, 'Times New Roman', serif;
+  font-weight: 500;
+  line-height: 1.3;
+  margin: 1.6em 0 .65em;
+  text-wrap: pretty;
+}
+h1 { font-size: 2rem; margin-top: 0; }
+h2 { font-size: 1.5rem; }
+h3 { font-size: 1.2rem; }
+p, ul, ol, blockquote, pre { margin: 0 0 1.1em; }
+ul, ol { padding-left: 1.6em; }
+li { margin: .4em 0; }
+li > p { margin: .3em 0; }
+a { color: var(--accent); text-underline-offset: .15em; }
+blockquote { border-left: 3px solid var(--border); padding-left: 1em; color: var(--muted); }
+hr { border: 0; border-top: 1px solid var(--border); margin: 2em 0; }
+.khef-doc-table { overflow-x: auto; margin: 1.25em 0; }
+table { border-collapse: collapse; width: 100%; font-size: .9em; line-height: 1.5; }
+th, td { border: 1px solid var(--border); padding: .65em .8em; text-align: left; vertical-align: top; }
+th { background: var(--surface); font-weight: 600; }
+code, pre { font-family: var(--font-mono); font-size: .9em; background: var(--surface); border-radius: var(--radius-sm); }
+code { padding: .15em .35em; }
+pre { padding: 1em; overflow-x: auto; }
+pre code { padding: 0; background: transparent; }
+img, video, svg, canvas { max-width: 100%; height: auto; }
+input[type='checkbox'] { accent-color: var(--accent); margin-right: .4em; }

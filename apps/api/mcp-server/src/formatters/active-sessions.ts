@@ -1,3 +1,4 @@
+import { formatLedTeams } from './sessions.js';
 /**
  * Text formatter for active session results.
  * Converts verbose JSON into compact agent-readable text.
@@ -36,6 +37,7 @@ export function formatActiveSessionsList(data: any): string {
     const liveCount = s.live_message_count > 0 ? ` | ${s.live_message_count} live msg${s.live_message_count !== 1 ? 's' : ''}` : '';
     lines.push(`${i + 1}. ${nickname}${project} ${pid}${liveCount}`);
     lines.push(`   ID: ${s.id}`);
+    if (s.led_teams?.length) lines.push(`   ${formatLedTeams(s.led_teams)}`);
 
     const meta: string[] = [];
     if (s.last_seen_at) meta.push(`Last seen: ${formatDate(s.last_seen_at)}`);
@@ -69,6 +71,7 @@ export function formatCurrentSession(data: any): string {
   const status = s.status || 'unknown';
   lines.push(`# Session: ${s.id}${nickname}`);
   lines.push(`Status: ${status}`);
+  if (s.led_teams?.length) lines.push(formatLedTeams(s.led_teams));
 
   if (s.project) {
     lines.push(`Project: ${s.project.handle || s.project.name} (${s.project.id})`);

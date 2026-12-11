@@ -244,6 +244,15 @@ export interface SearchParams {
 export interface SearchResponse {
   memories: Memory[]
   pagination: Pagination
+  search_meta?: {
+    requested_mode: 'keyword' | 'semantic' | 'hybrid'
+    executed_mode: 'keyword' | 'semantic' | 'hybrid'
+    degraded: boolean
+    reason?: 'semantic_timeout' | 'semantic_unavailable'
+    failure_stage?: 'embedding' | 'index' | 'unknown'
+    lexical_candidate_limit?: number
+    exact_identifier_short_circuit?: boolean
+  }
 }
 
 export interface SessionContext {
@@ -280,6 +289,7 @@ export type CommentAuthor = 'user' | 'claude-code' | 'codex-cli'
 export type CommentEntityType = 'memory' | 'plan'
 
 export interface Comment {
+  anchor_valid?: boolean;
   id: string
   memory_id?: string
   plan_id?: string
@@ -585,6 +595,7 @@ export interface SessionChunk {
 }
 
 export interface SessionDetail {
+  led_teams?: Array<{ id: string; name: string }>
   id: string
   assistant: {
     handle: string
@@ -600,6 +611,7 @@ export interface SessionDetail {
   nickname: string | null
   summary: string | null
   message_count: number | null
+  messages_since_compaction: number | null
   file_size: number
   file_path: string
   chunk_count: number
@@ -608,6 +620,8 @@ export interface SessionDetail {
   created_at: string
   updated_at: string
   model: string | null
+  current_model?: string | null
+  reasoning_effort?: string | null
   total_input_tokens: number | null
   total_output_tokens: number | null
   context_window_tokens: number | null
@@ -719,9 +733,11 @@ export interface SessionSyncResult {
 
 // Active session types
 export interface ActiveSession {
+  led_teams?: Array<{ id: string; name: string }>
+  summary_updated_at?: string | null
   id: string
   assistant: { id: string; handle: string; name: string }
-  project: { id: string; handle: string; name: string } | null
+  project: { id: string; handle: string; name: string; display_name?: string | null } | null
   file_path: string
   project_dir: string | null
   pid: number | null
@@ -737,9 +753,12 @@ export interface ActiveSession {
     name: string | null
     summary: string | null
     message_count: number | null
+    messages_since_compaction: number | null
     started_at: string | null
     ended_at: string | null
     model: string | null
+  current_model?: string | null
+  reasoning_effort?: string | null
     context_window_tokens: number | null
   } | null
 }
@@ -1305,6 +1324,7 @@ export interface ExternalSyncResponse {
   snapshot: number
   last_synced_at: string
   comments_synced: number
+  comments_retained?: number
   source: {
     type: string
     id: string
@@ -2391,7 +2411,10 @@ export interface CollectionChild {
 
 export interface Collection {
   id: string
-  project_id: string
+  project_id: string | null
+  team_id?: string | null
+  home?: { kind: 'team' | 'project'; id: string; name: string; handle?: string; url: string }
+  teams?: Array<{ id: string; name: string; relationship: 'owner' | 'linked' }>
   handle: string
   name: string
   description: string | null
@@ -2407,6 +2430,7 @@ export interface Collection {
 
 export interface CollectionMemoryItem {
   id: string
+  project_id?: string
   handle: string
   title: string
   type: string

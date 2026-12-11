@@ -1,9 +1,10 @@
-import { useState, useEffect, useCallback, useRef, useMemo } from 'preact/hooks'
+import { useState, useEffect, useLayoutEffect, useCallback, useRef, useMemo } from 'preact/hooks'
 import { memo } from 'preact/compat'
-import { Link, useLocation } from 'wouter-preact'
+import { Link, useLocation, useSearch } from 'wouter-preact'
+import { TeamSpacePanel } from '../components/collection/TeamSpacePanel'
 import {
   Users, Radio, Clock, FileText, Play, User, Bot, Code, ChevronRight,
-  Trash2, Plus, ArrowLeft, ExternalLink, Copy
+  Trash2, Plus, ArrowLeft, ExternalLink, Copy, Pencil, Crown
 } from 'lucide-preact'
 import clsx from 'clsx'
 import {
@@ -12,7 +13,7 @@ import {
     getSessions, updateSessionTeam, getActiveSessions, getSessionTranscript, getProjects, createMemory,
 } from '../lib/api'
 import type { SessionTeam, SessionTeamMember } from '../lib/api'
-import type { SessionDetail, SessionChunk, SessionEntry, SessionContentBlock } from '../types'
+import type { Project, SessionDetail, SessionChunk, SessionEntry, SessionContentBlock } from '../types'
 import { formatRelativeTime } from '../lib/format'
 import { renderMarkdown } from '../lib/markdown'
 import { ArchiveBadge, ChatInput, SessionTerminal, SessionToolbar } from '../components/session'
@@ -44,6 +45,7 @@ const TOOL_RESULT_MARKER_RE = /^\[Tool Result: ([^\]]+)\] ?(.*)$/
 interface SessionCardProps {
   member: SessionTeamMember
   idx: number
+  isLead: boolean
   isSelected: boolean
   isDragging: boolean
   isDropTarget: boolean
@@ -229,7 +231,7 @@ function searchExcerpt(text: string, terms: string[], query: string): string {
 }
 
 function chunkReplyContent(text: string): string {
-  return `${text.trim().split(/\r?\n/).map(line => line ? `> ${line}` : '>').join('\n')}\n\n`
+  return `${text.trim().replace(/\r\n?/g, '\n').replace(/\n(?:[ \t]*\n)+/g, '\n')}\n\n`
 }
 
 function highlightedSearchText(text: string, terms: string[], query = '') {
@@ -268,6 +270,7 @@ function rawEntrySearchText(entry: SessionEntry, showThinking = true, showTools 
 const SessionCard = memo(function SessionCard({
   member,
   idx,
+  isLead,
   isSelected,
   isDragging,
   isDropTarget,
@@ -288,6 +291,7 @@ const SessionCard = memo(function SessionCard({
         isDragging && styles.sessionCardDragging,
         isDropTarget && styles.sessionCardDropTarget,
       )}
+      tabIndex={0}
       onClick={() => onSelect(member.session_id)}
       onContextMenu={(e: MouseEvent) => {
         e.preventDefault()
@@ -303,6 +307,7 @@ const SessionCard = memo(function SessionCard({
       <div class={styles.sessionCardHeader}>
         <span class={`${styles.statusDot} ${styles[member.status || 'inactive']}`} />
         <span class={styles.sessionNickname}>{member.nickname || member.session_id.slice(0, 8)}</span>
+        {isLead && <span class={styles.projectBadge}>Lead</span>}
         {member.project_handle && (
           <span class={styles.projectBadge}>{member.project_handle}</span>
         )}
@@ -331,6 +336,8 @@ const SessionCard = memo(function SessionCard({
 export function TeamBoardPage({ id }: TeamBoardPageProps) {
   const { showToast } = useToast()
   const [, setLocation] = useLocation()
+  const teamSearch = useSearch()
+  const isTeamSpace = new URLSearchParams(teamSearch).get('view') === 'space'
   const [team, setTeam] = useState<SessionTeam | null>(null)
   const [members, setMembers] = useState<SessionTeamMember[]>([])
   const [isLoading, setIsLoading] = useState(true)
@@ -392,7 +399,27 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
 
   // Edit team name
   const [editingName, setEditingName] = useState(false)
+  const [savingLead, setSavingLead] = useState(false)
   const [nameDraft, setNameDraft] = useState('')
+  const [editingDescription, setEditingDescription] = useState(false)
+  const [descriptionExpanded, setDescriptionExpanded] = useState(false)
+  const [descriptionDraft, setDescriptionDraft] = useState('')
+  const [savingDescription, setSavingDescription] = useState(false)
+  const [descriptionHtml, setDescriptionHtml] = useState('')
+  const [editingProjects, setEditingProjects] = useState(false)
+  const [projectOptions, setProjectOptions] = useState<Project[]>([])
+  const [projectDraftIds, setProjectDraftIds] = useState<string[]>([])
+  const [savingProjects, setSavingProjects] = useState(false)
+
+  useEffect(() => {
+    let active = true
+    const content = team?.description || ''
+    if (!content) { setDescriptionHtml(''); return }
+    renderMarkdown(content, { preserveLineBreaks: true })
+      .then(html => { if (active) setDescriptionHtml(html) })
+      .catch(() => { if (active) setDescriptionHtml('') })
+    return () => { active = false }
+  }, [team?.description])
 
   // Drag reorder
   const [dragIdx, setDragIdx] = useState<number | null>(null)
@@ -735,11 +762,26 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
     }
   }, [focusedSessionId, broadcastMode, handleBroadcast, showToast])
 
+  async function changeLead(lead: string | null) {
+    if (!team || savingLead) return
+    setSavingLead(true)
+    try {
+      const { team: updated } = await updateSessionTeam(team.id, { lead_session_id: lead })
+      if (updated.lead_session_id !== lead) throw new Error('The team lead change was not saved.')
+      setTeam(prev => prev?.id === updated.id ? { ...prev, lead_session_id: updated.lead_session_id } : prev)
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not update the team lead')
+    } finally {
+      setSavingLead(false)
+    }
+  }
+
   const handleRemoveMember = useCallback(async (sessionId: string) => {
     if (!team) return
     try {
       await removeTeamMember(team.id, sessionId)
       setMembers(prev => prev.filter(m => m.session_id !== sessionId))
+      setTeam(prev => prev?.lead_session_id === sessionId ? { ...prev, lead_session_id: null } : prev)
       if (focusedSessionId === sessionId) setFocusedSessionId(null)
       showToast('Session removed from team')
     } catch {
@@ -765,6 +807,56 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
     } catch {}
     setEditingName(false)
   }, [team, nameDraft])
+
+  const handleDescriptionSave = useCallback(async () => {
+    if (!team || savingDescription) return
+    setSavingDescription(true)
+    try {
+      const { team: updated } = await updateSessionTeam(team.id, { description: descriptionDraft.trim() })
+      setTeam(prev => prev ? { ...prev, description: updated.description, updated_at: updated.updated_at } : prev)
+      setEditingDescription(false)
+      setDescriptionExpanded(false)
+      showToast('Description saved')
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to save description')
+    } finally {
+      setSavingDescription(false)
+    }
+  }, [team, descriptionDraft, savingDescription, showToast])
+
+  const openProjectEditor = useCallback(async () => {
+    if (!team) return
+    try {
+      const options = await getProjects()
+      setProjectOptions(options)
+      setProjectDraftIds(team.projects?.map(project => project.id) || (team.project_id ? [team.project_id] : []))
+      setEditingProjects(true)
+    } catch (err: any) {
+      showToast(err?.message || 'Could not load projects')
+    }
+  }, [team, showToast])
+
+  const handleProjectsSave = useCallback(async () => {
+    if (!team || savingProjects) return
+    setSavingProjects(true)
+    try {
+      const { team: updated } = await updateSessionTeam(team.id, { projects: projectDraftIds })
+      setTeam(prev => prev ? {
+        ...prev,
+        projects: updated.projects,
+        project_id: updated.project_id,
+        project_handle: updated.project_handle,
+        project_name: updated.project_name,
+        updated_at: updated.updated_at,
+      } : prev)
+      setEditingProjects(false)
+      showToast('Projects updated')
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to update projects')
+    } finally {
+      setSavingProjects(false)
+    }
+  }, [team, projectDraftIds, savingProjects, showToast])
 
   // Add session search — show active sessions by default, search on input
   useEffect(() => {
@@ -1018,6 +1110,12 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
 
   if (isLoading) return <div class={styles.page}><div class={styles.loading}>Loading team...</div></div>
   if (error || !team) return <div class={styles.page}><div class={styles.error}>{error || 'Team not found'}</div></div>
+  const descriptionPreview = team.description?.replace(/\s+/g, ' ').trim() || ''
+  const associatedProjects = team.projects?.length ? team.projects : team.project_handle
+    ? [{ id: team.project_id || team.project_handle, handle: team.project_handle, name: team.project_name || team.project_handle }]
+    : []
+  const projectDraftChanged = projectDraftIds.length !== associatedProjects.length ||
+    projectDraftIds.some(projectId => !associatedProjects.some(project => project.id === projectId))
 
   return (
     <div class={styles.page}>
@@ -1038,7 +1136,43 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
             {team.name}
           </h1>
         )}
-        {team.project_handle && <span class={styles.projectBadge}>{team.project_name || team.project_handle}</span>}
+        <div class={styles.projectAffiliations}>
+          <div class={styles.projectBadgeList}>
+            {associatedProjects.map(project => (
+              <span key={project.id} class={styles.projectBadge} title={project.name}>{project.name}</span>
+            ))}
+          </div>
+          <button type="button" class={styles.projectEditButton} aria-label="Edit team projects" title="Edit team projects" onClick={() => void openProjectEditor()}>
+            <Pencil size={12} />
+          </button>
+          {editingProjects && (
+            <form class={styles.projectPopover} onSubmit={(event) => { event.preventDefault(); void handleProjectsSave() }}>
+              <strong>Associated projects</strong>
+              <div class={styles.projectChoices}>
+                {projectOptions.map(project => (
+                  <label key={project.id}>
+                    <input
+                      type="checkbox"
+                      checked={projectDraftIds.includes(project.id)}
+                      onChange={(event) => setProjectDraftIds(current =>
+                        (event.target as HTMLInputElement).checked
+                          ? [...current, project.id]
+                          : current.filter(projectId => projectId !== project.id)
+                      )}
+                      disabled={savingProjects}
+                    />
+                    {project.display_name || project.name}
+                  </label>
+                ))}
+                {projectOptions.length === 0 && <span>No projects available</span>}
+              </div>
+              <div class={styles.projectActions}>
+                <button type="button" onClick={() => setEditingProjects(false)} disabled={savingProjects}>Cancel</button>
+                <button type="submit" disabled={savingProjects || !projectDraftChanged}>{savingProjects ? 'Saving…' : 'Save projects'}</button>
+              </div>
+            </form>
+          )}
+        </div>
         <span class={styles.teamMeta}>
           <Radio size={12} class={styles.activeIcon} />
           {activeMemberCount} active / {members.length} sessions
@@ -1049,7 +1183,74 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
         </button>
       </div>
 
-      <div class={styles.main}>
+        <section class={`${styles.descriptionBar} ${editingDescription ? styles.descriptionBarEditing : ''} ${descriptionExpanded && !editingDescription ? styles.descriptionBarExpanded : ''}`} aria-label="Team description">
+          {editingDescription ? (
+            <form class={styles.descriptionForm} onSubmit={(event) => { event.preventDefault(); void handleDescriptionSave() }}>
+              <textarea
+                class={styles.descriptionInput}
+                aria-label="Team description text"
+                value={descriptionDraft}
+                onInput={(event) => setDescriptionDraft((event.target as HTMLTextAreaElement).value)}
+                onFocus={(event) => { event.currentTarget.scrollTop = 0 }}
+                onKeyDown={(event) => {
+                  if (event.key === 'Escape') { event.preventDefault(); setEditingDescription(false); setDescriptionExpanded(false) }
+                  if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); void handleDescriptionSave() }
+                }}
+                disabled={savingDescription}
+                autoFocus
+              />
+              <div class={styles.descriptionActions}>
+                <button type="button" onClick={() => { setEditingDescription(false); setDescriptionExpanded(false) }} disabled={savingDescription}>Cancel</button>
+                <button type="submit" disabled={savingDescription || descriptionDraft.trim() === (team.description || '').trim()}>
+                  {savingDescription ? 'Saving…' : 'Save description'}
+                </button>
+              </div>
+            </form>
+          ) : (
+            <>
+              {team.description ? (
+                descriptionExpanded ? (
+                  <div class={styles.descriptionExpandedContent}>
+                    {descriptionHtml
+                      ? <div class={styles.descriptionMarkdown} dangerouslySetInnerHTML={{ __html: descriptionHtml }} />
+                      : <div class={styles.descriptionMarkdown} style={{ whiteSpace: 'pre-wrap' }}>{team.description}</div>}
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    class={styles.descriptionToggle}
+                    onClick={() => setDescriptionExpanded(true)}
+                    aria-label="Expand team description"
+                    aria-expanded="false"
+                  >
+                    <span class={styles.descriptionText}>{descriptionPreview}</span>
+                    <ChevronRight size={14} class={styles.descriptionChevron} />
+                  </button>
+                )
+              ) : (
+                <span class={styles.descriptionEmpty}>Add a description to keep the team’s scope clear.</span>
+              )}
+              {team.description && descriptionExpanded && (
+                <button type="button" class={styles.descriptionCollapse} onClick={() => setDescriptionExpanded(false)} aria-label="Collapse team description" aria-expanded="true"><ChevronRight size={14} class={styles.descriptionChevronExpanded} /></button>
+              )}
+              <button
+                type="button"
+                class={styles.descriptionEditButton}
+                onClick={() => { setDescriptionDraft(team.description || ''); setEditingDescription(true) }}
+                aria-label={team.description ? 'Edit team description' : 'Add team description'}
+              >
+                <Pencil size={12} />
+              </button>
+            </>
+          )}
+        </section>
+
+      <nav class={styles.teamViews} aria-label="Team views">
+        <Link href={`/teams/${id}`} aria-current={!isTeamSpace ? 'page' : undefined}>Board</Link>
+        <Link href={`/teams/${id}?view=space`} aria-current={isTeamSpace ? 'page' : undefined}>Team Space</Link>
+      </nav>
+      {isTeamSpace && <TeamSpacePanel team={team} />}
+      <div class={styles.main} style={isTeamSpace ? { display: 'none' } : undefined}>
         {/* Left Panel - Session Cards */}
         <div class={styles.sessionsPanel}>
           <div class={styles.sessionsPanelHeader}>
@@ -1073,6 +1274,7 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
               <SessionCard
                 key={member.session_id}
                 member={member}
+                isLead={team.lead_session_id === member.session_id}
                 idx={idx}
                 isSelected={focusedSessionId === member.session_id}
                 isDragging={dragIdx === idx}
@@ -1235,22 +1437,22 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
                           )
                         }
                       return (
-                          <div class={clsx(styles.segment, styles[segment.role], resultClass, targetClass)} {...resultProps}>
-                          <div class={styles.segmentHeader}>
+                          <div class={clsx(styles.segment, sessionStyles.segment, sessionStyles[segment.role], resultClass, targetClass)} {...resultProps}>
+                          <div class={sessionStyles.segmentHeader}>
                             {segment.role === 'user' ? <><User size={12} /> User</> :
                              segment.role === 'thinking' ? <><Bot size={12} /> Thinking</> :
                              <><Bot size={12} /> Assistant</>}
                               {resultClass && isExactPhrase(segment.content, searchQuery) && <span class={styles.exactPhraseBadge}>Exact phrase</span>}
                           </div>
                             {searchTerms.length > 0 ? (
-                                  <div class={styles.segmentContent}>{highlightedSearchText(parsedContextOpen ? segment.content : searchExcerpt(segment.content, searchTerms, searchQuery), highlightTerms, searchQuery)}</div>
+                                  <div class={sessionStyles.segmentContent}>{highlightedSearchText(parsedContextOpen ? segment.content : searchExcerpt(segment.content, searchTerms, searchQuery), highlightTerms, searchQuery)}</div>
                             ) : parsedHtml.has(segment.content) ? (
                               <div
-                                class={clsx('khef-content', styles.segmentContent, styles.segmentMarkdown)}
+                                class={clsx('khef-content', sessionStyles.segmentContent, sessionStyles.segmentMarkdown)}
                                 dangerouslySetInnerHTML={{ __html: parsedHtml.get(segment.content)! }}
                               />
                             ) : (
-                              <div class={styles.segmentContent}>{segment.content}</div>
+                              <div class={sessionStyles.segmentContent}>{segment.content}</div>
                             )}
                         </div>
                       )
@@ -1278,17 +1480,17 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
 
                         if (searchTerms.length > 0 && !rawContextOpen) return (
                           <div
-                            class={clsx(styles.segment, styles[entry.type] || '', styles.searchResultClickable)}
+                            class={clsx(styles.segment, sessionStyles.segment, sessionStyles[entry.type] || '', styles.searchResultClickable)}
                             onClick={() => setSearchContextTarget({ viewMode: 'raw', key: entryKey })}
                           >
-                              <div class={styles.segmentHeader}>{entry.type === 'user' ? 'User' : 'Assistant'}{isExactPhrase(rawEntrySearchText(entry, showThinking, showTools), searchQuery) && <span class={styles.exactPhraseBadge}>Exact phrase</span>}</div>
-                              <div class={styles.segmentContent}>{highlightedSearchText(searchExcerpt(rawEntrySearchText(entry, showThinking, showTools), searchTerms, searchQuery), highlightTerms, searchQuery)}</div>
+                              <div class={sessionStyles.segmentHeader}>{entry.type === 'user' ? 'User' : 'Assistant'}{isExactPhrase(rawEntrySearchText(entry, showThinking, showTools), searchQuery) && <span class={styles.exactPhraseBadge}>Exact phrase</span>}</div>
+                              <div class={sessionStyles.segmentContent}>{highlightedSearchText(searchExcerpt(rawEntrySearchText(entry, showThinking, showTools), searchTerms, searchQuery), highlightTerms, searchQuery)}</div>
                           </div>
                         )
 
                       return (
-                          <div key={entryKey} class={clsx(styles.segment, styles[entry.type] || '', rawContextOpen && searchContextTarget?.key === entryKey && styles.searchContextTarget)}>
-                          <div class={styles.segmentHeader}>
+                          <div key={entryKey} class={clsx(styles.segment, sessionStyles.segment, sessionStyles[entry.type] || '', rawContextOpen && searchContextTarget?.key === entryKey && styles.searchContextTarget)}>
+                          <div class={sessionStyles.segmentHeader}>
                             {entry.type === 'user' ? <><User size={12} /> <span>User</span></> : <><Bot size={12} /> <span>Assistant</span></>}
                             {entry.message?.model && <span class={styles.modelBadge}>{entry.message.model}</span>}
                           </div>
@@ -1296,15 +1498,15 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
                             const blockKey = getRawBlockKey(entry, i, block, bi)
 
                             if (block.type === 'text' && block.text) {
-                                return <div key={blockKey} class={styles.segmentContent}>{highlightedSearchText(block.text, highlightTerms, searchQuery)}</div>
+                                return <div key={blockKey} class={sessionStyles.segmentContent}>{highlightedSearchText(block.text, highlightTerms, searchQuery)}</div>
                             }
 
                             if (block.type === 'thinking' && block.thinking) {
                               if (!showThinking) return null
                               return (
-                                <div key={blockKey} class={`${styles.segment} ${styles.thinking}`} style={{ marginTop: '4px' }}>
-                                  <div class={styles.segmentHeader}><Bot size={12} /> <span>Thinking</span></div>
-                                    <div class={styles.segmentContent}>{highlightedSearchText(block.thinking, highlightTerms, searchQuery)}</div>
+                                <div key={blockKey} class={`${styles.segment} ${sessionStyles.segment} ${sessionStyles.thinking}`} style={{ marginTop: '4px' }}>
+                                  <div class={sessionStyles.segmentHeader}><Bot size={12} /> <span>Thinking</span></div>
+                                    <div class={sessionStyles.segmentContent}>{highlightedSearchText(block.thinking, highlightTerms, searchQuery)}</div>
                                 </div>
                               )
                             }
@@ -1453,6 +1655,9 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
       {contextMenu && (
         <TeamCardContextMenu
           member={contextMenu.member}
+          isLead={contextMenu.member.session_id === team.lead_session_id}
+          savingLead={savingLead}
+          onChangeLead={changeLead}
           position={contextMenu.position}
           onClose={() => setContextMenu(null)}
           onViewSession={(sessionId) => {
@@ -1507,7 +1712,7 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
               <div class={`${sessionStyles.modalField} ${sessionStyles.replyField}`}>
                 <label class={sessionStyles.modalLabel} for="team-chunk-reply-content">Message</label>
                 <textarea id="team-chunk-reply-content" ref={replyInputRef} class={`${sessionStyles.modalTextarea} ${sessionStyles.replyTextarea}`} value={replyDraft.content} onInput={(event) => setReplyDraft(current => current && ({ ...current, content: (event.target as HTMLTextAreaElement).value }))} disabled={sendingReply} />
-                <p class={sessionStyles.modalSummaryNote}>Add your reply below the quoted chunk. Cmd+Enter sends.</p>
+                  <p class={sessionStyles.modalSummaryNote}>Add your reply below the chunk text. Cmd+Enter sends.</p>
               </div>
               <div class={sessionStyles.modalActions}>
                 <button type="button" class={sessionStyles.modalCancel} onClick={() => setReplyDraft(null)} disabled={sendingReply}>Cancel</button>
@@ -1548,6 +1753,9 @@ export function TeamBoardPage({ id }: TeamBoardPageProps) {
 /* ─── Context Menu ─── */
 
 interface TeamCardContextMenuProps {
+  isLead: boolean
+  savingLead: boolean
+  onChangeLead: (sessionId: string | null) => void
   member: SessionTeamMember
   position: { x: number; y: number }
   onClose: () => void
@@ -1557,7 +1765,7 @@ interface TeamCardContextMenuProps {
   onRemove: (sessionId: string) => void
 }
 
-function TeamCardContextMenu({ member, position, onClose, onViewSession, onCopyId, onCopyResume, onRemove }: TeamCardContextMenuProps) {
+function TeamCardContextMenu({ member, isLead, savingLead, onChangeLead, position, onClose, onViewSession, onCopyId, onCopyResume, onRemove }: TeamCardContextMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -1574,19 +1782,20 @@ function TeamCardContextMenu({ member, position, onClose, onViewSession, onCopyI
     return () => document.removeEventListener('keydown', handleKey)
   }, [onClose])
 
-  // Clamp to viewport
-  const menuWidth = 200, menuHeight = 140, pad = 8
-  let x = position.x, y = position.y
-  if (typeof window !== 'undefined') {
-    if (x > window.innerWidth - menuWidth - pad) x = window.innerWidth - menuWidth - pad
-    if (y > window.innerHeight - menuHeight - pad) y = window.innerHeight - menuHeight - pad
-  }
+  useLayoutEffect(() => {
+    const menu = menuRef.current
+    if (!menu) return
+    const pad = 8
+    menu.style.left = Math.max(pad, Math.min(position.x, window.innerWidth - menu.offsetWidth - pad)) + 'px'
+    menu.style.top = Math.max(pad, Math.min(position.y, window.innerHeight - menu.offsetHeight - pad)) + 'px'
+    menu.querySelector('button')?.focus({ preventScroll: true })
+  }, [position])
 
   return (
     <div
       ref={menuRef}
       class={styles.ctxMenu}
-      style={{ left: `${x}px`, top: `${y}px` }}
+      style={{ left: position.x, top: position.y }}
       onClick={(e) => e.stopPropagation()}
       onMouseDown={(e) => e.stopPropagation()}
     >
@@ -1601,6 +1810,9 @@ function TeamCardContextMenu({ member, position, onClose, onViewSession, onCopyI
           <Play size={13} /> Copy Resume Command
         </button>
       )}
+      <button class={styles.ctxItem} disabled={savingLead} onClick={() => { onChangeLead(isLead ? null : member.session_id); onClose() }}>
+        <Crown size={13} /> {isLead ? 'Clear team lead' : 'Make Lead'}
+      </button>
       <div class={styles.ctxDivider} />
       <button class={clsx(styles.ctxItem, styles.ctxItemDanger)} onClick={() => { onRemove(member.session_id); onClose() }}>
         <Trash2 size={13} /> Remove from Team

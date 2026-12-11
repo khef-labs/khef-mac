@@ -9,6 +9,7 @@ import styles from '../MemoryPage.module.css'
 interface Slide {
   id: string
   type: string
+  sourceType?: string
   content: string
   position: { current: number; total: number } | null
   startAtEnd: boolean
@@ -18,6 +19,7 @@ interface Props {
   requestedId: string
   memoryId: string
   memoryType: string
+  sourceType?: string
   content: string
   renderFragment: (markdown: string) => Promise<string>
   navPosition: { current: number; total: number } | null
@@ -89,6 +91,7 @@ function SlidePane({ slide, active, stepCommand, renderFragment, onReady, onBoun
   return isCanvas ? (
     <CanvasViewer
       content={slide.content}
+      sourceType={slide.sourceType}
       presentation
       presentationActive={active}
       startRevealed={slide.startAtEnd}
@@ -106,11 +109,11 @@ function SlidePane({ slide, active, stepCommand, renderFragment, onReady, onBoun
 }
 
 export function MemorySlideshowOverlay({
-  requestedId, memoryId, memoryType, content, renderFragment, navPosition, startAtEnd,
+  requestedId, memoryId, memoryType, sourceType, content, renderFragment, navPosition, startAtEnd,
   onClose, onNext, onPrev, onDiagramClick,
 }: Props) {
   const [slides, setSlides] = useState<Slide[]>([{
-    id: memoryId, type: memoryType, content, position: navPosition, startAtEnd,
+    id: memoryId, type: memoryType, sourceType, content, position: navPosition, startAtEnd,
   }])
   const [activeId, setActiveId] = useState(memoryId)
   const [stepCommand, setStepCommand] = useState<{ id: number; targetId: string; direction: 'next' | 'prev' } | null>(null)
@@ -128,9 +131,9 @@ export function MemorySlideshowOverlay({
   useEffect(() => {
     if (memoryId === activeId || slides.some(slide => slide.id === memoryId)) return
     setSlides(previous => [...previous, {
-      id: memoryId, type: memoryType, content, position: navPosition, startAtEnd,
+      id: memoryId, type: memoryType, sourceType, content, position: navPosition, startAtEnd,
     }])
-  }, [memoryId, memoryType, content, navPosition, startAtEnd, activeId, slides])
+  }, [memoryId, memoryType, sourceType, content, navPosition, startAtEnd, activeId, slides])
 
   useEffect(() => () => {
     if (outgoingTimer.current) clearTimeout(outgoingTimer.current)

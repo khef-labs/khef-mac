@@ -81,6 +81,20 @@ describe('session identities', () => {
     );
   }
 
+  it('resolves exact legacy nicknames and only the current holder after transfer', async () => {
+    const resolve = async (name: string, assistant = 'codex-cli') =>
+      (await app.inject(`/api/session-identities/resolve/for-resume?nickname=${name}&assistant=${assistant}`)).json().session_id;
+    await insertSession(S1, 'hana', 'inactive');
+    expect(await resolve('han')).toBeNull();
+    expect(await resolve('HANA')).toBe(S1);
+    await insertSession(S2, null, 'active');
+    const assumed = await app.inject({ method: 'POST', url: '/api/session-identities/hana/assume', payload: { session_id: S2 } });
+    expect(assumed.statusCode).toBe(200);
+    await client.query('UPDATE sessions SET updated_at = NOW() WHERE id = $1', [S1]);
+    expect(await resolve('hana')).toBe(S2);
+    expect(await resolve('hana', 'claude-code')).toBeNull();
+  });
+
   it('assumes an inactive legacy nickname holder into a new identity', async () => {
     const s1DbId = await insertSession(S1, 'hana', 'inactive');
     const s2DbId = await insertSession(S2, null, 'active');

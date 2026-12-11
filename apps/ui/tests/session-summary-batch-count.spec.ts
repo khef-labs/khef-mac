@@ -26,7 +26,7 @@ import { expectNoVisibleErrors } from './utils/test-helpers'
  * asserting the 10s sync poll never calls plan) is deliberately follow-up work.
  */
 
-const SESSION_ID = '78abc035-dcb1-420d-89cd-7617b469e1b6'
+const SESSION_ID = '00000000-0000-7000-8000-f5965e638a77'
 
 const SESSION_DETAIL = {
   session: {
@@ -36,7 +36,7 @@ const SESSION_DETAIL = {
     message_count: 3536,
     started_at: '2026-09-09T22:34:48.393Z',
     ended_at: '2026-09-14T18:26:15.831Z',
-    project: { id: '019bfb22-c7f9-7fa8-8383-9da68a0620aa', handle: 'khef', display_name: 'Khef', name: 'khef' },
+    project: { id: '00000000-0000-7000-8000-d8e010a2a2c0', handle: 'khef', display_name: 'Khef', name: 'khef' },
     assistant: { handle: 'claude-code', name: 'Claude Code' },
     file_path: `/tmp/${SESSION_ID}.jsonl`,
     status: 'ended',
@@ -48,7 +48,7 @@ const SESSION_DETAIL = {
 function summaryResponse(batches: { total: number; new: number }) {
   return {
     summary: {
-      id: '01a09c8c-21b2-730f-9cff-8a4ec5a42caf',
+      id: '00000000-0000-7000-8000-0d522d621ab2',
       content: 'Existing summary content.',
       chunk_count: 655,
       created_at: '2026-09-13T20:53:44.498Z',
@@ -56,8 +56,8 @@ function summaryResponse(batches: { total: number; new: number }) {
     },
     snapshots: [],
     job: {
-      id: '01a09c79-2e77-7802-873a-488643b1cf1d',
-      run_id: '01a09c79-3cdf-759d-a8c3-ec3feb6741a7',
+      id: '00000000-0000-7000-8000-1fb046481902',
+      run_id: '00000000-0000-7000-8000-e871e762cec1',
       status: 'completed',
       error: null,
       duration_ms: 1238208,
@@ -165,7 +165,7 @@ test.describe('Session summary batch count', () => {
   })
 
   test('starting a summary links to the newly running Kdag job', async ({ page }) => {
-    const runningJobId = '01a09c79-2e77-7802-873a-488643b1cf2e'
+    const runningJobId = '00000000-0000-7000-8000-ed88fba84d99'
     let running = false
     await mockSessionPage(page, {
       batches: { total: 15, new: 15 },

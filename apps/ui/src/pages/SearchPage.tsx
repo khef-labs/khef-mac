@@ -34,6 +34,10 @@ import type { Memory, Pagination, Project, MemoryType, SessionSearchResult, Sess
 import { setEditorDeepLink } from '../lib/editorDeepLink'
 import { buildTypeHierarchy, uniqueTypeList } from '../lib/memoryTypes'
 import styles from './SearchPage.module.css'
+import { isHttpUrlQuery, searchUrlMentions, type UrlMentionResponse } from '../lib/urlMentionSearch'
+import { UrlMentionResults } from '../components/search/UrlMentionResults'
+import { teamSpaceRequest } from '../lib/teamSpace'
+import type { GlobalCollection } from '../lib/api'
 
 type SearchMode = 'keyword' | 'semantic'
 type SearchCollection = 'memories' | 'sessions' | 'commits' | 'slack' | 'source' | 'docs'
@@ -144,6 +148,8 @@ export function SearchPage() {
   // Parse URL params
   const params = new URLSearchParams(searchString)
   const urlQuery = params.get('q') || ''
+  const isUrlQuery = isHttpUrlQuery(urlQuery) && !params.get('external_url')
+  const urlMentionOffset = Math.max(0, Number(params.get('url_offset')) || 0)
   const urlMode = (params.get('mode') as SearchMode) || 'keyword'
   const urlCollection = (params.get('collection') as SearchCollection) || 'memories'
   const urlIncludeThinking = params.get('includeThinking') === 'true'
@@ -182,6 +188,13 @@ export function SearchPage() {
   const [vectorEnabled, setVectorEnabled] = useState(false)
   const [filters, setFilters] = useState<FilterValues>(urlFilters)
   const [memories, setMemories] = useState<Memory[]>([])
+  const [urlMentionResults, setUrlMentionResults] = useState<UrlMentionResponse | null>(null)
+  const [collectionMatches, setCollectionMatches] = useState<GlobalCollection[]>([])
+  const [collectionPage, setCollectionPage] = useState({ key: '', offset: 0 })
+  const collectionOffset = collectionPage.key === searchString ? collectionPage.offset : 0
+  const [collectionPaging, setCollectionPaging] = useState<{ total_count: number; has_more: boolean } | null>(null)
+  const [collectionLoading, setCollectionLoading] = useState(false)
+  const [collectionError, setCollectionError] = useState('')
   const [sessionResults, setSessionResults] = useState<SessionSearchResult[]>([])
   const [keywordSessionResults, setKeywordSessionResults] = useState<SessionKeywordSearchResult[]>([])
   const [commitResults, setCommitResults] = useState<CommitSearchResult[]>([])
@@ -861,11 +874,34 @@ export function SearchPage() {
     }
   }, [deleteTarget])
 
+  useEffect(() => {
+    const controller = new AbortController()
+    setCollectionMatches([])
+    setCollectionPaging(null)
+    setCollectionError('')
+    setCollectionLoading(false)
+    if (!urlQuery || isUrlQuery || parseMemoryIdQuery(urlQuery) || urlCollection !== 'memories' ||
+      Object.entries(urlFilters).some(([key,value]) => !['project_ids','sort','date_range_mode'].includes(key) && Boolean(value))) return
+    const collectionParams = new URLSearchParams({ q: urlQuery, backends: 'collections',limit: '20', offset: String(collectionOffset) })
+    if (urlFilters.project_ids) collectionParams.set('project_ids',urlFilters.project_ids)
+    setCollectionLoading(true)
+    teamSpaceRequest<{ collections: GlobalCollection[]; meta: { collection_pagination?: { total_count: number; has_more: boolean } } }>(`/search?${collectionParams}`,undefined,'GET',controller.signal)
+      .then(data => {
+        if (!controller.signal.aborted) {
+          setCollectionMatches(data.collections ?? [])
+          setCollectionPaging(data.meta?.collection_pagination ?? null)
+        }
+      }).catch(error => { if (!controller.signal.aborted) setCollectionError(error.message) })
+      .finally(() => { if (!controller.signal.aborted) setCollectionLoading(false) })
+    return () => controller.abort()
+  }, [searchString,refreshKey,collectionOffset])
+
   // Fetch results when URL params change
   useEffect(() => {
     let cancelled = false
 
     const clearAllResults = () => {
+      setUrlMentionResults(null)
       setMemories([])
       setSessionResults([])
       setKeywordSessionResults([])
@@ -928,6 +964,17 @@ export function SearchPage() {
     }
 
     const loadBySearch = async () => {
+      if (isUrlQuery) {
+        try {
+          const result = await searchUrlMentions(urlQuery, urlFilters.project_ids, urlMentionOffset)
+          if (cancelled) return
+          clearAllResults()
+          setUrlMentionResults(result)
+        } catch (err: any) {
+          if (!cancelled) { clearAllResults(); setError(err.message || 'URL lookup failed') }
+        }
+        return
+      }
       // Short UUID-prefix lookup (memories tab): agents often paste a truncated
       // id like "019eac9b" instead of the full UUID. Resolve it against the
       // memories id_prefix endpoint before falling back to full-text search.
@@ -1230,7 +1277,7 @@ export function SearchPage() {
   const isIdQuery = memoryIdFilter.length > 0
 
   return (
-    <div class={styles.page}>
+    <div class={`${styles.page} ${isUrlQuery ? styles.urlLookupPage : ''}`}>
       <div class={styles.header}>
         <div class={styles.titleRow}>
           <h1 class={styles.title}>Search</h1>
@@ -1248,7 +1295,7 @@ export function SearchPage() {
             placeholder="Press Enter to search"
             submitOnEnter
           />
-          {vectorEnabled && (
+          {vectorEnabled && !isUrlQuery && (
             <div class={styles.modeToggle}>
               <span class={styles.modeLabel}>Mode</span>
               <button
@@ -1516,6 +1563,7 @@ export function SearchPage() {
           )}
         </div>
           <FiltersPanel
+            projectOnly={isUrlQuery}
             filters={filters}
             onChange={handleFiltersChange}
             projects={projects}
@@ -1541,43 +1589,62 @@ export function SearchPage() {
         </div>
       )}
 
-      {searchMode === 'semantic' && !isIdQuery && searchCollection === 'memories' && (
+      {searchMode === 'semantic' && !isIdQuery && !isUrlQuery && searchCollection === 'memories' && (
         <div class={styles.searchHint}>
           Using semantic search. Query, project, type, and external URL filters are supported. Press Enter to search.
         </div>
       )}
 
-      {!isIdQuery && searchCollection === 'sessions' && (
+      {!isIdQuery && !isUrlQuery && searchCollection === 'sessions' && (
         <div class={styles.searchHint}>
           Searching session transcripts ({searchMode} mode). Press Enter to search.
         </div>
       )}
 
-      {!isIdQuery && searchCollection === 'commits' && (
+      {!isIdQuery && !isUrlQuery && searchCollection === 'commits' && (
         <div class={styles.searchHint}>
           Searching indexed commit messages (semantic). Press Enter to search.
         </div>
       )}
 
-      {!isIdQuery && searchCollection === 'slack' && (
+      {!isIdQuery && !isUrlQuery && searchCollection === 'slack' && (
         <div class={styles.searchHint}>
           Searching ingested Slack messages (semantic). Press Enter to search.
         </div>
       )}
 
-      {!isIdQuery && searchCollection === 'source' && (
+      {!isIdQuery && !isUrlQuery && searchCollection === 'source' && (
         <div class={styles.searchHint}>
           Searching indexed source code (semantic). Press Enter to search.
         </div>
       )}
 
-      {!isIdQuery && searchCollection === 'docs' && (
+      {!isIdQuery && !isUrlQuery && searchCollection === 'docs' && (
         <div class={styles.searchHint}>
           Searching indexed documents (semantic). Press Enter to search.
         </div>
       )}
 
-      {isIdQuery ? (
+      {(collectionMatches.length>0 || collectionLoading || collectionError || collectionOffset>0) && <section aria-label="Matching collections"><h2>Collections{collectionPaging ? ` (${collectionPaging.total_count})` : ''}</h2>
+        {collectionLoading && <p role="status">Finding collections…</p>}
+        {collectionError && <p role="alert">{collectionError}</p>}
+        {collectionMatches.map(collection => <CollectionResultCard key={collection.id} collection={collection}
+          onClick={() => setLocation(collection.url || `/collections/${collection.id}`)} />)}
+        {(collectionOffset>0 || collectionPaging?.has_more) && <nav aria-label="Collection result pages">
+          <button disabled={collectionLoading || collectionOffset===0} onClick={() => setCollectionPage({ key: searchString, offset: Math.max(0,collectionOffset-20) })}>Previous collections</button>
+          <span> Page {Math.floor(collectionOffset/20)+1} </span>
+          <button disabled={collectionLoading || !collectionPaging?.has_more} onClick={() => setCollectionPage({ key: searchString, offset: collectionOffset+20 })}>Next collections</button>
+        </nav>}
+      </section>}
+      {isUrlQuery ? (
+        <UrlMentionResults result={urlMentionResults} loading={isLoading} offset={urlMentionOffset}
+          onRefresh={() => setRefreshKey(key => key + 1)}
+          onPage={offset => {
+            const next = new URLSearchParams(searchString)
+            next.set('url_offset', String(offset))
+            setLocation(`/search?${next}`)
+          }} />
+      ) : isIdQuery ? (
         idEntity?.kind === 'project' ? (
           <ProjectResultCard
             project={idEntity.project}
@@ -1586,7 +1653,7 @@ export function SearchPage() {
         ) : idEntity?.kind === 'collection' ? (
           <CollectionResultCard
             collection={idEntity.collection}
-            onClick={() => setLocation(`/projects/${idEntity.collection.project_id}/collections/${idEntity.collection.id}`)}
+            onClick={() => setLocation(idEntity.collection.url || `/projects/${idEntity.collection.project_id}/collections/${idEntity.collection.id}`)}
           />
         ) : idEntity?.kind === 'session' ? (
           <div class={styles.sessionCardList}>

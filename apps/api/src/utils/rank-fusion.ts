@@ -61,6 +61,10 @@ export interface FuseOptions {
    * jump a known one.
    */
   updatedAtById?: Map<string, number>;
+  /** Explicit recency intent breaks equal fused scores before source ranks. */
+  preferRecencyOnScoreTie?: boolean;
+  /** Team-only fixed six-decimal relevance buckets, then ownership. */
+  contextPriorityById?: Map<string, number>;
 }
 
 /**
@@ -120,7 +124,18 @@ export function fuseRankings(opts: FuseOptions): FusedResult[] {
 
   results.sort((a, b) => {
     if (a.identifierTier !== b.identifierTier) return b.identifierTier - a.identifierTier;
+    if (opts.contextPriorityById) {
+      const delta = Math.round(b.score * 1e6) - Math.round(a.score * 1e6);
+      if (delta) return delta;
+      const priority = (opts.contextPriorityById.get(b.memoryId) ?? 0) - (opts.contextPriorityById.get(a.memoryId) ?? 0);
+      if (priority) return priority;
+    }
     if (a.score !== b.score) return b.score - a.score;
+      if (opts.preferRecencyOnScoreTie) {
+        const left = opts.updatedAtById?.get(a.memoryId) ?? Number.NEGATIVE_INFINITY;
+        const right = opts.updatedAtById?.get(b.memoryId) ?? Number.NEGATIVE_INFINITY;
+        if (left !== right) return right - left;
+      }
 
     // Source ranks, in the order sources were supplied. A result a source did
     // not return sorts after one it did.

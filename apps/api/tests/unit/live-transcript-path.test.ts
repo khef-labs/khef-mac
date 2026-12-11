@@ -6,7 +6,7 @@ import { resolveLiveTranscriptPath } from '../../src/services/live-transcript-pa
 
 describe('live transcript path resolution', () => {
   let root: string;
-  const id = '91d67c98-0216-4a1c-907e-4ed44b8f3fd4';
+  const id = '00000000-0000-7000-8000-da107e168f61';
   beforeEach(async () => { root = await mkdtemp(join(tmpdir(), 'live-transcript-')); });
   afterEach(async () => { await rm(root, { recursive: true, force: true }); });
 

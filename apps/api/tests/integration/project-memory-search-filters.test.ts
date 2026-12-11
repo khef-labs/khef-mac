@@ -50,7 +50,9 @@ describe('GET /api/projects/:id/memories — keyword filter contract', () => {
   const add = async (handle: string, title: string, content: string, type = 'context') => {
     const res = await app.inject({
       method: 'POST', url: `/api/projects/${projectId}/memories`,
-      payload: { handle, title, content, type },
+        payload: { handle, title, content, type,
+          ...(['context', 'pattern', 'commands'].includes(type) ? { parent_type: 'knowledge' } : {}),
+        },
     });
     expect(res.statusCode).toBe(201);
     ids[handle] = JSON.parse(res.payload).memory.id;

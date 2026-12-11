@@ -7,6 +7,8 @@ description: Use when asked to assume or take over a named Khef session identity
 
 Make the current session the holder of a durable named session identity (e.g. `hana`), inheriting its summaries, compactions, searchable history, and live-message routing — then catch up on the inherited context.
 
+In user-facing language, say this session will **become the named identity** (for example, “This session will become carol”). Do not suggest that the named identity takes over the physical session.
+
 ## Workflow
 
 1. **Determine the target name.** Take it from the user's phrasing or the skill arguments (`/assume-identity hana` → `hana`). If no name was given, ask — never guess. Names are case-insensitive, kebab-friendly (`a-z0-9_-`), and `me`/`all` are reserved.
@@ -45,6 +47,7 @@ Make the current session the holder of a durable named session identity (e.g. `h
 6. **Build the handoff from archived artifacts.**
    - Read the latest inherited summary from the assume result directly; count it as one of the two snapshots and do not fetch it again. If it is missing but summaries exist, call `get_session_summary(nickname: "<name>")` as a starting point.
    - Use `query_khef` to list snapshot and compaction metadata for this named identity. Include rows linked by `identity_id` and legacy rows with a null `identity_id` whose `session_id` belongs to `session_identity_members`. Exclude trashed snapshots. Fetch full content for the two most recent distinct summary snapshots, ordered by creation time across all member sessions. Do not read every older snapshot; fetch an additional one only to resolve a concrete gap in the handoff.
+   - For Codex member sessions, also query `session_compaction_summaries` by every `session_identity_members.session_id`, regardless of archive counts. Match readable summaries to `session_compactions` on both `session_id` and `event_at`; an encrypted compaction placeholder does not mean its readable summary is missing. Read relevant summaries newer than or not covered by the snapshots. If a newer compaction lacks a readable summary, check the previous holder's recent transcript for later work and disclose the gap.
    - Read compactions that are newer than, or not clearly covered by, those two summaries. If fewer than two summaries exist, also read up to the two most recent compactions. If no archived artifacts exist, say that the identity has no documented handoff. Do not substitute a raw transcript search unless Roger asks or a specific gap needs checking.
 
 7. **Report the handoff.** State the identity, previous holder if any, member and artifact counts. Synthesize the reviewed summaries and compactions into a compact account of the ongoing goal, key decisions, completed work, open work, blockers, and next concrete action. Distinguish current work from superseded or completed items, and identify gaps in what the selected artifacts cover.

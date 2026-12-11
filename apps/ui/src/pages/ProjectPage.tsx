@@ -1791,7 +1791,7 @@ export function ProjectPage({ projectId }: Props) {
         <div class={styles.list}>
           <CollectionResultCard
             collection={idEntity.collection}
-            onClick={() => setLocation(`/projects/${idEntity.collection.project_id}/collections/${idEntity.collection.id}`)}
+            onClick={() => setLocation(idEntity.collection.url || `/projects/${idEntity.collection.project_id}/collections/${idEntity.collection.id}`)}
           />
         </div>
       ) : idEntity?.kind === 'session' ? (

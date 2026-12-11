@@ -95,6 +95,11 @@ import { startAutoEmbedScheduler, stopAutoEmbedScheduler } from './services/kvec
 import metricsPlugin from './plugins/metrics';
 import ptyRoutes from './routes/pty';
 import { startPtyDaemon, stopPtyDaemon } from './services/pty-daemon';
+import browserTabRoutes from './routes/browser-tabs';
+import localAppRoutes from './routes/local-apps';
+import { localApps } from './services/local-apps';
+import { startUrlMentionWorker, stopUrlMentionWorker } from './services/url-mention-worker';
+import teamSpaceRoutes from './routes/team-space';
 
 const fastify = Fastify({
   loggerInstance: logger
@@ -182,6 +187,8 @@ fastify.register(backupRoutes, { prefix: '/api/backups' });
 fastify.register(slackRoutes, { prefix: '/api/slack' });
 fastify.register(seedRoutes, { prefix: '/api/seed' });
 fastify.register(collectionRoutes, { prefix: '/api/projects/:projectId/collections' });
+fastify.register(collectionRoutes, { prefix: '/api/session-teams/:projectId/collections', teamOwned: true });
+fastify.register(teamSpaceRoutes, { prefix: '/api/session-teams/:id/space' });
 fastify.register(globalCollectionsRoute, { prefix: '/api/collections' });
 fastify.register(memoryCollectionsRoute, { prefix: '/api/projects/:projectId/memories/:memoryId/collections' });
 fastify.register(filesystemRoutes, { prefix: '/api/fs' });
@@ -195,6 +202,8 @@ fastify.register(sessionTeamRoutes, { prefix: '/api/session-teams' });
 fastify.register(sessionEventRoutes, { prefix: '/api/sse' });
 fastify.register(ptyRoutes, { prefix: '/api/pty' });
 fastify.register(taskRunnerRoutes, { prefix: '/api/task-runner' });
+fastify.register(browserTabRoutes, { prefix: '/api/browser-tabs' });
+fastify.register(localAppRoutes, { prefix: '/api/local-apps' });
 
 fastify.get('/health', async () => {
   return { status: 'ok', timestamp: new Date().toISOString() };
@@ -203,6 +212,10 @@ fastify.get('/health', async () => {
 const start = async () => {
   try {
     await fastify.listen({ port: PORT, host: HOST });
+    startUrlMentionWorker();
+
+    // Local app restoration runs independently of the rest of API startup.
+    void localApps.initialize().catch((err) => logger.warn({ err }, 'Local apps initialization failed'));
 
     // Run startup tasks (non-blocking)
     runStartupDiscovery().catch((err) => {
@@ -305,7 +318,9 @@ const start = async () => {
 };
 
 const shutdown = async () => {
+  await localApps.shutdown();
   stopVectorSyncWorker();
+  stopUrlMentionWorker();
   stopPlanFileWatcher();
   stopMemoryFileWatcher();
   stopSessionSyncWorker();

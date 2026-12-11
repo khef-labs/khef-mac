@@ -55,26 +55,25 @@ describe('Memory search — id_prefix with a query', () => {
     const pr = await app.inject({ method: 'POST', url: '/api/projects', payload: { handle: 'idp', name: 'IDP' } });
     projectId = JSON.parse(pr.payload).project.id;
 
-    const add = async (handle: string, title: string, content: string) => {
-      const res = await app.inject({
-        method: 'POST', url: `/api/projects/${projectId}/memories`,
-        payload: { handle, title, content, type: 'context' },
-      });
-      return JSON.parse(res.payload).memory.id as string;
-    };
-    // Both match the query text, so only the prefix can separate them.
-    targetId = await add('zarquon-alpha', 'Zarquon alpha', 'The zarquon subsystem, alpha variant.');
-    otherId = await add('zarquon-beta', 'Zarquon beta', 'The zarquon subsystem, beta variant.');
-
     // These are UUIDv7 and are created milliseconds apart, so they share a long
     // leading hex run — a natural 8-char prefix would match both and the tests
     // would prove nothing. Pin ids that differ in the first nibble instead.
     targetId = '01111111-1111-7111-8111-111111111111';
     otherId = '0222222f-2222-7222-8222-222222222222';
-    await client.query('UPDATE memories SET id = $1 WHERE handle = $2 AND project_id = $3',
-      [targetId, 'zarquon-alpha', projectId]);
-    await client.query('UPDATE memories SET id = $1 WHERE handle = $2 AND project_id = $3',
-      [otherId, 'zarquon-beta', projectId]);
+    // Insert stable IDs directly: changing a created memory's primary key is
+    // forbidden once URL-index registration references it.
+    for (const [id, handle, title, content] of [
+      [targetId, 'zarquon-alpha', 'Zarquon alpha', 'The zarquon subsystem, alpha variant.'],
+      [otherId, 'zarquon-beta', 'Zarquon beta', 'The zarquon subsystem, beta variant.'],
+    ]) {
+      const inserted = await client.query(`INSERT INTO memories(id, project_id, handle, title, content, memory_type_id, status_id)
+        SELECT $1,$2,$3,$4,$5,t.id,status.id FROM memory_types t
+        JOIN memory_types parent ON parent.id=t.parent_id
+        JOIN memory_type_statuses status ON status.memory_type_id=t.id AND status.status_value='current'
+        WHERE t.name='context' AND parent.name='knowledge'`,
+      [id, projectId, handle, title, content]);
+      expect(inserted.rowCount).toBe(1);
+    }
   });
 
   it('narrows a query to the memory matching the prefix', async () => {

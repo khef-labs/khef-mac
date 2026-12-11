@@ -223,20 +223,8 @@ export async function fetchGoogleDoc(docId: string): Promise<GoogleDocContent> {
  * Fetch comments from a Google Doc.
  */
 export async function fetchDocComments(docId: string): Promise<GoogleComment[]> {
-  const res = await driveApiFetch(
-    `${GOOGLE_DRIVE_API_URL}/files/${docId}/comments?fields=comments(id,author,content,quotedFileContent,createdTime,resolved,replies(id,author,content,createdTime))`
-  )
-
-  if (!res.ok) {
-    // Comments might not be available for all doc types
-    if (res.status === 403 || res.status === 404) {
-      return []
-    }
-    const body = await res.text()
-    throw driveApiError('Failed to fetch comments', res.status, body)
-  }
-
-  const data = await res.json() as {
+  type Page = {
+    nextPageToken?: string
     comments?: Array<{
       id: string
       author?: { displayName?: string }
@@ -252,8 +240,34 @@ export async function fetchDocComments(docId: string): Promise<GoogleComment[]> 
       }>
     }>
   }
+  const results: NonNullable<Page['comments']> = []
+  let token: string | undefined
+  let restarted = false
+  const seenTokens = new Set<string>()
+  while (true) {
+    const params = new URLSearchParams({
+      pageSize: '100',
+      includeDeleted: 'false',
+      fields: 'nextPageToken,comments(id,author,content,quotedFileContent,createdTime,resolved,replies(id,author,content,createdTime))',
+    })
+    if (token) params.set('pageToken', token)
+    const res = await driveApiFetch(`${GOOGLE_DRIVE_API_URL}/files/${encodeURIComponent(docId)}/comments?${params}`)
+    if (!res.ok) {
+      if (token && res.status === 400 && !restarted) {
+        restarted = true; results.length = 0; token = undefined; seenTokens.clear(); continue
+      }
+      throw driveApiError('Failed to fetch comments', res.status, await res.text())
+    }
+    const page = await res.json() as Page
+    results.push(...(page.comments || []))
+    token = page.nextPageToken
+    if (token && seenTokens.has(token)) throw new Error('Google returned a repeated comments page token')
+    if (token) seenTokens.add(token)
+    if (!token) break
+  }
 
-  return (data.comments || []).map((c) => ({
+  // Drive defines embedded replies as the full chronological list.
+  return [...new Map(results.map(c => [c.id, c])).values()].map((c) => ({
     id: c.id,
     author: c.author?.displayName || 'Unknown',
     content: c.content || '',

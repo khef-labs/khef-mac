@@ -98,7 +98,7 @@ function cells(line: ItermLine): { text: string; style?: ItermStyle }[] {
   // Some iTerm versions omit cell-width runs for simple prompt rows. Recover
   // only when every character has a known single-column width; complex Unicode
   // without width metadata still fails closed rather than misaligning styles.
-  if (offset !== chars.length) return chars.every(char => /^[\x20-\x7e\u00a0❯›]$/.test(char))
+  if (offset !== chars.length) return chars.every(char => /^[\x00\x20-\x7e\u00a0❯›]$/.test(char))
     ? chars.map((text, index) => ({ text, style: styles[index] }))
     : [];
   return result;
@@ -111,7 +111,7 @@ export function hasEmptyPromptAtCursor(screen: ItermScreen): boolean {
   if (startY === undefined) return false;
   const y = screen.cursor.y - startY;
   const line = screen.contents[y];
-  const prompt = (line?.text ?? '').match(/^\s*[❯›>]\s*/);
+  const prompt = (line?.text ?? '').match(/^[\s\0]*[❯›>][\s\0]*/);
   if (!prompt || (line?.text ?? '').slice(prompt[0].length).trim()) return false;
   const row = cells(line!);
   let prefix = '';
@@ -132,7 +132,7 @@ export function ghostSuggestionBlocker(screen: ItermScreen): string | null {
   const y = screen.cursor.y - startY;
   const line = screen.contents[y];
   if (!line) return 'The cursor is outside the visible iTerm screen.';
-  const prompt = (line.text ?? '').match(/^\s*[❯›>]\s*/);
+  const prompt = (line.text ?? '').match(/^[\s\0]*[❯›>][\s\0]*/);
   if (!prompt) return 'The cursor row has no recognized assistant prompt.';
   const row = cells(line);
   let prefix = '';
@@ -145,12 +145,15 @@ export function ghostSuggestionBlocker(screen: ItermScreen): string | null {
   for (let n = y; n < screen.contents.length; n++) {
     const current = screen.contents[n];
     if (n > y && /^[─━]+/.test(current.text ?? '')) break;
-    for (const cell of cells(current).slice(n === y ? inputStart : 0)) {
+    const mapped = cells(current);
+    if ((current.text ?? '').length > 0 && mapped.length === 0) return 'iTerm did not provide matching character cells for the prompt text.';
+    for (const cell of mapped.slice(n === y ? inputStart : 0)) {
       if (!cell.text.trim()) continue;
       if (!cell.style || !(cell.style.faint || cell.style.italic)) return 'Prompt text is not marked as a suggestion.';
       found = true;
     }
     if (current.continuation !== 2) break;
+    if (!screen.contents[n + 1]) return 'iTerm did not provide the complete prompt continuation.';
   }
   return found ? null : 'No styled suggestion was found at the prompt.';
 }

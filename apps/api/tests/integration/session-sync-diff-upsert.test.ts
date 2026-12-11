@@ -18,7 +18,7 @@ import {
   type UsageStats,
 } from '../../src/services/session-sync';
 
-const SESSION_UUID = 'd1ff0000-1111-2222-3333-444455556666';
+const SESSION_UUID = '00000000-0000-7000-8000-a1747fdfc76e';
 
 // CHUNK_TARGET_SIZE is 2000 — a ~1500-char message reliably lands one message
 // per chunk, so N messages ≈ N chunks. Vary the body by index so chunk hashes

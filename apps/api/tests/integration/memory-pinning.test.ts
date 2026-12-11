@@ -48,7 +48,7 @@ describe('Memory Pinning', () => {
     const res = await app.inject({
       method: 'POST',
       url: `/api/projects/${testProjectId}/memories`,
-      payload: { handle, title, content: `Content for ${title}`, type: 'context' }
+      payload: { handle, title, content: `Content for ${title}`, type: 'context', parent_type: 'knowledge' }
     });
     return JSON.parse(res.body).memory.id;
   }
