@@ -24,6 +24,43 @@ afterEach(() => {
 });
 
 describe('Codex session sync parsing', () => {
+  for (const tail of [false, true]) {
+    it(`keeps the fork identity instead of overwriting its parent during ${tail ? 'tail' : 'full'} parsing`, async () => {
+      const childId = '00000000-0000-7000-8000-000000000001';
+      const parentId = '00000000-0000-7000-8000-000000000002';
+      const childMeta = {
+        timestamp: '2026-12-05T16:55:12.000Z', type: 'session_meta',
+        payload: { id: childId, cwd: '/tmp/child', timestamp: '2026-12-05T16:55:12.000Z' },
+      };
+      const filePath = writeJsonl([
+        childMeta,
+        { timestamp: '2026-12-05T16:55:12.000Z', type: 'session_meta',
+          payload: { id: parentId, cwd: '/tmp/parent', timestamp: '2026-11-24T00:00:00.000Z' } },
+        { timestamp: '2026-12-05T17:21:26.000Z', type: 'response_item',
+          payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Fork work' }] } },
+      ]);
+      const registered = await readCodexSessionMeta(filePath);
+      const parsed = await parseCodexSession(filePath, tail ? {
+        startByte: Buffer.byteLength(JSON.stringify(childMeta) + '\n'),
+        prior: {
+          startedAt: new Date('2026-12-05T16:55:12.000Z'),
+          messageCountBefore: 0, totalInputTokens: 0, totalOutputTokens: 0,
+          totalCacheCreationTokens: 0, totalCacheReadTokens: 0, contextWindowTokens: 0,
+          contextProseChars: 0, contextToolResultChars: 0, contextBaselineTokens: null,
+          contextBaselineAt: null, contextBaselineSharedTokens: null, model: null,
+          providerRateLimits: null,
+        },
+      } : {});
+
+      expect(parsed.sessionId).toBe(registered?.sessionId);
+      expect(parsed.sessionId).toBe(childId);
+      expect(parsed.startedAt?.toISOString()).toBe('2026-12-05T16:55:12.000Z');
+      if (!tail) expect(parsed.projectPath).toBe('/tmp/child');
+      expect(parsed.endedAt?.toISOString()).toBe('2026-12-05T17:21:26.000Z');
+      expect(parsed.messages.map(message => message.content)).toEqual(['Fork work']);
+    });
+  }
+
   it('records top-level compacted events used by current Codex rollouts', async () => {
     const filePath = writeJsonl([
       { type: 'session_meta', payload: { id: '00000000-0000-7000-8000-c50780fce854', cwd: '/tmp' } },

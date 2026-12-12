@@ -128,7 +128,7 @@ export function MemoryPage({ id }: Props) {
   const tts = useSpeechSynthesis()
 
   // Highlight the current block being read aloud
-  useTtsHighlight(contentRef, tts.isSpeaking && !isReadingOpen, tts.currentChunkIndex, tts.chunks, tts.spokenCharIndex)
+  useTtsHighlight(contentRef, tts, !isReadingOpen)
 
   const {
     collectionName,

@@ -425,7 +425,7 @@
 }
 
 /* TTS highlight tracker — applied via data-tts-active attribute */
-.contentMarkdown [data-tts-active] {
+.contentMarkdown [data-tts-active]:not([data-tts-word-active]) {
   background: color-mix(in srgb, var(--accent) 12%, transparent);
   border-radius: var(--radius-sm);
   box-shadow: -4px 0 0 0 var(--accent);

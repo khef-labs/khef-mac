@@ -42,7 +42,7 @@ test('narration follows repeated vocabulary without jumping to another paragraph
       'Ember canvas stone book river flows beyond the second wall.',
     ].join('\n\n')
     const memoryResponse = await retryOn429(() => request.post(`${apiBase}/projects/${projectId}/memories`, {
-      data: { handle: 'narration-memory', title: 'Narration memory', type: 'context', content },
+        data: { handle: 'narration-memory', title: 'Narration memory', type: 'context', parent_type: 'knowledge', content },
     }))
     expect(memoryResponse.ok()).toBeTruthy()
     const memoryId = (await memoryResponse.json()).memory.id as string

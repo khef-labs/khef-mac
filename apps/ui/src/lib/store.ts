@@ -58,6 +58,7 @@ export interface KhefState {
   tts: {
     rate: number
     voiceUri: string | null
+      language: string
   }
   // Export preferences
   export: {
@@ -206,6 +207,7 @@ const DEFAULTS: KhefState = {
   tts: {
     rate: 1.0,
     voiceUri: null,
+    language: 'auto',
   },
   export: {
     diagramTheme: 'neutral',

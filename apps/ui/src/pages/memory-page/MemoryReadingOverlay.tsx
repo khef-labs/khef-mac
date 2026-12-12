@@ -8,6 +8,7 @@ import { buildToc } from './lib'
 import pageStyles from '../MemoryPage.module.css'
 import styles from './MemoryReadingOverlay.module.css'
 import { extractSpeechText } from '../../lib/speech-text'
+import { speechStartForElement } from '../../lib/speech-ranges'
 
 interface Props {
   memoryId: string
@@ -48,7 +49,7 @@ export function MemoryReadingOverlay({ memoryId, title, content, html, contentSt
   const scrollRef = useRef<HTMLDivElement>(null)
   const articleRef = useRef<HTMLElement>(null)
   const readingContentRef = useRef<HTMLDivElement>(null)
-  useTtsHighlight(readingContentRef, tts.isSpeaking, tts.currentChunkIndex, tts.chunks, tts.spokenCharIndex)
+  useTtsHighlight(readingContentRef, tts)
   const toc = useMemo(() => buildToc(content), [content])
   const showTitle = toc[0]?.depth !== 1 || toc[0].text.trim().toLocaleLowerCase() !== title.trim().toLocaleLowerCase()
   const positionKey = `khef-reading-position:${memoryId}`
@@ -121,7 +122,7 @@ export function MemoryReadingOverlay({ memoryId, title, content, html, contentSt
           <div class={styles.controls}>
             {toc.length > 0 && <button type="button" class={styles.control} onClick={() => setShowOutline(value => !value)} aria-label={showOutline ? 'Hide outline' : 'Show outline'} title="Toggle outline"><ListTree size={17} /></button>}
             <div class={styles.audioControls} role="group" aria-label="Audio playback">
-              <SpeechControls tts={tts} onRead={() => tts.speak(readingContentRef.current ? extractSpeechText(readingContentRef.current, true) : '', 'text')} inline />
+                <SpeechControls tts={tts} onRead={() => tts.speak(readingContentRef.current ? extractSpeechText(readingContentRef.current, true) : '', 'text')} inline showLanguage />
             </div>
             <div class={styles.controlGroup} role="group" aria-label="Text size">
               <button type="button" onClick={() => setSettings(value => ({ ...value, fontSize: Math.max(16, value.fontSize - 2) }))} disabled={settings.fontSize <= 16} aria-label="Decrease text size"><Minus size={15} /></button>
@@ -150,7 +151,14 @@ export function MemoryReadingOverlay({ memoryId, title, content, html, contentSt
         <main class={styles.scroller} ref={scrollRef} onScroll={updatePosition} data-testid="reading-scroll">
           <article ref={articleRef} class={clsx(styles.article, styles[settings.width], pageStyles.contentMarkdown, contentStyleClass)} style={{ fontSize: `${settings.fontSize}px` }}>
             {showTitle && <h1 class={styles.title}>{title}</h1>}
-            <div ref={readingContentRef} dangerouslySetInnerHTML={{ __html: html }} />
+              <div ref={readingContentRef} dangerouslySetInnerHTML={{ __html: html }} onClick={event => {
+                if (!tts.isSpeaking || !readingContentRef.current || (event.target as Element).closest('a,button,summary') || !window.getSelection()?.isCollapsed) return
+                const target = (event.target as Element).closest('p,h1,h2,h3,h4,h5,h6,li,blockquote,tr,pre')
+                if (!target) return
+                const text = extractSpeechText(readingContentRef.current, true)
+                const offset = speechStartForElement(readingContentRef.current, target, text, false)
+                if (offset !== undefined) tts.speakFrom(text, target.textContent || '', 'text', offset)
+              }} />
           </article>
           <div class={styles.endMarker}>End of memory</div>
         </main>

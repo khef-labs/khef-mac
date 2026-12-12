@@ -1,0 +1,13 @@
+::highlight(khef-tts-word) {
+  background-color: color-mix(in srgb, var(--accent) 32%, var(--bg));
+  color: var(--fg);
+}
+
+[data-tts-active]:not([data-tts-word-active]) {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  box-shadow: -3px 0 0 var(--accent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-tts-active] { transition: none !important; }
+}

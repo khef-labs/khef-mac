@@ -5,6 +5,43 @@ import { expectNoVisibleErrors, resolveApiBase } from './utils/test-helpers'
 // settles — wait on concrete selectors instead of load state.
 
 test.describe('Sessions list redesign', () => {
+  test('Updated follows transcript timestamps instead of heartbeat or session start', async ({ page }) => {
+    await page.clock.setFixedTime(new Date('2026-12-12T12:00:00Z'))
+    await page.route('**/api/sse*', route => route.abort())
+    await page.route('**/api/sessions/summary-actions', route => route.fulfill({ json: { actions: [] } }))
+    await page.route('**/api/sessions/counts', route => route.fulfill({ json: { counts: [
+      { assistant_handle: 'codex-cli', assistant_name: 'Codex', total: 4, active: 2 },
+    ] } }))
+    let polls = 0
+    await page.route('**/api/active-sessions*', route => {
+      polls++
+      return route.fulfill({ json: { sessions: [
+        { id: 'idle-active', nickname: 'idle', last_seen_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+          transcript: { message_count: 10, started_at: '2026-12-01T00:00:00Z', ended_at: '2026-12-12T09:00:00Z' } },
+        { id: 'unsynced-active', nickname: 'unsynced', last_seen_at: new Date().toISOString(), transcript: null },
+      ] } })
+    })
+    await page.route(/\/api\/sessions\?/, route => {
+      expect(new URL(route.request().url()).searchParams.get('sort')).toBe('ended_at')
+      return route.fulfill({ json: { sessions: [
+        { id: 'newly-started', nickname: 'newer-start', message_count: 2, project: { name: 'Test', handle: 'test' },
+          started_at: '2026-12-11T00:00:00Z', ended_at: '2026-12-11T06:00:00Z', updated_at: '2026-12-12T12:00:00Z' },
+        { id: 'older-start', nickname: 'older-start', message_count: 2, project: { name: 'Test', handle: 'test' },
+          started_at: '2026-12-01T00:00:00Z', ended_at: '2026-12-12T10:00:00Z', updated_at: '2026-12-12T12:00:00Z' },
+      ], pagination: { total: 2, limit: 100, offset: 0 } } })
+    })
+    await page.goto('/sessions?assistant=codex-cli')
+    const updated = page.getByTestId('active-session--idle-active').getByTestId('session-row--updated')
+    await expect(updated).toHaveText('3h ago')
+    await expect(updated).toHaveAttribute('datetime', '2026-12-12T09:00:00Z')
+    await expect(page.getByTestId('active-session--unsynced-active').getByTestId('session-row--updated')).toHaveText('—')
+    await expect(page.getByTestId('session-card--older-start').getByTestId('session-row--updated')).toHaveText('2h ago')
+    await expect(page.getByTestId('session-card--newly-started').getByTestId('session-row--updated')).toHaveText('1d ago')
+    await expect(page.locator('[data-testid^="session-card--"]').first()).toHaveAttribute('data-testid', 'session-card--older-start')
+    await page.reload()
+    await expect.poll(() => polls).toBeGreaterThan(1)
+    await expect(updated).toHaveText('3h ago')
+  })
   for (const assistant of ['codex-cli','claude-code']) {
     test(`shows latest model and effort for active and recent ${assistant} sessions`, async ({page}) => {
       const model = assistant === 'codex-cli' ? 'gpt-6.1-sol' : 'claude-opus-5-5'
@@ -16,7 +53,7 @@ test.describe('Sessions list redesign', () => {
         transcript:{current_model:model,reasoning_effort:'medium',model:'old-model',context_window_tokens:100,message_count:5},
       }]}}))
       await page.route(/\/api\/sessions\?/,route=>route.fulfill({json:{sessions:[{
-            id:'settings-recent',nickname:'recent-settings',led_teams:[{id:'team-editor',name:'Editorial'}],project:{id:'settings-project',name:'settings-internal',display_name:'Application Settings',handle:'settings'},
+            id:'settings-recent',nickname:'recent-settings',led_teams:[{id:'team-editor',name:'Editorial'},{id:'team-apps',name:'App Resources'},{id:'team-fraud',name:'Fraud'}],project:{id:'settings-project',name:'settings-internal',display_name:'Application Settings',handle:'settings'},
         current_model:model,reasoning_effort:'high',model:'old-model',message_count:5,started_at:'2026-11-20T00:00:00Z',updated_at:'2026-11-20T00:00:00Z',
       },{
         id:'settings-unknown',nickname:'unknown-settings',current_model:null,reasoning_effort:null,model:'historical-model',
@@ -24,9 +61,19 @@ test.describe('Sessions list redesign', () => {
       }],pagination:{total:2,limit:100,offset:0}}}))
       await page.goto(`/sessions?assistant=${assistant}`)
       await expect(page.getByTestId('active-session--settings-active')).toContainText(`${model} · medium`)
-        await expect(page.getByTestId('active-session--settings-active').getByText('Leads: Search & Discovery · Build', {exact:true})).toBeVisible()
-        await expect(page.getByTestId('session-card--settings-recent').getByText('Leads: Editorial', {exact:true})).toBeVisible()
-        await expect(page.getByTestId('session-card--settings-unknown')).not.toContainText('Leads:')
+        await expect(page.getByTestId('active-session--settings-active').getByRole('group', {name:'Leads: Search & Discovery, Build',exact:true})).toBeVisible()
+        await expect(page.getByTestId('session-card--settings-recent').getByRole('group', {name:'Leads: Editorial, App Resources, Fraud',exact:true})).toBeVisible()
+        await expect(page.getByTestId('session-card--settings-unknown').getByRole('group', {name:/^Leads:/})).toHaveCount(0)
+        const recent = page.getByTestId('session-card--settings-recent'), tags=recent.getByRole('group', {name:'Leads: Editorial, App Resources, Fraud',exact:true})
+        await expect(tags).toHaveAttribute('title','Leads: Editorial, App Resources, Fraud')
+        await expect(tags).toContainText('+2')
+        await expect(tags.getByText('App Resources',{exact:true})).toHaveCount(0)
+        await expect(tags.getByText('Fraud',{exact:true})).toHaveCount(0)
+        const nickname=await recent.getByText('recent-settings',{exact:true}).boundingBox(), chip=await tags.boundingBox(), modelLabel=await recent.getByText(`${model} · high`,{exact:true}).boundingBox()
+        expect(nickname&&chip&&modelLabel).toBeTruthy()
+        expect(Math.abs((nickname!.y+nickname!.height/2)-(chip!.y+chip!.height/2))).toBeLessThan(2)
+        expect(chip!.y+chip!.height).toBeLessThanOrEqual(modelLabel!.y)
+        if(assistant==='codex-cli')await page.screenshot({path:'../../shadow/sessions-lead-tags.png'})
         await expect(page.getByTestId('active-session--settings-active')).toContainText('Application Settings')
         await expect(page.locator('a[href="/sessions/settings-recent"]')).toContainText('Application Settings')
       await expect(page.getByText(`${model} · high`,{exact:true})).toBeVisible()

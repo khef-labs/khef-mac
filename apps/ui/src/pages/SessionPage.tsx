@@ -24,8 +24,12 @@ import { useKdagBackends } from '../hooks/useKdagBackends'
 import { CODEX_FAMILY_MODELS, ModelSelectOptions, modelDisplayName } from '../components/ui/ModelSelectOptions'
 import { SessionModelLabel } from '../components/session/SessionModelLabel'
 import { useLiveUpdates } from '../hooks/useLiveUpdates'
-import { useSpeechSynthesis } from '../hooks/useSpeechSynthesis'
+import { prepareSpeechText, useSpeechSynthesis } from '../hooks/useSpeechSynthesis'
+import { useTtsHighlight } from '../hooks/useTtsHighlight'
+import { mapSpeechRanges, speechStartForRange } from '../lib/speech-ranges'
 import { SpeechControls } from '../components/shared/SpeechControls'
+import { SpeechLanguageSelect } from '../components/shared/SpeechLanguageSelect'
+import { SpeechRateSelect } from '../components/shared/SpeechRateSelect'
 import { SessionContextMenu } from '../components/shared/SessionContextMenu'
 import { buildTypeHierarchy, getTypeLabel } from '../lib/memoryTypes'
 import { getContextUsageLevel } from '../lib/contextUsage'
@@ -239,8 +243,8 @@ function chunkReplyContent(text: string): string {
   return `${text.trim().replace(/\r\n?/g, '\n').replace(/\n(?:[ \t]*\n)+/g, '\n')}\n\n`
 }
 
-function searchExcerpt(text: string, terms: string[]): string {
-  if (terms.length === 0 || text.length <= 420) return text
+function searchExcerptWindows(text: string, terms: string[]): Array<{ start: number; end: number }> {
+  if (terms.length === 0 || text.length <= 420) return [{ start: 0, end: text.length }]
   const lower = text.toLocaleLowerCase()
   const windows = terms
     .map(term => {
@@ -253,7 +257,7 @@ function searchExcerpt(text: string, terms: string[]): string {
     .filter((window): window is { start: number; end: number } => window !== null)
     .sort((a, b) => a.start - b.start)
 
-  if (windows.length === 0) return text.slice(0, 420) + (text.length > 420 ? '…' : '')
+  if (windows.length === 0) return [{ start: 0, end: Math.min(420, text.length) }]
 
   const merged: Array<{ start: number; end: number }> = []
   for (const window of windows) {
@@ -263,9 +267,26 @@ function searchExcerpt(text: string, terms: string[]): string {
   }
 
   return merged.slice(0, 4).map(window => {
-    const excerpt = text.slice(window.start, window.end).trim()
-    return `${window.start > 0 ? '…' : ''}${excerpt}${window.end < text.length ? '…' : ''}`
-  }).join('\n\n')
+    const value = text.slice(window.start, window.end)
+    return { start: window.start + value.length - value.trimStart().length,
+      end: window.end - value.length + value.trimEnd().length }
+  })
+}
+
+function searchExcerpt(text: string, terms: string[]): string {
+  return searchExcerptWindows(text, terms).map(window =>
+    `${window.start > 0 ? '…' : ''}${text.slice(window.start, window.end)}${window.end < text.length ? '…' : ''}`).join('\n\n')
+}
+
+function speechSearchText(text: string, terms: string[], full: boolean) {
+  const windows = full ? [{ start: 0, end: text.length }] : searchExcerptWindows(text, terms)
+  return windows.map((window, index) => <>
+    {index > 0 && '\n\n'}{window.start > 0 && '…'}
+    <span data-tts-source-start={window.start} data-tts-source-end={window.end}>
+      {highlightedSearchText(text.slice(window.start, window.end), terms)}
+    </span>
+    {window.end < text.length && '…'}
+  </>)
 }
 
 function highlightedSearchText(text: string, terms: string[]) {
@@ -320,10 +341,13 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
   }>({ id, timer: null, inFlight: false, pending: false, active: true })
   const tts = useSpeechSynthesis()
   const [speakingSegmentKey, setSpeakingSegmentKey] = useState<string | null>(null)
+  const [speechSelection, setSpeechSelection] = useState<{ key: string; offset: number; text: string } | null>(null)
+  const speechSelectionMap = useRef<{ root: Element; text: string; original: string; words: ReturnType<typeof mapSpeechRanges> } | null>(null)
   // One controller for the page, rather than one global speech queue per card.
   useEffect(() => {
     tts.stop()
     setSpeakingSegmentKey(null)
+    setSpeechSelection(null)
   }, [id, tts.stop])
   const [isLoading, setIsLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -1315,6 +1339,8 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
   // Chat input state
   const [isSending, setIsSending] = useState(false)
   const conversationRef = useRef<HTMLDivElement>(null)
+  useTtsHighlight(conversationRef, tts, viewMode === 'parsed' && !!speakingSegmentKey,
+    speakingSegmentKey ? `[data-tts-segment="${CSS.escape(speakingSegmentKey)}"] [data-tts-content]` : undefined)
 
   const refreshSession = useCallback(async () => {
     try {
@@ -1700,19 +1726,68 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
     }
   }, [viewMode, displayedSegments, speakingSegmentKey, tts.stop])
 
+  useEffect(() => {
+    if (viewMode !== 'parsed' || !tts.isSupported) { setSpeechSelection(null); return }
+    let frame = 0
+    const observer = new MutationObserver(() => { speechSelectionMap.current = null })
+    if (conversationRef.current) observer.observe(conversationRef.current, { childList: true, subtree: true, characterData: true,
+      attributes: true, attributeFilter: ['data-tts-source-start', 'data-tts-source-end', 'data-tts-segment'] })
+    const update = () => {
+      // Keep keyboard activation available when focus moves to the action.
+      if (document.activeElement?.matches('[data-tts-read-from]')) return
+      const selection = window.getSelection()
+      const range = selection?.rangeCount && !selection.isCollapsed ? selection.getRangeAt(0) : null
+      const segmentElement = range?.startContainer.parentElement?.closest<HTMLElement>('[data-tts-segment]')
+      const key = segmentElement?.dataset.ttsSegment
+      const root = segmentElement?.querySelector<HTMLElement>('[data-tts-content]')
+      const segment = displayedSegments.find(segment => segment.key === key)
+      if (!range || !root || !segment || !conversationRef.current?.contains(root)) { setSpeechSelection(null); return }
+      const text = prepareSpeechText(segment.content)
+      if (observer.takeRecords().length) speechSelectionMap.current = null
+      let map = speechSelectionMap.current
+      if (!map || map.root !== root || map.text !== text || map.original !== segment.content) {
+        map = { root, text, original: segment.content, words: mapSpeechRanges(root, text, true, segment.content) }
+        speechSelectionMap.current = map
+      }
+      const offset = speechStartForRange(root, range, text, map.words)
+      setSpeechSelection(previous => offset === undefined ? null : previous && previous.key === key && previous.offset === offset && previous.text === text
+        ? previous : { key: segment.key, offset, text })
+    }
+    const queue = () => { cancelAnimationFrame(frame); frame = requestAnimationFrame(update) }
+    document.addEventListener('selectionchange', queue)
+    document.addEventListener('focusout', queue)
+    queue()
+    return () => { cancelAnimationFrame(frame); observer.disconnect(); speechSelectionMap.current = null; document.removeEventListener('selectionchange', queue); document.removeEventListener('focusout', queue) }
+  }, [viewMode, displayedSegments, tts.isSupported])
+
   const speechControls = (segment: ParsedSegment) => (
+    <>
     <SpeechControls
       inline
       tts={{
         ...tts,
         isSpeaking: speakingSegmentKey === segment.key && tts.isSpeaking,
         isPaused: speakingSegmentKey === segment.key && tts.isPaused,
+          error: speakingSegmentKey === segment.key ? tts.error : null,
       }}
       onRead={() => {
         setSpeakingSegmentKey(segment.key)
         tts.speak(segment.content)
       }}
     />
+    {speechSelection?.key === segment.key && tts.isSupported && <button
+      type="button" class={styles.readFromSelection} data-tts-read-from
+      onMouseDown={event => { event.preventDefault(); event.stopPropagation() }}
+      onClick={event => {
+        event.stopPropagation()
+        // A polling update must not reuse an offset into old segment content.
+        if (speechSelection.text !== prepareSpeechText(segment.content)) { setSpeechSelection(null); return }
+        setSpeakingSegmentKey(segment.key)
+        tts.speakFrom(segment.content, '', 'markdown', speechSelection.offset)
+        setSpeechSelection(null)
+      }}
+    >Read from here</button>}
+    </>
   )
 
   if (isLoading) {
@@ -2421,6 +2496,7 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
         contextWindowTokens={session.context_window_tokens ?? null}
       />
 
+      {viewMode === 'parsed' && <div class={styles.readingLanguageBar}><SpeechLanguageSelect tts={tts} /><SpeechRateSelect tts={tts} /></div>}
       <div class={styles.conversation} ref={conversationRef}>
         {mentionTarget?.validating && <p role="status">Locating stored URL mention…</p>}
         {mentionTarget?.error && <p role="status">{mentionTarget.error}</p>}
@@ -2455,6 +2531,7 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
                 const isCommand = segment.toolName === 'Bash'
                 return (
                   <div
+                    data-tts-segment={segment.key}
                     class={clsx(
                       styles.toolBlock,
                       searchTerms.length > 0 && !parsedContextOpen && styles.searchResultClickable,
@@ -2516,15 +2593,16 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
                 )
               }
               return (
-                <div
-                  class={clsx(
-                    styles.segment,
+                  <div
+                    data-tts-segment={segment.key}
+                    class={clsx(
+                      styles.segment,
                     styles[segment.role],
                     searchTerms.length > 0 && !parsedContextOpen && styles.searchResultClickable,
                     parsedContextOpen && searchContextTarget?.key === segment.key && styles.searchContextTarget,
                   )}
                   onClick={searchTerms.length > 0 && !parsedContextOpen
-                    ? () => setSearchContextTarget({ viewMode: 'parsed', key: segment.key })
+                      ? () => { if (window.getSelection()?.isCollapsed !== false) setSearchContextTarget({ viewMode: 'parsed', key: segment.key }) }
                     : undefined}
                   onContextMenu={(e: MouseEvent) => {
                     e.preventDefault()
@@ -2550,12 +2628,14 @@ export function SessionPage({ id, projectId }: SessionPageProps) {
                     )}
                     {speechControls(segment)}
                   </div>
-                  {searchTerms.length > 0 ? (
+                    <div data-tts-content>
+                    {searchTerms.length > 0 ? (
                     <div class={`${styles.segmentContent} ${styles.searchExcerpt}`}>
-                      {highlightedSearchText(parsedContextOpen ? segment.content : searchExcerpt(segment.content, searchTerms), searchTerms)}
+                        {speechSearchText(segment.content, searchTerms, parsedContextOpen)}
                     </div>
                   ) : <ParsedMarkdown key={mentionTarget?.key === segment.key ? mentionTarget.range?.token : segment.key} content={segment.content}
-                    mention={mentionTarget?.key === segment.key ? mentionTarget.range : undefined} />}
+                      mention={mentionTarget?.key === segment.key ? mentionTarget.range : undefined} />}
+                    </div>
                 </div>
               )
             }}

@@ -15,6 +15,8 @@ import type { useMemoryContentRenderer } from './useMemoryContentRenderer'
 import type { useMemoryContentEditor } from './useMemoryContentEditor'
 import type { useComments } from '../../hooks/useComments'
 import type { useSpeechSynthesis } from '../../hooks/useSpeechSynthesis'
+import { prepareSpeechText } from '../../hooks/useSpeechSynthesis'
+import { speechStartForElement } from '../../lib/speech-ranges'
 import type { Memory } from '../../types'
 import styles from '../MemoryPage.module.css'
 
@@ -557,13 +559,15 @@ export function MemoryContentSection({
               dangerouslySetInnerHTML={{ __html: renderedContentWithSearchMatches }}
               data-testid="memory-page--content-markdown"
               onClick={(e) => {
-                if (!tts.isSpeaking || !memory?.content) return
+                  if (!tts.isSpeaking || !memory?.content || (e.target as HTMLElement).closest('a,button,summary') || !window.getSelection()?.isCollapsed) return
                 // Find the closest block-level element that was clicked
                 const target = (e.target as HTMLElement).closest('p, h1, h2, h3, h4, h5, h6, li, blockquote, tr, pre')
                 if (!target) return
                 const snippet = target.textContent || ''
                 if (snippet.trim().length < 5) return
-                tts.speakFrom(memory.content, snippet)
+                  const root = e.currentTarget as HTMLDivElement
+                  const offset = speechStartForElement(root, target, prepareSpeechText(memory.content))
+                  if (offset !== undefined) tts.speakFrom(memory.content, snippet, 'markdown', offset)
               }}
             />
           )}

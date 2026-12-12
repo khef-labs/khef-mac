@@ -45,7 +45,7 @@
 .widthControl:hover .widthChevron, .widthControl:focus-within .widthChevron { color: var(--accent); }
 .control:hover, .controlGroup button:not(:disabled):hover { border-color: var(--accent); color: var(--accent); }
 
-.layout { min-height: 0; flex: 1; display: flex; }
+.layout { position: relative; min-height: 0; flex: 1; display: flex; }
 .outline {
   width: clamp(210px, 20vw, 285px);
   flex: none;
@@ -87,6 +87,6 @@
 @media (max-width: 760px) {
   .toolbar { align-items: flex-start; flex-wrap: wrap; padding: var(--space-2) var(--space-3); }
   .controls { width: 100%; flex-wrap: wrap; }
-  .outline { position: absolute; top: 96px; bottom: 0; z-index: 1; background: var(--surface); box-shadow: 4px 0 16px #0002; }
+  .outline { position: absolute; top: 0; bottom: 0; z-index: 1; background: var(--surface); box-shadow: 4px 0 16px #0002; }
   .article { width: calc(100% - 32px); }
 }

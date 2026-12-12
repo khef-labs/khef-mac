@@ -876,9 +876,13 @@ export async function parseCodexSession(
 
   const messages: ParsedMessage[] = [];
   const messageOffsets: number[] = [];
-  let sessionIdFromMeta: string | undefined;
-  let projectPath: string | undefined;
-  let startedAt: Date | undefined = prior.startedAt;
+  // Forks can include their parent's session_meta after their own header.
+  // Match registration's first-header identity, including when a tail starts
+  // after that header; inherited metadata must never redirect writes to a parent.
+  const headMeta = startByte > 0 ? await readCodexSessionMeta(filePath) : null;
+  let sessionIdFromMeta: string | undefined = headMeta?.sessionId;
+  let projectPath: string | undefined = headMeta?.cwd ?? undefined;
+  let startedAt: Date | undefined = prior.startedAt ?? headMeta?.startedAt ?? undefined;
   let endedAt: Date | undefined = prior.endedAt;
   const modelCounts = new Map<string, number>();
   let totalInputTokens = prior.totalInputTokens;
@@ -1012,7 +1016,8 @@ export async function parseCodexSession(
       if (entry.type === 'session_meta') {
         const payload = entry.payload ?? {};
         if (typeof payload.id === 'string' && payload.id) {
-          sessionIdFromMeta = payload.id;
+          if (sessionIdFromMeta && payload.id !== sessionIdFromMeta) continue;
+          sessionIdFromMeta ??= payload.id;
         }
         if (typeof payload.cwd === 'string' && payload.cwd) {
           projectPath = payload.cwd;

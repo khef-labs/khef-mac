@@ -49,6 +49,7 @@
   display: flex;
   flex-direction: column;
   align-items: stretch;
+  gap: var(--space-1);
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
@@ -67,6 +68,11 @@
   opacity: 1;
   visibility: visible;
   transform: translateY(0);
+}
+
+.options > label {
+  display: grid;
+  grid-template-columns: 54px minmax(0, 1fr);
 }
 
 .controls {
@@ -113,6 +119,8 @@
 }
 .inline {
   display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
   gap: var(--space-1);
   margin-left: auto;
 }

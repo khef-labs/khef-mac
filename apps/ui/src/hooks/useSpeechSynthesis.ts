@@ -1,8 +1,10 @@
 import { useState, useEffect, useCallback, useRef } from 'preact/hooks'
 import { loadStore, saveStore } from '../lib/store'
 import { htmlToSpeechText } from '../lib/speech-text'
+import { normalizeReadingLanguage, resolveSpeechVoice, speechLanguageRuns } from '../lib/speech-languages'
 
-type SpeechFormat = 'markdown' | 'html' | 'text'
+export type SpeechFormat = 'markdown' | 'html' | 'text'
+export interface SpeechPlayback { text: string; originalText: string; format: SpeechFormat; starts: number[] }
 
 export interface SpeechSynthesisState {
   isSupported: boolean
@@ -17,17 +19,20 @@ export interface SpeechSynthesisState {
   currentChunkIndex: number
   chunks: string[]
   spokenCharIndex: number
+  language: string
+  playback: SpeechPlayback | null
 }
 
 export interface UseSpeechSynthesisReturn extends SpeechSynthesisState {
-  speak: (text: string | Promise<string>, format?: SpeechFormat) => void
-  speakFrom: (text: string, fromSnippet: string, format?: SpeechFormat) => void
+  speak: (text: string | Promise<string>, format?: SpeechFormat, languageHint?: string) => void
+  speakFrom: (text: string, fromSnippet: string, format?: SpeechFormat, sourceOffset?: number) => void
   pause: () => void
   resume: () => void
   stop: () => void
   setVoice: (voice: SpeechSynthesisVoice) => void
   setRate: (rate: number) => void
   setPitch: (pitch: number) => void
+  setLanguage: (language: string) => void
 }
 
 
@@ -86,6 +91,16 @@ function splitIntoChunks(text: string): string[] {
   }
 
   return chunks.filter(c => c.length > 0)
+}
+
+type ChunkLanguage = string | null
+function languageChunks(text: string, hint: string): { chunks: string[]; languages: ChunkLanguage[] } {
+  const chunks: string[] = [], languages: ChunkLanguage[] = []
+  for (const run of speechLanguageRuns(text, hint)) {
+    const parts = splitIntoChunks(run.text)
+    chunks.push(...parts); languages.push(...parts.map(() => run.language))
+  }
+  return { chunks, languages }
 }
 
 // Find the position in `original` that corresponds to where `needle`
@@ -214,6 +229,19 @@ function stripMarkdown(text: string): string {
     .trim()
 }
 
+export function prepareSpeechText(text: string, format: SpeechFormat = 'markdown'): string {
+  return format === 'html' ? htmlToSpeechText(text) : format === 'text' ? text.trim() : stripMarkdown(text)
+}
+
+function chunkStarts(text: string, chunks: string[], from = 0): number[] {
+  let cursor = from
+  return chunks.map(chunk => {
+    const start = text.indexOf(chunk, cursor)
+    cursor = start + chunk.length
+    return start
+  })
+}
+
 export function useSpeechSynthesis(): UseSpeechSynthesisReturn {
   const [isSupported] = useState(() => typeof window !== 'undefined' && 'speechSynthesis' in window)
   const [isSpeaking, setIsSpeaking] = useState(false)
@@ -224,17 +252,26 @@ export function useSpeechSynthesis(): UseSpeechSynthesisReturn {
   const [selectedVoice, setSelectedVoice] = useState<SpeechSynthesisVoice | null>(null)
   const [rate, setRateState] = useState(() => loadStore().tts.rate)
   const [pitch, setPitch] = useState(1.0)
+  const [readingLanguage, setLanguageState] = useState(() => normalizeReadingLanguage(loadStore().tts.language))
 
   const [currentChunkIndex, setCurrentChunkIndex] = useState(-1)
   const [chunks, setChunks] = useState<string[]>([])
   const [spokenCharIndex, setSpokenCharIndex] = useState(-1)
+  const [playback, setPlayback] = useState<SpeechPlayback | null>(null)
+  const activeUtterance = useRef<SpeechSynthesisUtterance | null>(null)
+  const pausedRef = useRef(false)
   const chunksRef = useRef<string[]>([])
+  const languagesRef = useRef<ChunkLanguage[]>([])
   const currentChunkRef = useRef(0)
   // Generation counter — incremented on each speak/speakFrom so stale
   // utterance callbacks (onend, onboundary, onerror) from a canceled
   // speech are ignored.
   const generationRef = useRef(0)
   const savedVoiceUriRef = useRef<string | null>(loadStore().tts.voiceUri)
+  const playbackLanguageRef = useRef(readingLanguage)
+  const rateRef = useRef(rate)
+  const spokenCharRef = useRef(-1)
+  const pendingRateRestart = useRef(false)
 
   // Load voices (may be async on some browsers)
   useEffect(() => {
@@ -293,50 +330,70 @@ export function useSpeechSynthesis(): UseSpeechSynthesisReturn {
     }
 
     setCurrentChunkIndex(currentChunkRef.current)
-    setSpokenCharIndex(0)
+    // Chunk start is a block cue, not a word event from the voice.
+    spokenCharRef.current = -1
+    setSpokenCharIndex(-1)
     const chunk = chunksRef.current[currentChunkRef.current]
-    const utterance = new SpeechSynthesisUtterance(chunk)
-
-    if (selectedVoice) {
-      utterance.voice = selectedVoice
+    const language = languagesRef.current[currentChunkRef.current]
+    const result = resolveSpeechVoice(language, speechSynthesis.getVoices(), selectedVoice, playbackLanguageRef.current, savedVoiceUriRef.current)
+    const voice = result.voice
+    if (!voice) {
+      activeUtterance.current = null
+      setIsSpeaking(false); setIsPaused(false); setCurrentChunkIndex(-1); setSpokenCharIndex(-1)
+      setError(result.error || 'No local voice is available.')
+      return
     }
-    utterance.rate = rate
+    const utterance = new SpeechSynthesisUtterance(chunk)
+    activeUtterance.current = utterance
+
+    utterance.voice = voice
+    utterance.lang = voice.lang
+    utterance.rate = rateRef.current
     utterance.pitch = pitch
 
     // Capture generation so stale callbacks from canceled speech are ignored
     const gen = generationRef.current
 
     utterance.onboundary = (event) => {
-      if (gen !== generationRef.current) return
+      if (gen !== generationRef.current || activeUtterance.current !== utterance || pausedRef.current) return
       if (event.name === 'word') {
-        setSpokenCharIndex(event.charIndex)
+          if (Number.isInteger(event.charIndex) && event.charIndex >= 0 && event.charIndex < chunk.length) {
+            spokenCharRef.current = event.charIndex
+            setSpokenCharIndex(event.charIndex)
+          }
       }
     }
 
     utterance.onend = () => {
-      if (gen !== generationRef.current) return
+      if (gen !== generationRef.current || activeUtterance.current !== utterance) return
+      activeUtterance.current = null
       currentChunkRef.current++
       speakNextChunk()
     }
 
     utterance.onerror = (event) => {
-      if (event.error === 'canceled') return
-      if (gen !== generationRef.current) return
+      if (gen !== generationRef.current || activeUtterance.current !== utterance) return
+      activeUtterance.current = null
       console.error('Speech synthesis error:', event.error)
       setIsSpeaking(false)
       setIsPaused(false)
       setCurrentChunkIndex(-1)
       setSpokenCharIndex(-1)
+      setError(event.error)
     }
 
     speechSynthesis.speak(utterance)
-  }, [selectedVoice, rate, pitch])
+  }, [selectedVoice, pitch, readingLanguage])
 
-  const speak = useCallback((text: string | Promise<string>, format: SpeechFormat = 'markdown') => {
+  const speak = useCallback((text: string | Promise<string>, format: SpeechFormat = 'markdown', languageHint = readingLanguage) => {
     if (!isSupported) return
 
     // Stop any current speech and invalidate stale callbacks
     const generation = ++generationRef.current
+    pendingRateRestart.current = false
+    playbackLanguageRef.current = normalizeReadingLanguage(languageHint)
+    activeUtterance.current = null
+    pausedRef.current = false
     speechSynthesis.cancel()
     setError(null)
     setIsPaused(false)
@@ -344,6 +401,7 @@ export function useSpeechSynthesis(): UseSpeechSynthesisReturn {
     setIsPreparing(typeof text !== 'string')
     chunksRef.current = []
     setChunks([])
+    setPlayback(null)
     setCurrentChunkIndex(-1)
     setSpokenCharIndex(-1)
 
@@ -352,11 +410,13 @@ export function useSpeechSynthesis(): UseSpeechSynthesisReturn {
       setIsPreparing(false)
       // Already-extracted HTML text must not pass through Markdown cleanup,
       // which removes meaningful slashes, underscores, URLs, and similar text.
-      const cleanText = format === 'html' ? htmlToSpeechText(value) : format === 'text' ? value.trim() : stripMarkdown(value)
-      const newChunks = splitIntoChunks(cleanText)
+      const cleanText = prepareSpeechText(value, format)
+      const { chunks: newChunks, languages } = languageChunks(cleanText, playbackLanguageRef.current)
       chunksRef.current = newChunks
+      languagesRef.current = languages
       currentChunkRef.current = 0
       setChunks(newChunks)
+      setPlayback({ text: cleanText, originalText: value, format, starts: chunkStarts(cleanText, newChunks) })
 
       if (newChunks.length === 0) {
         setIsSpeaking(false)
@@ -375,21 +435,29 @@ export function useSpeechSynthesis(): UseSpeechSynthesisReturn {
       setIsSpeaking(false)
       setError(reason instanceof Error ? reason.message : 'Could not prepare this content for playback.')
     })
-  }, [isSupported, speakNextChunk])
+  }, [isSupported, speakNextChunk, readingLanguage])
 
   // Jump to the chunk containing `fromSnippet` (plain text from a DOM block).
   // Uses a short delay between cancel() and speak() to work around a Chrome bug
   // where cancel + immediate speak fails to stop the old utterance.
-  const speakFrom = useCallback((text: string, fromSnippet: string, format: SpeechFormat = 'markdown') => {
+  const speakFrom = useCallback((text: string, fromSnippet: string, format: SpeechFormat = 'markdown', sourceOffset?: number) => {
     if (!isSupported) return
 
     generationRef.current++
+    pendingRateRestart.current = false
+    playbackLanguageRef.current = readingLanguage
+    activeUtterance.current = null
+    pausedRef.current = false
     speechSynthesis.cancel()
+    setIsSpeaking(false)
+    setIsPaused(false)
+    setCurrentChunkIndex(-1)
+    setSpokenCharIndex(-1)
     setIsPreparing(false)
     setError(null)
 
-    const cleanText = format === 'html' ? htmlToSpeechText(text) : format === 'text' ? text.trim() : stripMarkdown(text)
-    const newChunks = splitIntoChunks(cleanText)
+    const cleanText = prepareSpeechText(text, format)
+    const { chunks: newChunks, languages } = languageChunks(cleanText, readingLanguage)
 
     if (newChunks.length === 0) return
 
@@ -398,8 +466,9 @@ export function useSpeechSynthesis(): UseSpeechSynthesisReturn {
     const normalizedSnippet = fromSnippet.replace(/\s+/g, ' ').trim().toLowerCase()
     const needle = normalizedSnippet.slice(0, 80)
     let startChunk = 0
+    const starts = chunkStarts(cleanText, newChunks)
 
-    if (needle.length > 5) {
+    if (needle.length > 5 && sourceOffset === undefined) {
       for (let i = 0; i < newChunks.length; i++) {
         const origChunk = newChunks[i]
         // Map normalized match position back to original string position
@@ -410,6 +479,7 @@ export function useSpeechSynthesis(): UseSpeechSynthesisReturn {
           const truncated = origChunk.slice(breakPos).trim()
           if (truncated.length > 0) {
             newChunks[i] = truncated
+              starts[i] += breakPos + origChunk.slice(breakPos).length - origChunk.slice(breakPos).trimStart().length
           }
           startChunk = i
           break
@@ -417,12 +487,27 @@ export function useSpeechSynthesis(): UseSpeechSynthesisReturn {
       }
     }
 
+    if (sourceOffset !== undefined && Number.isInteger(sourceOffset) && sourceOffset >= 0 && sourceOffset < cleanText.length) {
+      // Clip existing runs, preserving language context before the selected word
+      // (for example, kana before a selected Japanese kanji word).
+      const index = starts.findIndex((start, index) => start + newChunks[index].length > sourceOffset)
+      if (index < 0) return
+      newChunks.splice(0, index); languages.splice(0, index); starts.splice(0, index)
+      const delta = Math.max(0, sourceOffset - starts[0])
+      const remaining = newChunks[0].slice(delta)
+      starts[0] += delta + remaining.length - remaining.trimStart().length
+      newChunks[0] = remaining.trimStart()
+      startChunk = 0
+    }
+
     // Delay to let cancel() fully flush before starting new speech
     const gen = generationRef.current
     setTimeout(() => {
       if (gen !== generationRef.current) return
       chunksRef.current = newChunks
+      languagesRef.current = languages
       setChunks(newChunks)
+      setPlayback({ text: cleanText, originalText: text, format, starts })
       currentChunkRef.current = startChunk
       setIsSpeaking(true)
       setIsPaused(false)
@@ -433,22 +518,64 @@ export function useSpeechSynthesis(): UseSpeechSynthesisReturn {
   const pause = useCallback(() => {
     if (!isSupported || !isSpeaking || isPreparing) return
     speechSynthesis.pause()
+    pausedRef.current = true
     setIsPaused(true)
   }, [isSupported, isSpeaking, isPreparing])
 
+  const restartAtCurrentWord = useCallback(() => {
+    const index = currentChunkRef.current
+    const chunk = chunksRef.current[index]
+    if (!activeUtterance.current || !chunk) return
+    const offset = Math.max(0, spokenCharRef.current)
+    const nextChunks = [...chunksRef.current]
+    nextChunks[index] = chunk.slice(offset)
+    chunksRef.current = nextChunks
+    setChunks(nextChunks)
+    setPlayback(current => current && ({
+      ...current,
+      starts: current.starts.map((start, i) => i === index ? start + offset : start),
+    }))
+
+    // Browsers do not reliably apply a new rate to an existing utterance.
+    // Replace only its unspoken tail, retaining canonical highlight offsets.
+    const generation = ++generationRef.current
+    activeUtterance.current = null
+    pendingRateRestart.current = false
+    pausedRef.current = false
+    speechSynthesis.cancel()
+    setIsPaused(false)
+    setIsPreparing(true)
+    spokenCharRef.current = -1
+    setSpokenCharIndex(-1)
+    setTimeout(() => {
+      if (generation !== generationRef.current) return
+      setIsPreparing(false)
+      speakNextChunk()
+    }, 100)
+  }, [speakNextChunk])
+
   const resume = useCallback(() => {
     if (!isSupported || !isPaused) return
+    if (pendingRateRestart.current) {
+      restartAtCurrentWord()
+      return
+    }
     speechSynthesis.resume()
+    pausedRef.current = false
     setIsPaused(false)
-  }, [isSupported, isPaused])
+  }, [isSupported, isPaused, restartAtCurrentWord])
 
   const stop = useCallback(() => {
     if (!isSupported) return
     generationRef.current++
+    pendingRateRestart.current = false
+    activeUtterance.current = null
+    pausedRef.current = false
     speechSynthesis.cancel()
     chunksRef.current = []
     currentChunkRef.current = 0
     setChunks([])
+    setPlayback(null)
     setCurrentChunkIndex(-1)
     setSpokenCharIndex(-1)
     setIsSpeaking(false)
@@ -457,15 +584,29 @@ export function useSpeechSynthesis(): UseSpeechSynthesisReturn {
     setError(null)
   }, [isSupported])
 
+  const setLanguage = useCallback((value: string) => {
+    const language = normalizeReadingLanguage(value)
+    stop()
+    setLanguageState(language)
+    saveStore({ tts: { ...loadStore().tts, language } })
+  }, [stop])
+
   const setVoice = useCallback((voice: SpeechSynthesisVoice) => {
+    savedVoiceUriRef.current = voice.voiceURI
     setSelectedVoice(voice)
     saveStore({ tts: { ...loadStore().tts, voiceUri: voice.voiceURI } })
   }, [])
 
   const setRate = useCallback((newRate: number) => {
+    if (!Number.isFinite(newRate) || newRate < 0.1 || newRate > 10 || newRate === rateRef.current) return
+    rateRef.current = newRate
     setRateState(newRate)
     saveStore({ tts: { ...loadStore().tts, rate: newRate } })
-  }, [])
+    if (activeUtterance.current) {
+      if (pausedRef.current) pendingRateRestart.current = true
+      else restartAtCurrentWord()
+    }
+  }, [restartAtCurrentWord])
 
   return {
     isSupported,
@@ -480,6 +621,9 @@ export function useSpeechSynthesis(): UseSpeechSynthesisReturn {
     currentChunkIndex,
     chunks,
     spokenCharIndex,
+    language: readingLanguage,
+    setLanguage,
+    playback,
     speak,
     speakFrom,
     pause,

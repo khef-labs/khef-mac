@@ -574,11 +574,61 @@
 }
 
 .ledTeams {
-  color: var(--accent);
-  font-size: 11px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 65%;
+  flex: 0 1 auto;
+
+  > .leadTag:last-child:not(:first-child) {
+    flex-shrink: 0;
+    max-width: 45%;
+  }
+}
+
+.recentNameRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+
+  .recentNick {
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+}
+
+.recentNickText,
+.leadTagName {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.leadTag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 1px 5px;
+  border: 1px solid color-mix(in srgb, var(--warning) 38%, transparent);
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--warning) 11%, transparent);
+  color: color-mix(in srgb, var(--warning) 65%, var(--fg));
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 13px;
+  white-space: nowrap;
+
+  svg { flex-shrink: 0; }
+}
+
+.leadMore {
+  flex-shrink: 0;
+  border-style: dashed;
 }
 
 

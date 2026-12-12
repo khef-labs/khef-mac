@@ -2,17 +2,20 @@ import { Pause, Play, Square, Volume2 } from 'lucide-preact'
 import clsx from 'clsx'
 import type { UseSpeechSynthesisReturn } from '../../hooks/useSpeechSynthesis'
 import styles from './SpeechControls.module.css'
+import { SpeechLanguageSelect } from './SpeechLanguageSelect'
+import { SpeechRateSelect } from './SpeechRateSelect'
 
 interface SpeechControlsProps {
-  tts: Pick<UseSpeechSynthesisReturn, 'isSupported' | 'isSpeaking' | 'isPaused' | 'pause' | 'resume' | 'stop'> & Partial<Pick<UseSpeechSynthesisReturn, 'isPreparing' | 'error'>>
+  tts: Pick<UseSpeechSynthesisReturn, 'isSupported' | 'isSpeaking' | 'isPaused' | 'pause' | 'resume' | 'stop'> & Partial<Pick<UseSpeechSynthesisReturn, 'isPreparing' | 'error' | 'language' | 'setLanguage' | 'voices' | 'rate' | 'setRate'>>
   onRead: () => void
   inline?: boolean
+  showLanguage?: boolean
   buttonClass?: string
   activeButtonClass?: string
 }
 
 /** Playback UI shared by memory content and individual transcript segments. */
-export function SpeechControls({ tts, onRead, inline = false, buttonClass, activeButtonClass }: SpeechControlsProps) {
+export function SpeechControls({ tts, onRead, inline = false, showLanguage = false, buttonClass, activeButtonClass }: SpeechControlsProps) {
   if (!tts.isSupported) return null
   const playing = tts.isSpeaking && !tts.isPaused
   const label = playing ? 'Pause reading' : tts.isPaused ? 'Resume reading' : 'Read aloud'
@@ -30,7 +33,9 @@ export function SpeechControls({ tts, onRead, inline = false, buttonClass, activ
       >
         {playing ? <Pause size={14} /> : <Volume2 size={14} />}
       </button>
-      {inline ? tts.isSpeaking && (
+        {inline && showLanguage && tts.setLanguage && tts.language && tts.voices && <SpeechLanguageSelect compact tts={{ ...tts, language: tts.language, setLanguage: tts.setLanguage, voices: tts.voices }} />}
+        {inline && showLanguage && tts.setRate && tts.rate !== undefined && <SpeechRateSelect tts={{ rate: tts.rate, setRate: tts.setRate }} />}
+        {inline ? tts.isSpeaking && (
         <button type="button" class={styles.button} onClick={tts.stop} title="Stop reading" aria-label="Stop reading">
           <Square size={14} />
         </button>
@@ -50,6 +55,8 @@ export function SpeechControls({ tts, onRead, inline = false, buttonClass, activ
               <Square size={14} />
             </button>
           </div>
+            {tts.setLanguage && tts.language && tts.voices && <SpeechLanguageSelect tts={{ ...tts, language: tts.language, setLanguage: tts.setLanguage, voices: tts.voices }} />}
+            {tts.setRate && tts.rate !== undefined && <SpeechRateSelect tts={{ rate: tts.rate, setRate: tts.setRate }} />}
         </div>
       )}
         {tts.error && <span class={styles.error} role="alert">{tts.error}</span>}

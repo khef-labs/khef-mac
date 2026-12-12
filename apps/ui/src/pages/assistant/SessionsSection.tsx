@@ -1,7 +1,7 @@
 import { SessionModelLabel } from '../../components/session/SessionModelLabel'
 import { useState, useEffect, useCallback, useMemo, useRef } from 'preact/hooks'
 import { Link, useLocation } from 'wouter-preact'
-import { Search, X, Trash2, AlignLeft, EyeOff } from 'lucide-preact'
+import { Search, X, Trash2, AlignLeft, EyeOff, Flag } from 'lucide-preact'
 import clsx from 'clsx'
 import { getSessionProjects, getSessionSyncStatus, getSyncedSessions, getActiveSessions, bulkDeleteSessions, createKdagJob, runKdagJob, getSessionSummary, getSessionSummaryActionAvailability } from '../../lib/api'
 import { formatBytes, formatRelativeTime } from '../../lib/format'
@@ -22,8 +22,19 @@ const PEEK_CLEARANCE_PX = 280
 
 function LedTeams({ teams }: { teams?: Array<{ id: string; name: string }> }) {
   if (!teams?.length) return null
-  const label = `Leads: ${teams.map(team => team.name).join(' · ')}`
-  return <span class={styles.ledTeams} title={label}>{label}</span>
+  const label = `Leads: ${teams.map(team => team.name).join(', ')}`
+  const visible = teams.length > 2 ? teams.slice(0, 1) : teams
+  return (
+    <span class={styles.ledTeams} role="group" aria-label={label} title={label}>
+      {visible.map(team => (
+        <span key={team.id} class={styles.leadTag}>
+          <Flag size={10} aria-hidden="true" />
+          <span class={styles.leadTagName}>{team.name}</span>
+        </span>
+      ))}
+      {teams.length > 2 && <span class={clsx(styles.leadTag, styles.leadMore)}>+{teams.length - 1}</span>}
+    </span>
+  )
 }
 
 interface Props {
@@ -56,6 +67,27 @@ interface ProjectGroup {
   newestAt: number // timestamp for sorting
 }
 
+// Presence heartbeats and metadata writes are not transcript updates.
+function transcriptUpdatedAt(transcript?: { ended_at?: string | null; started_at?: string | null } | null) {
+  return transcript?.ended_at || transcript?.started_at || null
+}
+
+function TranscriptUpdatedTime({ transcript }: { transcript?: { ended_at?: string | null; started_at?: string | null } | null }) {
+  const timestamp = transcriptUpdatedAt(transcript)
+  if (!timestamp) {
+    return <span data-testid="session-row--updated" title="Transcript activity has not been synced yet">—</span>
+  }
+  return (
+    <time
+      data-testid="session-row--updated"
+      dateTime={timestamp}
+      title={`Latest synced transcript activity: ${new Date(timestamp).toLocaleString()}`}
+    >
+      {formatRelativeTime(timestamp)}
+    </time>
+  )
+}
+
 function groupByProject(sessions: SyncedSession[]): ProjectGroup[] {
   const map = new Map<string, ProjectGroup>()
   for (const s of sessions) {
@@ -67,7 +99,8 @@ function groupByProject(sessions: SyncedSession[]): ProjectGroup[] {
       map.set(key, group)
     }
     group.sessions.push(s)
-    const ts = s.started_at ? new Date(s.started_at).getTime() : 0
+    const updated = transcriptUpdatedAt(s)
+    const ts = updated ? new Date(updated).getTime() : 0
     if (ts > group.newestAt) group.newestAt = ts
   }
   return [...map.values()]
@@ -110,8 +143,10 @@ function sortSessions(
       const bN = b.nickname || '\uffff'
       cmp = aN.localeCompare(bN)
     } else {
-      const aT = a.started_at ? new Date(a.started_at).getTime() : 0
-      const bT = b.started_at ? new Date(b.started_at).getTime() : 0
+      const aTime = transcriptUpdatedAt(a)
+      const bTime = transcriptUpdatedAt(b)
+      const aT = aTime ? new Date(aTime).getTime() : 0
+      const bT = bTime ? new Date(bTime).getTime() : 0
       cmp = aT - bT
     }
     return dir === 'desc' ? -cmp : cmp
@@ -201,7 +236,7 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
     const params: Parameters<typeof getSyncedSessions>[0] = {
       assistant: handle,
       limit: 100,
-      sort: 'started_at',
+      sort: 'ended_at',
       order: 'desc',
     }
     if (projectFilter) {
@@ -608,11 +643,13 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
                       >
                         <span class={styles.markerCell} />
                         <span class={styles.recentIdentity}>
-                        <span class={clsx(styles.recentNick, !session.nickname && styles.recentNickAnon)}>
-                          <span class={styles.recentActiveDot} title="Active session" />
-                          {session.nickname || session.id.slice(0, 8)}
-                        </span>
+                          <span class={styles.recentNameRow}>
+                            <span class={clsx(styles.recentNick, !session.nickname && styles.recentNickAnon)}>
+                              <span class={styles.recentActiveDot} title="Active session" />
+                            <span class={styles.recentNickText}>{session.nickname || session.id.slice(0, 8)}</span>
+                            </span>
                             <LedTeams teams={session.led_teams} />
+                          </span>
                           <SessionModelLabel className={styles.recentModel} model={session.transcript?.current_model} effort={session.transcript?.reasoning_effort} />
                         </span>
                         <span class={styles.recentProject}>
@@ -642,7 +679,7 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
                         </span>
                         <span class={clsx(styles.recentContext, styles.numCell, styles.numCellEmpty)}>—</span>
                         <span class={clsx(styles.recentTime, styles.numCell, styles.recentTimeActive)}>
-                          {session.last_seen_at ? formatRelativeTime(session.last_seen_at) : 'now'}
+                          <TranscriptUpdatedTime transcript={session.transcript} />
                         </span>
                       </a>
                     )
@@ -762,11 +799,13 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
                       )}
                     </span>
                     <span class={styles.recentIdentity}>
-                    <span class={clsx(styles.recentNick, !session.nickname && styles.recentNickAnon)}>
-                      {isActive && <span class={styles.recentActiveDot} title="Active session" />}
-                      {session.nickname || session.id.slice(0, 8)}
-                    </span>
+                      <span class={styles.recentNameRow}>
+                        <span class={clsx(styles.recentNick, !session.nickname && styles.recentNickAnon)}>
+                          {isActive && <span class={styles.recentActiveDot} title="Active session" />}
+                          <span class={styles.recentNickText}>{session.nickname || session.id.slice(0, 8)}</span>
+                        </span>
                         <LedTeams teams={session.led_teams} />
+                      </span>
                       <SessionModelLabel className={styles.recentModel} model={session.current_model} effort={session.reasoning_effort} />
                     </span>
                     <span class={styles.recentProject}>
@@ -802,7 +841,7 @@ export function SessionsSection({ handle, initialProjectFilter = '' }: Props) {
                       {baselineTokens ? `${Math.round(baselineTokens / 1000)}k` : '\u2014'}
                     </span>
                     <span class={clsx(styles.recentTime, styles.numCell, isActive && styles.recentTimeActive)}>
-                      {session.started_at ? formatRelativeTime(session.started_at) : ''}
+                      <TranscriptUpdatedTime transcript={session} />
                       <button
                         class={styles.recentDeleteBtn}
                         title="Delete session"

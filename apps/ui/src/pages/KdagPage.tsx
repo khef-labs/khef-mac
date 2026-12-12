@@ -276,6 +276,11 @@ export function KdagPage() {
             <div class={styles.jobFeed}>
               {recentJobs.map((job, idx) => {
                 const run = job.latest_run
+                // Codex's default transcript prefix is not a useful session label.
+                const sessionName = job.session_name?.trim()
+                const sessionLabel = job.session_nickname?.trim()
+                  || (sessionName && sessionName !== 'rollout' ? sessionName : '')
+                  || job.session_id?.slice(0, 8)
                 const status = run?.status || 'pending'
                 const isLast = idx === recentJobs.length - 1
                 const isRunningOrPending = status === 'running' || status === 'queued' || status === 'pending'
@@ -314,8 +319,8 @@ export function KdagPage() {
                       {job.project_name && (
                         <span class={styles.jobProject}>{job.project_name}</span>
                       )}
-                      {job.job_type === 'session_summary' && (job.session_name || job.session_nickname) && (
-                        <span class={styles.jobProject}>Session: {job.session_name || job.session_nickname}</span>
+                      {job.job_type === 'session_summary' && sessionLabel && (
+                        <span class={styles.jobProject}>Session: {sessionLabel}</span>
                       )}
                       {isRunningOrPending && run && run.step_count > 0 && (
                         <div class={styles.jobProgress}>
